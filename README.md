@@ -31,11 +31,19 @@ A blazing-fast, native **Universal Database GUI Studio** built in **Rust** (`egu
 - **Multi-Tab SQL Workbench & Export Power Tools**
   - SQL Editor with **line-number gutter**, custom SQL syntax highlighting, context-aware schema autocomplete, SQL Formatter (`Ctrl+Shift+F`), Query Execution Plan (`EXPLAIN`), Query History, and Saved Snippets
   - Export any result set to **CSV**, **JSON**, **SQL `INSERT`s**, and **Markdown**
-- **Data Transfer / Copy / Sync, Table Maintenance & User Management**
-  - **DB-to-DB Data Copy & Sync (`COPY`)**: Copy single or multiple tables/collections within the same database (with custom prefix/suffix), within a connection, or **cross-engine between connections** (e.g. PostgreSQL ↔ MySQL ↔ SQL Server ↔ SQLite ↔ MongoDB), with or without indexes, and **Append**, **Clear & Replace**, or **Drop & Recreate** modes
+- **Data Transfer / Copy / Sync, Backup & Restore, Table Maintenance & User Management**
+  - **DB-to-DB Data Copy & Sync (`COPY`)**: Copy single or multiple tables/collections within the same database (with custom prefix/suffix), within a connection, or **cross-engine between connections** (e.g. PostgreSQL ↔ MySQL ↔ SQL Server ↔ SQLite ↔ MongoDB), with or without indexes, and **Append**, **Clear & Replace**, or **Drop & Recreate** modes, plus **Saved Job Templates** for 1-click re-runs
+  - **Backup & Restore (`COPY` → Backup / Restore)**: Export `.sql` dumps (schema + data + indexes) or `.json` collection archives, and execute `.sql` / `.json` restore scripts with stop-on-error control
   - **CSV / JSON File Import & Replace**: Import local `.csv` or `.json` files directly into any SQL table or MongoDB collection
   - **Safe Table Maintenance (`Tools ▾` & Right-Click Menu)**: **Clear Data (`DELETE ALL`)**, **Truncate**, **Reset Data & Auto-Increment/Sequence**, and **Drop Table / Collection** — always with an SQL preview confirmation dialog and Read-Only Guard
   - **Database Users & Roles Manager (`USR`)**: Inspect, create, grant/revoke privileges (`Read-Only`, `Read/Write`, `DB Admin`, `Superuser`), change passwords, and drop users across PostgreSQL, MySQL/MariaDB, SQL Server, and MongoDB
+- **Pro DBA & Developer Power Suite**
+  - **Schema & Row-Level Data Diff (`DIFF`)**: Compare tables, columns, indexes, FKs, and live rows across any two connections and generate 1-click **Migration SQL** or **Row Sync SQL**
+  - **Visual Table & Index Designer**: Visually create/alter tables, columns, indexes, and foreign keys (plus MongoDB collections & indexes) with a live **DDL Preview** before applying
+  - **Live Server Monitor & Session Manager (`MON`)**: Real-time KPI cards, active sessions & running queries, **1-click Kill Session**, table/collection disk-size breakdown, and 5-second Auto-Refresh across PostgreSQL, MySQL, SQL Server, MongoDB, and SQLite
+  - **Mock / Synthetic Test Data Generator**: Smart column-type inference (names, emails, UUIDs, prices, timestamps, JSON, and live **Foreign Key sampling**) with sample preview and batch insert
+  - **Visual Query Builder & Named SQL Parameters**: Build multi-table queries with automatic FK joins, aggregates, and `WHERE` rules, plus automatic inline input bars for `:param`, `@param`, and `$1` SQL parameters
+  - **Enterprise Security & Workbench Polish**: **Windows DPAPI Encrypted Password Vault** (`CryptProtectData`), **Connection Folders & Color-Coded Tabs**, **Multi-Statement SQL Script Execution**, and **Pinned Result Tabs** (`📌 Pin Result`)
 
 ## Local Docker Test Databases
 

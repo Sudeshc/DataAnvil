@@ -422,6 +422,12 @@ pub struct ConnectionProfile {
     pub ssl_mode: SslMode,
     pub trust_server_cert: bool,
     pub ssh_tunnel: SshTunnelConfig,
+    /// Optional organizational folder/group name (e.g., "Production", "Client A", "Local Docker").
+    #[serde(default)]
+    pub folder: String,
+    /// Optional custom RGB accent color for connection badges and open workbench tabs.
+    #[serde(default)]
+    pub tab_color: Option<[u8; 3]>,
 }
 
 impl ConnectionProfile {
@@ -510,6 +516,8 @@ impl ConnectionProfile {
             },
             trust_server_cert: true,
             ssh_tunnel: SshTunnelConfig::default(),
+            folder: String::new(),
+            tab_color: None,
         }
     }
 
@@ -809,10 +817,12 @@ pub enum MainScreenMode {
     Workbench,
     ErDiagram,
     DataTransfer,
+    SchemaDiff,
+    ServerMonitor,
     UserManagement,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferWriteMode {
     Append,
     TruncateAndReplace,
@@ -829,7 +839,7 @@ impl TransferWriteMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DataTransferSpec {
     pub source_conn_id: String,
     pub target_conn_id: String,
@@ -842,6 +852,15 @@ pub struct DataTransferSpec {
     pub include_indexes: bool,
     pub write_mode: TransferWriteMode,
     pub row_limit_per_table: usize, // 0 = all rows
+}
+
+/// Reusable saved Data Transfer job template persisted in `%APPDATA%\DataForge\transfer_jobs.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedTransferJob {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    pub spec: DataTransferSpec,
 }
 
 #[derive(Debug, Clone)]
@@ -960,4 +979,328 @@ pub enum RightDrawerTab {
     CellInspector,
     History,
     Snippets,
+}
+
+// ==================== SCHEMA & DATA DIFF ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnDiffEntry {
+    pub name: String,
+    pub kind: DiffKind,
+    pub source_spec: String,
+    pub target_spec: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexDiffEntry {
+    pub name: String,
+    pub kind: DiffKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FkDiffEntry {
+    pub name: String,
+    pub kind: DiffKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableDiffEntry {
+    pub table_name: String,
+    pub kind: DiffKind,
+    pub column_diffs: Vec<ColumnDiffEntry>,
+    pub index_diffs: Vec<IndexDiffEntry>,
+    pub fk_diffs: Vec<FkDiffEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SchemaDiffReport {
+    pub source_label: String,
+    pub target_label: String,
+    pub tables: Vec<TableDiffEntry>,
+    pub identical_tables: usize,
+    pub migration_sql: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataDiffStatus {
+    OnlyInSource,
+    OnlyInTarget,
+    Modified,
+}
+
+#[derive(Debug, Clone)]
+pub struct DataDiffRow {
+    pub key_display: String,
+    pub status: DataDiffStatus,
+    pub source_values: Vec<String>,
+    pub target_values: Vec<String>,
+    pub changed_cols: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DataDiffReport {
+    pub table_name: String,
+    pub key_column: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<DataDiffRow>,
+    pub identical_count: usize,
+    pub only_in_source: usize,
+    pub only_in_target: usize,
+    pub modified_count: usize,
+    pub sync_sql: String,
+    pub elapsed_ms: u64,
+}
+
+// ==================== VISUAL TABLE & INDEX DESIGNER ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesignerMode {
+    CreateTable,
+    AlterTable,
+    CreateMongoCollection,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesignerColumn {
+    pub original_name: Option<String>,
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub is_primary_key: bool,
+    pub is_unique: bool,
+    pub auto_increment: bool,
+    pub default_value: String,
+    pub drop_marked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesignerIndex {
+    pub existing: bool,
+    pub name: String,
+    pub columns: String, // comma-separated
+    pub is_unique: bool,
+    pub drop_marked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesignerFk {
+    pub existing: bool,
+    pub name: String,
+    pub column: String,
+    pub ref_table: String,
+    pub ref_column: String,
+    pub drop_marked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableDesignerDraft {
+    pub conn_id: String,
+    pub engine: EngineKind,
+    pub mode: DesignerMode,
+    pub schema: String,
+    pub table_name: String,
+    pub columns: Vec<DesignerColumn>,
+    pub indexes: Vec<DesignerIndex>,
+    pub foreign_keys: Vec<DesignerFk>,
+}
+
+// ==================== LIVE SERVER MONITOR ====================
+
+#[derive(Debug, Clone)]
+pub struct ServerMetric {
+    pub label: String,
+    pub value: String,
+    pub accent: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveSessionInfo {
+    pub pid: String,
+    pub user: String,
+    pub database: String,
+    pub state: String,
+    pub duration_sec: String,
+    pub wait_or_client: String,
+    pub query: String,
+    pub can_kill: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableSizeInfo {
+    pub name: String,
+    pub rows_est: i64,
+    pub size_bytes: i64,
+    pub size_pretty: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerMonitorSnapshot {
+    pub engine_label: String,
+    pub captured_at: String,
+    pub metrics: Vec<ServerMetric>,
+    pub sessions: Vec<ActiveSessionInfo>,
+    pub table_sizes: Vec<TableSizeInfo>,
+    pub note: Option<String>,
+}
+
+// ==================== BACKUP & RESTORE ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupFormat {
+    SqlDump,
+    JsonArchive,
+}
+
+impl BackupFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SqlDump => "SQL Script Dump (.sql)",
+            Self::JsonArchive => "JSON Collection Archive (.json)",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupSpec {
+    pub source_conn_id: String,
+    pub tables: Vec<(String, String)>, // empty = all tables
+    pub include_schema: bool,
+    pub include_data: bool,
+    pub include_indexes: bool,
+    pub format: BackupFormat,
+    pub output_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoreSpec {
+    pub target_conn_id: String,
+    pub input_path: String,
+    pub stop_on_error: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BackupReport {
+    pub output_path: String,
+    pub tables_dumped: usize,
+    pub rows_dumped: usize,
+    pub bytes_written: usize,
+    pub elapsed_ms: u64,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RestoreReport {
+    pub statements_executed: usize,
+    pub statements_failed: usize,
+    pub elapsed_ms: u64,
+    pub logs: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+// ==================== MOCK / SYNTHETIC DATA GENERATOR ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockGeneratorKind {
+    Auto,
+    SkipAutoIncrement,
+    FullName,
+    Email,
+    Uuid,
+    Phone,
+    Company,
+    City,
+    Country,
+    Status,
+    Price,
+    IntRange,
+    Bool,
+    RecentDate,
+    Timestamp,
+    JsonObject,
+    ForeignKeySample,
+    StaticValue,
+}
+
+impl MockGeneratorKind {
+    pub fn all() -> [Self; 18] {
+        [
+            Self::Auto,
+            Self::SkipAutoIncrement,
+            Self::FullName,
+            Self::Email,
+            Self::Uuid,
+            Self::Phone,
+            Self::Company,
+            Self::City,
+            Self::Country,
+            Self::Status,
+            Self::Price,
+            Self::IntRange,
+            Self::Bool,
+            Self::RecentDate,
+            Self::Timestamp,
+            Self::JsonObject,
+            Self::ForeignKeySample,
+            Self::StaticValue,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Smart Infer)",
+            Self::SkipAutoIncrement => "Skip (Auto-Increment)",
+            Self::FullName => "Full Name",
+            Self::Email => "Email Address",
+            Self::Uuid => "UUID v4",
+            Self::Phone => "Phone Number",
+            Self::Company => "Company Name",
+            Self::City => "City",
+            Self::Country => "Country",
+            Self::Status => "Status Enum",
+            Self::Price => "Price / Decimal",
+            Self::IntRange => "Integer (1..1000)",
+            Self::Bool => "Boolean",
+            Self::RecentDate => "Recent Date (YYYY-MM-DD)",
+            Self::Timestamp => "ISO Timestamp",
+            Self::JsonObject => "Sample JSON Object",
+            Self::ForeignKeySample => "Existing FK Value",
+            Self::StaticValue => "Static Constant",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MockColumnRule {
+    pub column_name: String,
+    pub data_type: String,
+    pub generator: MockGeneratorKind,
+    pub fk_target: Option<(String, String)>, // (ref_table, ref_col)
+    pub static_value: String,
+    pub min_int: i64,
+    pub max_int: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockGenSpec {
+    pub conn_id: String,
+    pub schema: String,
+    pub table: String,
+    pub row_count: usize,
+    pub rules: Vec<MockColumnRule>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MockGenReport {
+    pub rows_inserted: usize,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
 }

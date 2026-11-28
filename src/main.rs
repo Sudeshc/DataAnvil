@@ -13,8 +13,10 @@ mod export;
 mod filter_bar;
 mod icons;
 mod models;
+mod query_builder;
 mod sql_editor;
 mod theme;
+mod vault;
 
 use app::DataForgeApp;
 use egui::{IconData, ViewportBuilder};

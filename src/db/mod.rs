@@ -1,13 +1,18 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+pub mod backup;
 pub mod cassandra;
 pub mod clickhouse;
 pub mod couchdb;
+pub mod datagen;
+pub mod designer;
+pub mod diff;
 pub mod dynamodb;
 pub mod elasticsearch;
 pub mod extra_engines;
 pub mod mongo;
+pub mod monitor;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
@@ -19,9 +24,11 @@ pub mod users;
 
 use crate::connections::{open_ssh_tunnel, ActiveSshTunnel};
 use crate::models::{
-    CellValue, ColumnMeta, ConnectionProfile, DataTransferSpec, DbUserInfo, EngineKind,
-    FileImportSpec, QueryResult, SchemaGraph, TableMaintenanceOp, TransferReport,
-    TransferWriteMode, UserManageOp, UserPrivilegePreset,
+    ActiveSessionInfo, BackupFormat, BackupReport, BackupSpec, CellValue, ColumnMeta,
+    ConnectionProfile, DataDiffReport, DataTransferSpec, DbUserInfo, EngineKind, FileImportSpec,
+    MockGenReport, MockGenSpec, QueryResult, RestoreReport, RestoreSpec, SchemaGraph,
+    ServerMetric, ServerMonitorSnapshot, TableDesignerDraft, TableMaintenanceOp, TableSizeInfo,
+    TransferReport, TransferWriteMode, UserManageOp, UserPrivilegePreset,
 };
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -83,6 +90,35 @@ pub enum DbCommand {
         conn_id: String,
         op: UserManageOp,
     },
+    CompareData {
+        source_conn_id: String,
+        source_schema: String,
+        source_table: String,
+        target_conn_id: String,
+        target_schema: String,
+        target_table: String,
+        key_col_hint: Option<String>,
+        row_limit: usize,
+    },
+    ApplyDesigner {
+        draft: TableDesignerDraft,
+    },
+    LoadServerMonitor {
+        conn_id: String,
+    },
+    KillSession {
+        conn_id: String,
+        pid: String,
+    },
+    RunBackup {
+        spec: BackupSpec,
+    },
+    RunRestore {
+        spec: RestoreSpec,
+    },
+    GenerateMockData {
+        spec: MockGenSpec,
+    },
 }
 
 /// Events emitted from the multi-connection database worker back to the UI thread.
@@ -136,6 +172,30 @@ pub enum DbEvent {
     UserManaged {
         ok: bool,
         message: String,
+    },
+    DataDiffFinished {
+        result: Result<DataDiffReport, String>,
+    },
+    DesignerApplied {
+        ok: bool,
+        message: String,
+    },
+    ServerMonitorLoaded {
+        conn_id: String,
+        result: Result<ServerMonitorSnapshot, String>,
+    },
+    SessionKilled {
+        ok: bool,
+        message: String,
+    },
+    BackupFinished {
+        report: BackupReport,
+    },
+    RestoreFinished {
+        report: RestoreReport,
+    },
+    MockDataFinished {
+        report: MockGenReport,
     },
 }
 
@@ -337,7 +397,7 @@ pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEve
                             if !allow_mutations && sess.profile.read_only && is_mutating_sql(&sql) {
                                 Err("Blocked by Read-Only Guard: this connection is set to Read-Only mode. Disable Read-Only in the top bar to run write/DDL statements.".into())
                             } else {
-                                let res = rt.block_on(run_query_on_session(sess, &sql));
+                                let res = rt.block_on(run_script_or_query_on_session(sess, &sql));
                                 if res.is_ok() && is_ddl_sql(&sql) {
                                     if let Ok(schema) = rt.block_on(introspect_session(sess)) {
                                         let _ = evt_tx.send(DbEvent::SchemaRefreshed {
@@ -506,11 +566,928 @@ pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEve
                     }
                     ctx.request_repaint();
                 }
+
+                DbCommand::CompareData {
+                    source_conn_id,
+                    source_schema,
+                    source_table,
+                    target_conn_id,
+                    target_schema,
+                    target_table,
+                    key_col_hint,
+                    row_limit,
+                } => {
+                    let result = rt.block_on(execute_data_diff(
+                        &mut sessions,
+                        &source_conn_id,
+                        &source_schema,
+                        &source_table,
+                        &target_conn_id,
+                        &target_schema,
+                        &target_table,
+                        key_col_hint.as_deref(),
+                        row_limit,
+                    ));
+                    let _ = evt_tx.send(DbEvent::DataDiffFinished { result });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::ApplyDesigner { draft } => {
+                    let cid = draft.conn_id.clone();
+                    let res = match sessions.get_mut(&cid) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(execute_designer_draft(sess, &draft)),
+                    };
+                    if res.is_ok() {
+                        if let Some(sess) = sessions.get_mut(&cid) {
+                            if let Ok(schema) = rt.block_on(introspect_session(sess)) {
+                                let _ = evt_tx.send(DbEvent::SchemaRefreshed {
+                                    conn_id: cid.clone(),
+                                    schema,
+                                });
+                            }
+                        }
+                    }
+                    let (ok, message) = match res {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    };
+                    let _ = evt_tx.send(DbEvent::DesignerApplied { ok, message });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::LoadServerMonitor { conn_id } => {
+                    let result = match sessions.get_mut(&conn_id) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(load_server_monitor(sess)),
+                    };
+                    let _ = evt_tx.send(DbEvent::ServerMonitorLoaded { conn_id, result });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::KillSession { conn_id, pid } => {
+                    let res = match sessions.get_mut(&conn_id) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(kill_session_on_backend(sess, &pid)),
+                    };
+                    let (ok, message) = match res {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    };
+                    let _ = evt_tx.send(DbEvent::SessionKilled { ok, message });
+                    if let Some(sess) = sessions.get_mut(&conn_id) {
+                        let snap = rt.block_on(load_server_monitor(sess));
+                        let _ = evt_tx.send(DbEvent::ServerMonitorLoaded {
+                            conn_id,
+                            result: snap,
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+
+                DbCommand::RunBackup { spec } => {
+                    let report = rt.block_on(execute_backup(&mut sessions, &spec));
+                    let _ = evt_tx.send(DbEvent::BackupFinished { report });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::RunRestore { spec } => {
+                    let cid = spec.target_conn_id.clone();
+                    let report = rt.block_on(execute_restore(&mut sessions, &spec));
+                    if let Some(sess) = sessions.get_mut(&cid) {
+                        if let Ok(schema) = rt.block_on(introspect_session(sess)) {
+                            let _ = evt_tx.send(DbEvent::SchemaRefreshed {
+                                conn_id: cid,
+                                schema,
+                            });
+                        }
+                    }
+                    let _ = evt_tx.send(DbEvent::RestoreFinished { report });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::GenerateMockData { spec } => {
+                    let cid = spec.conn_id.clone();
+                    let report = rt.block_on(execute_mock_data(&mut sessions, &spec));
+                    if report.error.is_none() {
+                        if let Some(sess) = sessions.get_mut(&cid) {
+                            if let Ok(schema) = rt.block_on(introspect_session(sess)) {
+                                let _ = evt_tx.send(DbEvent::SchemaRefreshed {
+                                    conn_id: cid,
+                                    schema,
+                                });
+                            }
+                        }
+                    }
+                    let _ = evt_tx.send(DbEvent::MockDataFinished { report });
+                    ctx.request_repaint();
+                }
             }
         }
     });
 
     (cmd_tx, evt_rx)
+}
+
+/// Executes either a single query or a multi-statement SQL script sequentially.
+async fn run_script_or_query_on_session(
+    sess: &mut LiveSession,
+    sql: &str,
+) -> Result<QueryResult, String> {
+    let is_sql_engine = !matches!(
+        &sess.backend,
+        ActiveBackend::Mongo(_) | ActiveBackend::Redis(_) | ActiveBackend::Elasticsearch(_)
+    );
+    if is_sql_engine {
+        let stmts = backup::split_sql_statements(sql);
+        if stmts.len() > 1 {
+            let started = Instant::now();
+            let total = stmts.len();
+            let mut last_res: Option<QueryResult> = None;
+            let mut summary_rows: Vec<Vec<CellValue>> = Vec::new();
+            for (idx, stmt) in stmts.iter().enumerate() {
+                match run_query_on_session(sess, stmt).await {
+                    Ok(r) => {
+                        summary_rows.push(vec![
+                            CellValue::Int((idx + 1) as i64),
+                            CellValue::Text(stmt.chars().take(72).collect()),
+                            CellValue::Text(format!("OK ({} rows)", r.rows.len())),
+                            CellValue::Int(r.elapsed_ms as i64),
+                        ]);
+                        last_res = Some(r);
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Statement {}/{} failed (`{}`): {}",
+                            idx + 1,
+                            total,
+                            stmt.chars().take(60).collect::<String>(),
+                            e
+                        ));
+                    }
+                }
+            }
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if let Some(mut res) = last_res {
+                if !res.columns.is_empty() {
+                    res.elapsed_ms = elapsed_ms;
+                    res.message = format!(
+                        "Executed {} statements ({} rows in final result) · {} ms",
+                        total,
+                        res.rows.len(),
+                        elapsed_ms
+                    );
+                    return Ok(res);
+                }
+            }
+            return Ok(QueryResult {
+                columns: vec![
+                    "Stmt #".into(),
+                    "SQL".into(),
+                    "Status".into(),
+                    "Time (ms)".into(),
+                ],
+                rows: summary_rows,
+                elapsed_ms,
+                message: format!("Executed {} statements successfully · {} ms", total, elapsed_ms),
+                source_schema: None,
+                source_table: None,
+                sql: sql.to_string(),
+            });
+        }
+    }
+    run_query_on_session(sess, sql).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_data_diff(
+    sessions: &mut HashMap<String, LiveSession>,
+    source_conn_id: &str,
+    source_schema: &str,
+    source_table: &str,
+    target_conn_id: &str,
+    target_schema: &str,
+    target_table: &str,
+    key_col_hint: Option<&str>,
+    row_limit: usize,
+) -> Result<DataDiffReport, String> {
+    let started = Instant::now();
+    let lim = row_limit.clamp(10, 5000);
+
+    let (src_res, _src_eng) = {
+        let src = sessions
+            .get_mut(source_conn_id)
+            .ok_or_else(|| "Source connection is not active.".to_string())?;
+        let eng = src.profile.engine;
+        let q = transfer::qualify_table(eng, source_schema, source_table);
+        let sql = if eng.is_tds_wire() {
+            format!("SELECT TOP {} * FROM {};", lim, q)
+        } else {
+            format!("SELECT * FROM {} LIMIT {};", q, lim)
+        };
+        (run_query_on_session(src, &sql).await?, eng)
+    };
+
+    let (dst_res, dst_eng) = {
+        let dst = sessions
+            .get_mut(target_conn_id)
+            .ok_or_else(|| "Target connection is not active.".to_string())?;
+        let eng = dst.profile.engine;
+        let q = transfer::qualify_table(eng, target_schema, target_table);
+        let sql = if eng.is_tds_wire() {
+            format!("SELECT TOP {} * FROM {};", lim, q)
+        } else {
+            format!("SELECT * FROM {} LIMIT {};", q, lim)
+        };
+        (run_query_on_session(dst, &sql).await?, eng)
+    };
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(diff::compare_table_data(
+        target_table,
+        target_schema,
+        dst_eng,
+        key_col_hint,
+        &src_res,
+        &dst_res,
+        elapsed_ms,
+    ))
+}
+
+async fn execute_designer_draft(
+    sess: &mut LiveSession,
+    draft: &TableDesignerDraft,
+) -> Result<String, String> {
+    if sess.profile.read_only {
+        return Err("Blocked by Read-Only Guard: disable Read-Only mode first.".into());
+    }
+    let stmts = designer::build_designer_statements(draft);
+    if stmts.is_empty() {
+        return Err("No DDL changes to apply.".into());
+    }
+
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let db = sess.profile.database.clone();
+        let tbl = draft.table_name.trim();
+        if draft.mode == crate::models::DesignerMode::CreateMongoCollection {
+            let _ = client.run_command(&db, serde_json::json!({ "create": tbl }))?;
+        }
+        for ix in &draft.indexes {
+            if ix.drop_marked && ix.existing {
+                let _ = client.run_command(
+                    &db,
+                    serde_json::json!({ "dropIndexes": tbl, "index": ix.name }),
+                )?;
+            } else if !ix.existing && !ix.drop_marked && !ix.columns.trim().is_empty() {
+                let mut key_doc = serde_json::Map::new();
+                for c in ix.columns.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    key_doc.insert(c.to_string(), serde_json::Value::Number(1.into()));
+                }
+                if !key_doc.is_empty() {
+                    let ix_name = if ix.name.trim().is_empty() {
+                        format!("idx_{}", ix.columns.replace(',', "_").replace(' ', ""))
+                    } else {
+                        ix.name.trim().to_string()
+                    };
+                    let mut idx_obj = serde_json::Map::new();
+                    idx_obj.insert("key".into(), serde_json::Value::Object(key_doc));
+                    idx_obj.insert("name".into(), serde_json::Value::String(ix_name));
+                    if ix.is_unique {
+                        idx_obj.insert("unique".into(), serde_json::Value::Bool(true));
+                    }
+                    let _ = client.run_command(
+                        &db,
+                        serde_json::json!({
+                            "createIndexes": tbl,
+                            "indexes": [serde_json::Value::Object(idx_obj)]
+                        }),
+                    )?;
+                }
+            }
+        }
+        return Ok(format!(
+            "Applied {} MongoDB collection/index change(s) on `{}`.",
+            stmts.len(),
+            tbl
+        ));
+    }
+
+    for stmt in &stmts {
+        run_query_on_session(sess, stmt).await?;
+    }
+    Ok(format!(
+        "Applied {} DDL statement(s) on `{}`.",
+        stmts.len(),
+        draft.table_name
+    ))
+}
+
+async fn load_server_monitor(sess: &mut LiveSession) -> Result<ServerMonitorSnapshot, String> {
+    let eng = sess.profile.engine;
+    let captured_at = chrono::Local::now().format("%H:%M:%S").to_string();
+    let mut snap = ServerMonitorSnapshot {
+        engine_label: format!("{} — {}", eng.label(), sess.profile.name),
+        captured_at,
+        metrics: Vec::new(),
+        sessions: Vec::new(),
+        table_sizes: Vec::new(),
+        note: None,
+    };
+
+    if let ActiveBackend::Sqlite(conn) = &mut sess.backend {
+        let page_count: i64 = conn
+            .query_row("PRAGMA page_count;", [], |r| r.get(0))
+            .unwrap_or(0);
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size;", [], |r| r.get(0))
+            .unwrap_or(4096);
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap_or_else(|_| "delete".into());
+        let db_bytes = page_count.saturating_mul(page_size);
+
+        let schema = sqlite::introspect_sqlite(conn, &sess.profile.database)?;
+        let mut total_rows = 0i64;
+        for t in schema.tables.iter().filter(|t| !t.is_view) {
+            let cnt = t.row_count_estimate.unwrap_or(0);
+            total_rows += cnt;
+            snap.table_sizes.push(TableSizeInfo {
+                name: t.name.clone(),
+                rows_est: cnt,
+                size_bytes: cnt * 128,
+                size_pretty: format!("~{}", monitor::format_bytes_pretty(cnt * 128)),
+            });
+        }
+        snap.metrics = vec![
+            ServerMetric {
+                label: "Engine".into(),
+                value: "SQLite (Embedded)".into(),
+                accent: false,
+            },
+            ServerMetric {
+                label: "Database File Size".into(),
+                value: monitor::format_bytes_pretty(db_bytes),
+                accent: true,
+            },
+            ServerMetric {
+                label: "Journal Mode".into(),
+                value: journal.to_uppercase(),
+                accent: false,
+            },
+            ServerMetric {
+                label: "Total Rows".into(),
+                value: total_rows.to_string(),
+                accent: false,
+            },
+        ];
+        snap.sessions.push(ActiveSessionInfo {
+            pid: "local".into(),
+            user: "embedded".into(),
+            database: sess.profile.summary_endpoint(),
+            state: "active".into(),
+            duration_sec: "0s".into(),
+            wait_or_client: "in-process".into(),
+            query: "Embedded SQLite connection (single-process)".into(),
+            can_kill: false,
+        });
+        return Ok(snap);
+    }
+
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let db = sess.profile.database.clone();
+        if let Ok(stats) = client.run_command(&db, serde_json::json!({ "dbStats": 1 })) {
+            let colls = stats
+                .get("collections")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let objs = stats.get("objects").and_then(|v| v.as_i64()).unwrap_or(0);
+            let data_sz = stats
+                .get("dataSize")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as i64;
+            let idx_sz = stats
+                .get("indexSize")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as i64;
+            snap.metrics = vec![
+                ServerMetric {
+                    label: "Collections".into(),
+                    value: colls.to_string(),
+                    accent: false,
+                },
+                ServerMetric {
+                    label: "Documents".into(),
+                    value: objs.to_string(),
+                    accent: true,
+                },
+                ServerMetric {
+                    label: "Data Size".into(),
+                    value: monitor::format_bytes_pretty(data_sz),
+                    accent: false,
+                },
+                ServerMetric {
+                    label: "Index Size".into(),
+                    value: monitor::format_bytes_pretty(idx_sz),
+                    accent: false,
+                },
+            ];
+        }
+        if let Ok(cur) = client.run_command("admin", serde_json::json!({ "currentOp": 1 })) {
+            if let Some(arr) = cur.get("inprog").and_then(|v| v.as_array()) {
+                for op in arr.iter().take(50) {
+                    let pid = op
+                        .get("opid")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "?".into());
+                    let active = op.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let secs = op
+                        .get("secs_running")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let ns = op
+                        .get("ns")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let client_addr = op
+                        .get("client")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("internal")
+                        .to_string();
+                    let cmd_str = op
+                        .get("command")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    snap.sessions.push(ActiveSessionInfo {
+                        pid,
+                        user: "mongo".into(),
+                        database: ns,
+                        state: if active { "active".into() } else { "idle".into() },
+                        duration_sec: format!("{}s", secs),
+                        wait_or_client: client_addr,
+                        query: cmd_str,
+                        can_kill: active,
+                    });
+                }
+            }
+        }
+        if let Ok(schema) = client.introspect() {
+            for t in schema.tables {
+                let cnt = t.row_count_estimate.unwrap_or(0);
+                snap.table_sizes.push(TableSizeInfo {
+                    name: t.name,
+                    rows_est: cnt,
+                    size_bytes: cnt * 256,
+                    size_pretty: format!("~{}", monitor::format_bytes_pretty(cnt * 256)),
+                });
+            }
+        }
+        return Ok(snap);
+    }
+
+    // Relational SQL servers (PostgreSQL, MySQL/MariaDB, SQL Server)
+    if let Some(sess_sql) = monitor::active_sessions_sql(eng) {
+        match run_query_on_session(sess, sess_sql).await {
+            Ok(res) => snap.sessions = monitor::parse_sessions_result(eng, &res),
+            Err(e) => snap.note = Some(format!("Session query note: {}", e)),
+        }
+    }
+    if let Some(sz_sql) = monitor::table_sizes_sql(eng, &sess.profile.database) {
+        if let Ok(res) = run_query_on_session(sess, &sz_sql).await {
+            snap.table_sizes = monitor::parse_table_sizes_result(&res);
+        }
+    }
+
+    let total_conns = snap.sessions.len();
+    let active_queries = snap
+        .sessions
+        .iter()
+        .filter(|s| {
+            let st = s.state.to_lowercase();
+            st.contains("active") || st.contains("running") || st.contains("query")
+        })
+        .count();
+    let total_bytes: i64 = snap.table_sizes.iter().map(|t| t.size_bytes).sum();
+    let total_rows: i64 = snap.table_sizes.iter().map(|t| t.rows_est).sum();
+
+    snap.metrics = vec![
+        ServerMetric {
+            label: "Active Sessions".into(),
+            value: total_conns.to_string(),
+            accent: false,
+        },
+        ServerMetric {
+            label: "Running Queries".into(),
+            value: active_queries.to_string(),
+            accent: true,
+        },
+        ServerMetric {
+            label: "Tracked Tables Size".into(),
+            value: monitor::format_bytes_pretty(total_bytes),
+            accent: false,
+        },
+        ServerMetric {
+            label: "Est. Total Rows".into(),
+            value: total_rows.to_string(),
+            accent: false,
+        },
+    ];
+    Ok(snap)
+}
+
+async fn kill_session_on_backend(sess: &mut LiveSession, pid: &str) -> Result<String, String> {
+    if sess.profile.read_only {
+        return Err("Blocked by Read-Only Guard: disable Read-Only mode to kill sessions.".into());
+    }
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let opid: i64 = pid
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid MongoDB opid '{}'", pid))?;
+        let _ = client.run_command("admin", serde_json::json!({ "killOp": 1, "op": opid }))?;
+        return Ok(format!("Sent killOp for MongoDB opid {}.", opid));
+    }
+    let sql = monitor::build_kill_session_sql(sess.profile.engine, pid)?;
+    let _ = run_query_on_session(sess, &sql).await?;
+    Ok(format!("Terminated session {}.", pid))
+}
+
+async fn execute_backup(
+    sessions: &mut HashMap<String, LiveSession>,
+    spec: &BackupSpec,
+) -> BackupReport {
+    let started = Instant::now();
+    let mut report = BackupReport {
+        output_path: spec.output_path.clone(),
+        ..Default::default()
+    };
+
+    let Some(sess) = sessions.get_mut(&spec.source_conn_id) else {
+        report.errors.push("Source connection is not active.".into());
+        return report;
+    };
+    let eng = sess.profile.engine;
+    let schema = match introspect_session(sess).await {
+        Ok(s) => s,
+        Err(e) => {
+            report.errors.push(format!("Schema introspection failed: {}", e));
+            return report;
+        }
+    };
+
+    let tables_to_dump: Vec<(String, String)> = if spec.tables.is_empty() {
+        schema
+            .tables
+            .iter()
+            .filter(|t| !t.is_view)
+            .map(|t| (t.schema.clone(), t.name.clone()))
+            .collect()
+    } else {
+        spec.tables.clone()
+    };
+
+    if spec.format == BackupFormat::JsonArchive {
+        let mut archive = serde_json::Map::new();
+        for (s_schema, s_table) in &tables_to_dump {
+            let q = transfer::qualify_table(eng, s_schema, s_table);
+            match run_query_on_session(sess, &format!("SELECT * FROM {};", q)).await {
+                Ok(res) => {
+                    let mut arr = Vec::with_capacity(res.rows.len());
+                    for row in &res.rows {
+                        let mut obj = serde_json::Map::new();
+                        for (ci, col) in res.columns.iter().enumerate() {
+                            let val = row.get(ci).unwrap_or(&CellValue::Null);
+                            let jv = match val {
+                                CellValue::Null => serde_json::Value::Null,
+                                CellValue::Bool(b) => serde_json::Value::Bool(*b),
+                                CellValue::Int(i) => serde_json::Value::Number((*i).into()),
+                                CellValue::Float(f) => serde_json::Number::from_f64(*f)
+                                    .map(serde_json::Value::Number)
+                                    .unwrap_or(serde_json::Value::Null),
+                                CellValue::Text(s) => serde_json::Value::String(s.clone()),
+                                CellValue::Bytes(b) => {
+                                    serde_json::Value::String(format!("<{} bytes>", b.len()))
+                                }
+                            };
+                            obj.insert(col.clone(), jv);
+                        }
+                        arr.push(serde_json::Value::Object(obj));
+                    }
+                    report.rows_dumped += res.rows.len();
+                    report.tables_dumped += 1;
+                    archive.insert(s_table.clone(), serde_json::Value::Array(arr));
+                }
+                Err(e) => report.errors.push(format!("Dump `{}` failed: {}", s_table, e)),
+            }
+        }
+        match serde_json::to_string_pretty(&serde_json::Value::Object(archive)) {
+            Ok(json) => {
+                report.bytes_written = json.len();
+                if let Err(e) = std::fs::write(&spec.output_path, json) {
+                    report.errors.push(format!("Write failed: {}", e));
+                }
+            }
+            Err(e) => report.errors.push(format!("JSON serialize failed: {}", e)),
+        }
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
+        return report;
+    }
+
+    // SQL Script Dump (.sql)
+    let mut dump = String::new();
+    dump.push_str(&format!(
+        "-- DataForge SQL Backup\n-- Source: {} ({})\n-- Generated: {}\n\n",
+        sess.profile.name,
+        eng.label(),
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
+
+    for (s_schema, s_table) in &tables_to_dump {
+        let meta = schema
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(s_table));
+
+        if spec.include_schema {
+            if let Some(t) = meta {
+                let create_sql =
+                    transfer::build_create_table_sql(eng, s_schema, s_table, &t.columns);
+                dump.push_str(&format!("-- Table: {}\n{};\n\n", s_table, create_sql));
+            }
+        }
+
+        if spec.include_data {
+            let q = transfer::qualify_table(eng, s_schema, s_table);
+            match run_query_on_session(sess, &format!("SELECT * FROM {};", q)).await {
+                Ok(res) => {
+                    let cols_q = res
+                        .columns
+                        .iter()
+                        .map(|c| eng.quote_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    for row in &res.rows {
+                        let vals = row
+                            .iter()
+                            .map(|v| transfer::format_cell_sql_literal(v, eng))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        dump.push_str(&format!(
+                            "INSERT INTO {} ({}) VALUES ({});\n",
+                            q, cols_q, vals
+                        ));
+                    }
+                    if !res.rows.is_empty() {
+                        dump.push('\n');
+                    }
+                    report.rows_dumped += res.rows.len();
+                }
+                Err(e) => report.errors.push(format!("Read `{}` failed: {}", s_table, e)),
+            }
+        }
+
+        if spec.include_indexes {
+            for ix in schema
+                .indexes
+                .iter()
+                .filter(|i| i.table_name.eq_ignore_ascii_case(s_table) && !i.is_primary)
+            {
+                if let Some(ix_sql) = transfer::build_create_index_sql(eng, s_schema, s_table, ix) {
+                    dump.push_str(&format!("{};\n", ix_sql));
+                }
+            }
+            dump.push('\n');
+        }
+        report.tables_dumped += 1;
+    }
+
+    report.bytes_written = dump.len();
+    if let Err(e) = std::fs::write(&spec.output_path, dump) {
+        report.errors.push(format!("Failed to write backup file: {}", e));
+    }
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report
+}
+
+async fn execute_restore(
+    sessions: &mut HashMap<String, LiveSession>,
+    spec: &RestoreSpec,
+) -> RestoreReport {
+    let started = Instant::now();
+    let mut report = RestoreReport::default();
+
+    let Some(sess) = sessions.get_mut(&spec.target_conn_id) else {
+        report.errors.push("Target connection is not active.".into());
+        return report;
+    };
+    if sess.profile.read_only {
+        report
+            .errors
+            .push("Blocked by Read-Only Guard on target connection.".into());
+        return report;
+    }
+
+    let content = match std::fs::read_to_string(&spec.input_path) {
+        Ok(c) => c,
+        Err(e) => {
+            report.errors.push(format!("Failed to read file: {}", e));
+            return report;
+        }
+    };
+
+    // If JSON archive restore into MongoDB
+    if spec.input_path.to_lowercase().ends_with(".json") {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&content)
+        {
+            if let ActiveBackend::Mongo(client) = &mut sess.backend {
+                let db = sess.profile.database.clone();
+                for (coll, val) in map {
+                    if let serde_json::Value::Array(docs) = val {
+                        if docs.is_empty() {
+                            continue;
+                        }
+                        match client.run_command(
+                            &db,
+                            serde_json::json!({ "insert": coll, "documents": docs }),
+                        ) {
+                            Ok(_) => {
+                                report.statements_executed += 1;
+                                report
+                                    .logs
+                                    .push(format!("Restored {} docs into `{}`", docs.len(), coll));
+                            }
+                            Err(e) => {
+                                report.statements_failed += 1;
+                                report.errors.push(format!("`{}`: {}", coll, e));
+                                if spec.stop_on_error {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                report.elapsed_ms = started.elapsed().as_millis() as u64;
+                return report;
+            }
+        }
+    }
+
+    let stmts = backup::split_sql_statements(&content);
+    for (idx, stmt) in stmts.iter().enumerate() {
+        match run_query_on_session(sess, stmt).await {
+            Ok(_) => {
+                report.statements_executed += 1;
+            }
+            Err(e) => {
+                report.statements_failed += 1;
+                report.errors.push(format!(
+                    "Stmt #{}: {} ({})",
+                    idx + 1,
+                    e,
+                    stmt.chars().take(60).collect::<String>()
+                ));
+                if spec.stop_on_error {
+                    break;
+                }
+            }
+        }
+    }
+    report.logs.push(format!(
+        "Processed {} SQL statement(s): {} succeeded, {} failed.",
+        stmts.len(),
+        report.statements_executed,
+        report.statements_failed
+    ));
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report
+}
+
+async fn execute_mock_data(
+    sessions: &mut HashMap<String, LiveSession>,
+    spec: &MockGenSpec,
+) -> MockGenReport {
+    let started = Instant::now();
+    let Some(sess) = sessions.get_mut(&spec.conn_id) else {
+        return MockGenReport {
+            error: Some("Target connection is not active.".into()),
+            ..Default::default()
+        };
+    };
+    if sess.profile.read_only {
+        return MockGenReport {
+            error: Some("Blocked by Read-Only Guard on target connection.".into()),
+            ..Default::default()
+        };
+    }
+
+    let eng = sess.profile.engine;
+    // Sample existing FK parent values so foreign keys always stay valid!
+    let mut fk_pools: HashMap<String, Vec<CellValue>> = HashMap::new();
+    for rule in &spec.rules {
+        if rule.generator == crate::models::MockGeneratorKind::ForeignKeySample {
+            if let Some((ref_tbl, ref_col)) = &rule.fk_target {
+                let q_tbl = transfer::qualify_table(eng, &spec.schema, ref_tbl);
+                let q_col = eng.quote_ident(ref_col);
+                let sql = if eng.is_tds_wire() {
+                    format!("SELECT TOP 200 {} FROM {};", q_col, q_tbl)
+                } else {
+                    format!("SELECT {} FROM {} LIMIT 200;", q_col, q_tbl)
+                };
+                if let Ok(res) = run_query_on_session(sess, &sql).await {
+                    let vals: Vec<CellValue> = res
+                        .rows
+                        .into_iter()
+                        .filter_map(|mut r| (!r.is_empty()).then(|| r.remove(0)))
+                        .filter(|v| !v.is_null())
+                        .collect();
+                    if !vals.is_empty() {
+                        fk_pools.insert(rule.column_name.clone(), vals);
+                    }
+                }
+            }
+        }
+    }
+
+    let seed = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1) as u64;
+    let count = spec.row_count.clamp(1, 5000);
+    let (cols, rows) = datagen::generate_mock_rows(&spec.rules, count, &fk_pools, seed);
+    if cols.is_empty() {
+        return MockGenReport {
+            error: Some("All columns are skipped — select at least one column to generate.".into()),
+            ..Default::default()
+        };
+    }
+
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let db = sess.profile.database.clone();
+        let mut docs = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut obj = serde_json::Map::new();
+            for (ci, col) in cols.iter().enumerate() {
+                let jv = match row.get(ci).unwrap_or(&CellValue::Null) {
+                    CellValue::Null => serde_json::Value::Null,
+                    CellValue::Bool(b) => serde_json::Value::Bool(*b),
+                    CellValue::Int(i) => serde_json::Value::Number((*i).into()),
+                    CellValue::Float(f) => serde_json::Number::from_f64(*f)
+                        .map(serde_json::Value::Number)
+                        .unwrap_or(serde_json::Value::Null),
+                    CellValue::Text(s) => serde_json::Value::String(s.clone()),
+                    CellValue::Bytes(b) => serde_json::Value::String(format!("{} bytes", b.len())),
+                };
+                obj.insert(col.clone(), jv);
+            }
+            docs.push(serde_json::Value::Object(obj));
+        }
+        let mut inserted = 0usize;
+        for chunk in docs.chunks(100) {
+            if let Err(e) = client.run_command(
+                &db,
+                serde_json::json!({ "insert": spec.table, "documents": chunk }),
+            ) {
+                return MockGenReport {
+                    rows_inserted: inserted,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    error: Some(e),
+                };
+            }
+            inserted += chunk.len();
+        }
+        return MockGenReport {
+            rows_inserted: inserted,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            error: None,
+        };
+    }
+
+    let qual = transfer::qualify_table(eng, &spec.schema, &spec.table);
+    let cols_q = cols
+        .iter()
+        .map(|c| eng.quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut inserted = 0usize;
+    for row in &rows {
+        let vals = row
+            .iter()
+            .map(|v| transfer::format_cell_sql_literal(v, eng))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let stmt = format!("INSERT INTO {} ({}) VALUES ({});", qual, cols_q, vals);
+        if let Err(e) = run_query_on_session(sess, &stmt).await {
+            return MockGenReport {
+                rows_inserted: inserted,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: Some(format!("Inserted {} rows, then failed: {}", inserted, e)),
+            };
+        }
+        inserted += 1;
+    }
+
+    MockGenReport {
+        rows_inserted: inserted,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        error: None,
+    }
 }
 
 async fn execute_table_maintenance(
@@ -1648,6 +2625,159 @@ mod tests {
             )
             .await
             .expect("drop PG user");
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn live_docker_pro_suite() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let profiles = docker_dev_profiles();
+        let pg_prof = profiles[0].clone();
+        let my_prof = profiles[1].clone();
+        let ms_prof = profiles[2].clone();
+        let mg_prof = profiles[3].clone();
+
+        rt.block_on(async {
+            let mut sessions = HashMap::new();
+            sessions.insert(pg_prof.id.clone(), open_session(&pg_prof).await.expect("PG"));
+            sessions.insert(my_prof.id.clone(), open_session(&my_prof).await.expect("MySQL"));
+            sessions.insert(ms_prof.id.clone(), open_session(&ms_prof).await.expect("MSSQL"));
+            sessions.insert(mg_prof.id.clone(), open_session(&mg_prof).await.expect("Mongo"));
+
+            // 1. Live Server Monitor across all 4 engines!
+            for cid in [&pg_prof.id, &my_prof.id, &ms_prof.id, &mg_prof.id] {
+                let snap = load_server_monitor(sessions.get_mut(cid).unwrap())
+                    .await
+                    .expect("server monitor");
+                println!(
+                    "[Monitor] {} | metrics={} sessions={} tables={}",
+                    snap.engine_label,
+                    snap.metrics.len(),
+                    snap.sessions.len(),
+                    snap.table_sizes.len()
+                );
+                assert!(!snap.metrics.is_empty());
+            }
+
+            // 2. Live Schema Diff (PG vs MySQL)
+            let pg_sch = introspect_session(sessions.get_mut(&pg_prof.id).unwrap())
+                .await
+                .unwrap();
+            let my_sch = introspect_session(sessions.get_mut(&my_prof.id).unwrap())
+                .await
+                .unwrap();
+            let sdiff = diff::compare_schemas("PG", &pg_sch, "MySQL", &my_sch, EngineKind::MySql);
+            assert!(!sdiff.tables.is_empty());
+            assert!(sdiff.migration_sql.contains("CREATE TABLE"));
+
+            // 3. Visual Table Designer (Create + Index) -> Mock Data Generator -> Backup Dump -> Drop -> Restore!
+            let pg_sess = sessions.get_mut(&pg_prof.id).unwrap();
+            let _ = execute_table_maintenance(
+                pg_sess,
+                "public",
+                "df_pro_test",
+                TableMaintenanceOp::DropTable,
+            )
+            .await;
+
+            let mut draft = designer::draft_new_table(
+                pg_prof.id.clone(),
+                EngineKind::Postgres,
+                "public".into(),
+            );
+            draft.table_name = "df_pro_test".into();
+            draft.indexes.push(crate::models::DesignerIndex {
+                existing: false,
+                name: "idx_df_pro_test_name".into(),
+                columns: "name".into(),
+                is_unique: false,
+                drop_marked: false,
+            });
+            execute_designer_draft(pg_sess, &draft)
+                .await
+                .expect("apply designer DDL");
+
+            let updated_sch = introspect_session(pg_sess).await.unwrap();
+            let tmeta = updated_sch
+                .tables
+                .iter()
+                .find(|t| t.name == "df_pro_test")
+                .expect("df_pro_test created")
+                .clone();
+            let mock_rules = datagen::build_default_mock_rules(&tmeta, &[]);
+            let mock_rep = execute_mock_data(
+                &mut sessions,
+                &MockGenSpec {
+                    conn_id: pg_prof.id.clone(),
+                    schema: "public".into(),
+                    table: "df_pro_test".into(),
+                    row_count: 5,
+                    rules: mock_rules,
+                },
+            )
+            .await;
+            assert!(mock_rep.error.is_none(), "mock error: {:?}", mock_rep.error);
+            assert_eq!(mock_rep.rows_inserted, 5);
+
+            // 4. Backup SQL dump -> Drop -> Restore -> Verify 5 rows restored!
+            let tmp_sql = std::env::temp_dir().join("dataforge_live_pro_backup.sql");
+            let b_rep = execute_backup(
+                &mut sessions,
+                &BackupSpec {
+                    source_conn_id: pg_prof.id.clone(),
+                    tables: vec![("public".into(), "df_pro_test".into())],
+                    include_schema: true,
+                    include_data: true,
+                    include_indexes: true,
+                    format: BackupFormat::SqlDump,
+                    output_path: tmp_sql.to_string_lossy().to_string(),
+                },
+            )
+            .await;
+            assert!(b_rep.errors.is_empty(), "backup errors: {:?}", b_rep.errors);
+            assert_eq!(b_rep.rows_dumped, 5);
+
+            execute_table_maintenance(
+                sessions.get_mut(&pg_prof.id).unwrap(),
+                "public",
+                "df_pro_test",
+                TableMaintenanceOp::DropTable,
+            )
+            .await
+            .expect("drop before restore");
+
+            let r_rep = execute_restore(
+                &mut sessions,
+                &RestoreSpec {
+                    target_conn_id: pg_prof.id.clone(),
+                    input_path: tmp_sql.to_string_lossy().to_string(),
+                    stop_on_error: true,
+                },
+            )
+            .await;
+            assert!(r_rep.errors.is_empty(), "restore errors: {:?}", r_rep.errors);
+            let verify_res = run_script_or_query_on_session(
+                sessions.get_mut(&pg_prof.id).unwrap(),
+                "SELECT COUNT(*) FROM public.df_pro_test; SELECT * FROM public.df_pro_test LIMIT 5;",
+            )
+            .await
+            .expect("multi-statement verify");
+            assert_eq!(verify_res.rows.len(), 5);
+
+            // Clean up
+            let _ = execute_table_maintenance(
+                sessions.get_mut(&pg_prof.id).unwrap(),
+                "public",
+                "df_pro_test",
+                TableMaintenanceOp::DropTable,
+            )
+            .await;
+            let _ = std::fs::remove_file(&tmp_sql);
         });
     }
 }

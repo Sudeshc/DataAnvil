@@ -4,8 +4,14 @@
 use crate::charts::{render_column_profiler, render_result_charts, ChartConfig};
 use crate::connections::{
     docker_dev_profiles, export_connections_to, import_connections_from, load_connections,
-    load_history, parse_connection_uri, sample_db_path, save_connections, save_history,
+    load_history, load_transfer_jobs, parse_connection_uri, sample_db_path, save_connections,
+    save_history, save_transfer_jobs,
 };
+use crate::db::datagen::{build_default_mock_rules, generate_mock_rows};
+use crate::db::designer::{
+    build_designer_statements, common_data_types, draft_alter_table, draft_new_table,
+};
+use crate::db::diff::compare_schemas;
 use crate::db::sqlite::create_sample_database;
 use crate::db::transfer::build_maintenance_sql;
 use crate::db::{spawn_db_worker, DbCommand, DbEvent};
@@ -15,10 +21,17 @@ use crate::export::{to_csv, to_json, to_markdown, to_sql_inserts};
 use crate::filter_bar::{build_visual_where_sql, FilterOp, VisualFilterRule};
 use crate::icons::{paint_chevron, ui_engine_icon, EngineIconKind};
 use crate::models::{
-    CellValue, ConnectionProfile, DataTransferSpec, DbUserInfo, EngineKind, EnvironmentTag,
-    FileImportSpec, MainScreenMode, QueryHistoryEntry, QueryResult, ResultViewTab, RightDrawerTab,
-    SchemaGraph, SqlSnippet, SslMode, TableMaintenanceOp, TransferReport, TransferWriteMode,
-    UserManageOp, UserPrivilegePreset,
+    BackupFormat, BackupReport, BackupSpec, CellValue, ConnectionProfile, DataDiffReport,
+    DataDiffStatus, DataTransferSpec, DbUserInfo, DesignerColumn, DesignerFk, DesignerIndex,
+    DesignerMode, DiffKind, EngineKind, EnvironmentTag, FileImportSpec, MainScreenMode,
+    MockColumnRule, MockGenReport, MockGenSpec, MockGeneratorKind, QueryHistoryEntry, QueryResult,
+    RestoreReport, RestoreSpec, ResultViewTab, RightDrawerTab, SavedTransferJob, SchemaDiffReport,
+    SchemaGraph, ServerMonitorSnapshot, SqlSnippet, SslMode, TableDesignerDraft,
+    TableMaintenanceOp, TransferReport, TransferWriteMode, UserManageOp, UserPrivilegePreset,
+};
+use crate::query_builder::{
+    extract_sql_parameters, substitute_sql_parameters, QbCondition, QbSelectColumn,
+    QueryBuilderState,
 };
 use crate::sql_editor::{
     autocomplete_suggestions, default_snippets, format_sql, highlight_sql,
@@ -59,6 +72,21 @@ enum TableBrowserSubTab {
     Charts,
     Profiler,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferSubTab {
+    DbCopy,
+    ImportFile,
+    BackupDump,
+    RestoreScript,
+    SavedJobs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffSubTab {
+    SchemaDiff,
+    DataDiff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,6 +539,12 @@ struct WorkspaceTab {
     staged_deletes: HashSet<usize>,
     staged_inserts: Vec<BTreeMap<usize, String>>,
     show_autocomplete: bool,
+    /// Named SQL parameters (`:param`, `@param`, `$1`) bound before execution.
+    param_values: BTreeMap<String, String>,
+    /// Pinned result snapshots for side-by-side comparison without losing previous outputs.
+    pinned_results: Vec<(String, QueryResult)>,
+    /// `None` = latest live result; `Some(i)` = viewing `pinned_results[i]`.
+    active_pinned_idx: Option<usize>,
 }
 
 impl WorkspaceTab {
@@ -538,6 +572,9 @@ impl WorkspaceTab {
             staged_deletes: HashSet::new(),
             staged_inserts: Vec::new(),
             show_autocomplete: false,
+            param_values: BTreeMap::new(),
+            pinned_results: Vec::new(),
+            active_pinned_idx: None,
         }
     }
 
@@ -632,8 +669,8 @@ pub struct DataForgeApp {
     // Staged Grid Commit Preview
     pending_sql_preview: Option<(String, u64, Vec<String>)>,
 
-    // Data Transfer / Copy / Sync & File Import State
-    transfer_tab_import: bool,
+    // Data Transfer / Copy / Sync, File Import, Backup/Restore & Saved Jobs State
+    transfer_subtab: TransferSubTab,
     transfer_src_conn: String,
     transfer_dst_conn: String,
     transfer_selected_tables: HashSet<(String, String)>,
@@ -647,12 +684,63 @@ pub struct DataForgeApp {
     transfer_row_limit: usize,
     transfer_running: bool,
     transfer_report: Option<TransferReport>,
+    saved_transfer_jobs: Vec<SavedTransferJob>,
+    new_job_name: String,
     import_file_path: String,
     import_target_conn: String,
     import_target_schema: String,
     import_target_table: String,
     import_replace: bool,
     import_create_missing: bool,
+    backup_src_conn: String,
+    backup_format: BackupFormat,
+    backup_include_schema: bool,
+    backup_include_data: bool,
+    backup_include_indexes: bool,
+    backup_output_path: String,
+    backup_running: bool,
+    backup_report: Option<BackupReport>,
+    restore_target_conn: String,
+    restore_input_path: String,
+    restore_stop_on_error: bool,
+    restore_running: bool,
+    restore_report: Option<RestoreReport>,
+
+    // Schema & Data Diff State
+    diff_subtab: DiffSubTab,
+    diff_src_conn: String,
+    diff_dst_conn: String,
+    schema_diff_report: Option<SchemaDiffReport>,
+    diff_src_table: String,
+    diff_dst_table: String,
+    diff_key_col: String,
+    diff_row_limit: usize,
+    data_diff_running: bool,
+    data_diff_report: Option<DataDiffReport>,
+    data_diff_error: Option<String>,
+
+    // Live Server Monitor & Session Manager State
+    monitor_conn_id: String,
+    monitor_snapshot: Option<ServerMonitorSnapshot>,
+    monitor_loading: bool,
+    monitor_error: Option<String>,
+    monitor_auto_refresh: bool,
+    monitor_last_poll: f64,
+
+    // Visual Table & Index Designer Modal
+    designer_draft: Option<TableDesignerDraft>,
+    designer_applying: bool,
+
+    // Mock / Synthetic Data Generator Modal
+    mock_modal_conn: Option<(String, String, String)>, // (conn_id, schema, table)
+    mock_rules: Vec<MockColumnRule>,
+    mock_row_count: usize,
+    mock_running: bool,
+    mock_report: Option<MockGenReport>,
+
+    // Visual Query Builder Modal
+    show_query_builder: bool,
+    query_builder: QueryBuilderState,
 
     // Table Maintenance Confirmation Modal (Clear / Truncate / Reset / Drop)
     pending_maintenance: Option<(String, String, String, TableMaintenanceOp)>,
@@ -761,7 +849,7 @@ impl DataForgeApp {
             testing_conn: false,
             test_result: None,
             pending_sql_preview: None,
-            transfer_tab_import: false,
+            transfer_subtab: TransferSubTab::DbCopy,
             transfer_src_conn: String::new(),
             transfer_dst_conn: String::new(),
             transfer_selected_tables: HashSet::new(),
@@ -775,12 +863,53 @@ impl DataForgeApp {
             transfer_row_limit: 0,
             transfer_running: false,
             transfer_report: None,
+            saved_transfer_jobs: load_transfer_jobs(),
+            new_job_name: String::new(),
             import_file_path: String::new(),
             import_target_conn: String::new(),
             import_target_schema: String::new(),
             import_target_table: String::new(),
             import_replace: false,
             import_create_missing: true,
+            backup_src_conn: String::new(),
+            backup_format: BackupFormat::SqlDump,
+            backup_include_schema: true,
+            backup_include_data: true,
+            backup_include_indexes: true,
+            backup_output_path: String::new(),
+            backup_running: false,
+            backup_report: None,
+            restore_target_conn: String::new(),
+            restore_input_path: String::new(),
+            restore_stop_on_error: true,
+            restore_running: false,
+            restore_report: None,
+            diff_subtab: DiffSubTab::SchemaDiff,
+            diff_src_conn: String::new(),
+            diff_dst_conn: String::new(),
+            schema_diff_report: None,
+            diff_src_table: String::new(),
+            diff_dst_table: String::new(),
+            diff_key_col: String::new(),
+            diff_row_limit: 500,
+            data_diff_running: false,
+            data_diff_report: None,
+            data_diff_error: None,
+            monitor_conn_id: String::new(),
+            monitor_snapshot: None,
+            monitor_loading: false,
+            monitor_error: None,
+            monitor_auto_refresh: false,
+            monitor_last_poll: 0.0,
+            designer_draft: None,
+            designer_applying: false,
+            mock_modal_conn: None,
+            mock_rules: Vec::new(),
+            mock_row_count: 25,
+            mock_running: false,
+            mock_report: None,
+            show_query_builder: false,
+            query_builder: QueryBuilderState::default(),
             pending_maintenance: None,
             user_mgmt_conn: String::new(),
             users_list: Vec::new(),
@@ -1042,12 +1171,18 @@ impl DataForgeApp {
         let Some(tab) = self.tabs.get_mut(self.active_tab_idx) else {
             return;
         };
-        let sql = tab.sql.trim().to_string();
-        if sql.is_empty() {
+        let raw_sql = tab.sql.trim().to_string();
+        if raw_sql.is_empty() {
             return;
         }
+        let sql = if matches!(tab.kind, TabKind::SqlScript) && !tab.param_values.is_empty() {
+            substitute_sql_parameters(&raw_sql, &tab.param_values)
+        } else {
+            raw_sql
+        };
         tab.running = true;
         tab.error = None;
+        tab.active_pinned_idx = None;
         tab.clear_staged();
         let _ = self.cmd_tx.send(DbCommand::ExecuteQuery {
             conn_id: tab.conn_id.clone(),
@@ -1055,6 +1190,65 @@ impl DataForgeApp {
             sql,
             allow_mutations: false,
         });
+    }
+
+    fn open_table_designer(&mut self, conn_id: &str, table_name: Option<&str>) {
+        let Some(sess) = self.connected.get(conn_id) else {
+            self.status_toast = Some(("Connect to the database first.".into(), true));
+            return;
+        };
+        let engine = sess.profile.engine;
+        let draft = if let Some(tbl_name) = table_name {
+            if let Some(tmeta) = sess
+                .schema
+                .tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(tbl_name))
+            {
+                draft_alter_table(
+                    conn_id.to_string(),
+                    engine,
+                    tmeta,
+                    &sess.schema.indexes,
+                    &sess.schema.foreign_keys,
+                )
+            } else {
+                draft_new_table(conn_id.to_string(), engine, String::new())
+            }
+        } else {
+            let default_schema = if engine.is_postgres_wire() {
+                "public".to_string()
+            } else if engine.is_tds_wire() {
+                "dbo".to_string()
+            } else {
+                String::new()
+            };
+            draft_new_table(conn_id.to_string(), engine, default_schema)
+        };
+        self.designer_draft = Some(draft);
+        self.designer_applying = false;
+    }
+
+    fn open_mock_datagen(&mut self, conn_id: &str, schema: &str, table_name: &str) {
+        let Some(sess) = self.connected.get(conn_id) else {
+            return;
+        };
+        let rules = sess
+            .schema
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(table_name))
+            .map(|t| build_default_mock_rules(t, &sess.schema.foreign_keys))
+            .unwrap_or_default();
+        self.mock_modal_conn = Some((
+            conn_id.to_string(),
+            schema.to_string(),
+            table_name.to_string(),
+        ));
+        self.mock_rules = rules;
+        self.mock_row_count = 25;
+        self.mock_running = false;
+        self.mock_report = None;
     }
 
     fn explain_active_tab_query(&mut self) {
@@ -1440,6 +1634,87 @@ impl DataForgeApp {
                 DbEvent::UserManaged { ok, message } => {
                     self.status_toast = Some((message, !ok));
                 }
+                DbEvent::DataDiffFinished { result } => {
+                    self.data_diff_running = false;
+                    match result {
+                        Ok(rep) => {
+                            self.data_diff_report = Some(rep);
+                            self.data_diff_error = None;
+                        }
+                        Err(e) => {
+                            self.data_diff_error = Some(e);
+                        }
+                    }
+                }
+                DbEvent::DesignerApplied { ok, message } => {
+                    self.designer_applying = false;
+                    self.status_toast = Some((message, !ok));
+                    if ok {
+                        self.designer_draft = None;
+                    }
+                }
+                DbEvent::ServerMonitorLoaded { conn_id, result } => {
+                    if self.monitor_conn_id == conn_id || self.monitor_conn_id.is_empty() {
+                        self.monitor_conn_id = conn_id;
+                        self.monitor_loading = false;
+                        match result {
+                            Ok(snap) => {
+                                self.monitor_snapshot = Some(snap);
+                                self.monitor_error = None;
+                            }
+                            Err(e) => {
+                                self.monitor_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                DbEvent::SessionKilled { ok, message } => {
+                    self.status_toast = Some((message, !ok));
+                }
+                DbEvent::BackupFinished { report } => {
+                    self.backup_running = false;
+                    let ok = report.errors.is_empty();
+                    self.status_toast = Some((
+                        if ok {
+                            format!(
+                                "Backup complete: {} table(s), {} row(s) saved to {}",
+                                report.tables_dumped, report.rows_dumped, report.output_path
+                            )
+                        } else {
+                            format!("Backup finished with {} error(s).", report.errors.len())
+                        },
+                        !ok,
+                    ));
+                    self.backup_report = Some(report);
+                }
+                DbEvent::RestoreFinished { report } => {
+                    self.restore_running = false;
+                    let ok = report.errors.is_empty();
+                    self.status_toast = Some((
+                        format!(
+                            "Restore finished: {} ok, {} failed in {} ms.",
+                            report.statements_executed, report.statements_failed, report.elapsed_ms
+                        ),
+                        !ok,
+                    ));
+                    self.restore_report = Some(report);
+                }
+                DbEvent::MockDataFinished { report } => {
+                    self.mock_running = false;
+                    let ok = report.error.is_none();
+                    self.status_toast = Some((
+                        if let Some(err) = &report.error {
+                            err.clone()
+                        } else {
+                            format!(
+                                "Generated & inserted {} mock row(s) in {} ms.",
+                                report.rows_inserted, report.elapsed_ms
+                            )
+                        },
+                        !ok,
+                    ));
+                    self.mock_report = Some(report);
+                }
             }
         }
     }
@@ -1645,7 +1920,17 @@ impl DataForgeApp {
                         (
                             MainScreenMode::DataTransfer,
                             "COPY",
-                            "Data Copy / Sync & File Import",
+                            "Data Copy / Import / Backup & Restore",
+                        ),
+                        (
+                            MainScreenMode::SchemaDiff,
+                            "DIFF",
+                            "Schema & Data Diff + Migration SQL",
+                        ),
+                        (
+                            MainScreenMode::ServerMonitor,
+                            "MON",
+                            "Live Server Monitor & Active Sessions",
                         ),
                         (
                             MainScreenMode::UserManagement,
@@ -1669,7 +1954,7 @@ impl DataForgeApp {
                         ))
                         .corner_radius(CornerRadius::same(8));
                         if ui
-                            .add_sized([44.0, 38.0], btn)
+                            .add_sized([44.0, 36.0], btn)
                             .on_hover_text(tip)
                             .clicked()
                         {
@@ -1688,9 +1973,23 @@ impl DataForgeApp {
                                         conn_id: target_cid,
                                     });
                                 }
+                            } else if mode == MainScreenMode::ServerMonitor {
+                                let target_cid = self
+                                    .focused_conn_id
+                                    .clone()
+                                    .or_else(|| self.connected.keys().next().cloned())
+                                    .unwrap_or_default();
+                                if !target_cid.is_empty() {
+                                    self.monitor_conn_id = target_cid.clone();
+                                    self.monitor_loading = true;
+                                    self.monitor_error = None;
+                                    let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
+                                        conn_id: target_cid,
+                                    });
+                                }
                             }
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                     }
 
                     ui.separator();
@@ -1768,6 +2067,9 @@ impl DataForgeApp {
         let mut open_er_for: Option<String> = None;
         let mut copy_table_req: Option<(String, String, String)> = None;
         let mut maint_req: Option<(String, String, String, TableMaintenanceOp)> = None;
+        let mut design_table_req: Option<(String, Option<String>)> = None;
+        let mut mock_data_req: Option<(String, String, String)> = None;
+        let mut open_monitor_for: Option<String> = None;
         let mut open_new_conn = false;
 
         let active_table_key: Option<(String, String)> =
@@ -1831,24 +2133,37 @@ impl DataForgeApp {
 
                 let filter = self.explorer_filter.trim().to_lowercase();
                 let mut ordered_profiles = self.profiles.clone();
-                ordered_profiles.sort_by_key(|prof| !self.connected.contains_key(&prof.id));
+                ordered_profiles.sort_by(|a, b| {
+                    let fa = a.folder.trim().to_lowercase();
+                    let fb = b.folder.trim().to_lowercase();
+                    let conn_a = !self.connected.contains_key(&a.id);
+                    let conn_b = !self.connected.contains_key(&b.id);
+                    fa.cmp(&fb)
+                        .then_with(|| conn_a.cmp(&conn_b))
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
 
                 ScrollArea::vertical()
                     .id_salt("always_visible_conn_tree")
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
+                        let mut last_folder: Option<String> = None;
                         for prof in &ordered_profiles {
                             let cid = &prof.id;
                             let is_connected = self.connected.contains_key(cid);
                             let is_connecting = self.connecting_ids.contains(cid);
                             let is_expanded = self.expanded_conns.contains(cid);
                             let is_focused = self.focused_conn_id.as_deref() == Some(cid.as_str());
-                            let ec = p.engine_color(prof.engine);
+                            let ec = prof
+                                .tab_color
+                                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                                .unwrap_or_else(|| p.engine_color(prof.engine));
 
                             // If filter is active, hide unconnected profiles whose name/endpoint doesn't match,
                             // and hide connected profiles with no matching name or child object
                             if !filter.is_empty() {
                                 let name_match = prof.name.to_lowercase().contains(&filter)
+                                    || prof.folder.to_lowercase().contains(&filter)
                                     || prof.summary_endpoint().to_lowercase().contains(&filter);
                                 let obj_match = self.connected.get(cid).is_some_and(|s| {
                                     s.schema.tables.iter().any(|t| {
@@ -1865,6 +2180,23 @@ impl DataForgeApp {
                                 if !name_match && !obj_match {
                                     continue;
                                 }
+                            }
+
+                            // Folder group header when connection has a folder tag
+                            let folder_label = prof.folder.trim().to_string();
+                            if last_folder.as_deref() != Some(folder_label.as_str()) {
+                                if !folder_label.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("▸ {}", folder_label.to_uppercase()))
+                                                .size(10.0)
+                                                .strong()
+                                                .color(p.text_muted),
+                                        );
+                                    });
+                                }
+                                last_folder = Some(folder_label);
                             }
 
                             // Compact DBeaver single-line connection row (non-overlapping chevron + clickable body!)
@@ -2030,8 +2362,16 @@ impl DataForgeApp {
                                             open_new_sql_for = Some(cid.clone());
                                             ui.close_menu();
                                         }
+                                        if ui.button("New Table / Collection...").clicked() {
+                                            design_table_req = Some((cid.clone(), None));
+                                            ui.close_menu();
+                                        }
                                         if ui.button("Open ER Diagram").clicked() {
                                             open_er_for = Some(cid.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Live Server Monitor").clicked() {
+                                            open_monitor_for = Some(cid.clone());
                                             ui.close_menu();
                                         }
                                         if ui.button("Refresh Schema").clicked() {
@@ -2398,6 +2738,21 @@ impl DataForgeApp {
                                                             ui.close_menu();
                                                         }
                                                         ui.separator();
+                                                        if ui.button("Design Table / Indexes...").clicked() {
+                                                            design_table_req = Some((
+                                                                cid.clone(),
+                                                                Some(tbl.name.clone()),
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui.button("Generate Mock Data...").clicked() {
+                                                            mock_data_req = Some((
+                                                                cid.clone(),
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
                                                         if ui.button("Copy / Transfer Table...").clicked() {
                                                             copy_table_req = Some((
                                                                 cid.clone(),
@@ -2653,7 +3008,7 @@ impl DataForgeApp {
             self.screen_mode = MainScreenMode::ErDiagram;
         }
         if let Some((cid, schema, table)) = copy_table_req {
-            self.transfer_tab_import = false;
+            self.transfer_subtab = TransferSubTab::DbCopy;
             self.transfer_src_conn = cid.clone();
             if self.transfer_dst_conn.is_empty() {
                 self.transfer_dst_conn = cid;
@@ -2661,6 +3016,22 @@ impl DataForgeApp {
             self.transfer_selected_tables.clear();
             self.transfer_selected_tables.insert((schema, table));
             self.screen_mode = MainScreenMode::DataTransfer;
+        }
+        if let Some((cid, tbl_opt)) = design_table_req {
+            self.open_table_designer(&cid, tbl_opt.as_deref());
+        }
+        if let Some((cid, schema, table)) = mock_data_req {
+            self.open_mock_datagen(&cid, &schema, &table);
+        }
+        if let Some(cid) = open_monitor_for {
+            self.focused_conn_id = Some(cid.clone());
+            self.monitor_conn_id = cid.clone();
+            self.monitor_loading = true;
+            self.monitor_error = None;
+            self.screen_mode = MainScreenMode::ServerMonitor;
+            let _ = self
+                .cmd_tx
+                .send(DbCommand::LoadServerMonitor { conn_id: cid });
         }
         if let Some(req) = maint_req {
             self.pending_maintenance = Some(req);
@@ -3069,12 +3440,25 @@ impl DataForgeApp {
                 let (eng_opt, badge_col) = self
                     .connected
                     .get(&tab.conn_id)
-                    .map(|s| (Some(s.profile.engine), p.engine_color(s.profile.engine)))
+                    .map(|s| {
+                        let col = s
+                            .profile
+                            .tab_color
+                            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                            .unwrap_or_else(|| p.engine_color(s.profile.engine));
+                        (Some(s.profile.engine), col)
+                    })
                     .or_else(|| {
                         self.profiles
                             .iter()
                             .find(|pr| pr.id == tab.conn_id)
-                            .map(|pr| (Some(pr.engine), p.engine_color(pr.engine)))
+                            .map(|pr| {
+                                let col = pr
+                                    .tab_color
+                                    .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                                    .unwrap_or_else(|| p.engine_color(pr.engine));
+                                (Some(pr.engine), col)
+                            })
                     })
                     .unwrap_or((None, p.accent));
 
@@ -3282,8 +3666,16 @@ impl DataForgeApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.menu_button("Tools ▾", |ui| {
+                            if ui.button("Design Table / Indexes...").clicked() {
+                                self.open_table_designer(&conn_id, Some(&table_name));
+                                ui.close_menu();
+                            }
+                            if ui.button("Generate Mock Data...").clicked() {
+                                self.open_mock_datagen(&conn_id, &schema_name, &table_name);
+                                ui.close_menu();
+                            }
                             if ui.button("Copy / Transfer Table...").clicked() {
-                                self.transfer_tab_import = false;
+                                self.transfer_subtab = TransferSubTab::DbCopy;
                                 self.transfer_src_conn = conn_id.clone();
                                 if self.transfer_dst_conn.is_empty() {
                                     self.transfer_dst_conn = conn_id.clone();
@@ -3852,6 +4244,10 @@ impl DataForgeApp {
                         if ui.button("Format").clicked() {
                             tab.sql = format_sql(&tab.sql);
                         }
+                        if ui.button("Visual Builder").clicked() {
+                            self.query_builder.conn_id = tab.conn_id.clone();
+                            self.show_query_builder = true;
+                        }
                         if ui
                             .selectable_label(tab.show_autocomplete, "Autocomplete")
                             .clicked()
@@ -3941,6 +4337,43 @@ impl DataForgeApp {
         }
 
         ui.add_space(6.0);
+
+        // Named Query Parameters bar (appears automatically whenever `:param`, `@param`, or `$1` is present!)
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            let detected_params = extract_sql_parameters(&tab.sql);
+            if !detected_params.is_empty() {
+                egui::Frame::NONE
+                    .fill(p.subtle_bg)
+                    .stroke(Stroke::new(1.2_f32, p.accent.gamma_multiply(0.55)))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Parameters:")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            for pname in &detected_params {
+                                let entry = tab.param_values.entry(pname.clone()).or_default();
+                                ui.label(
+                                    RichText::new(pname)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(p.text_primary),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(entry)
+                                        .hint_text("value...")
+                                        .desired_width(110.0),
+                                );
+                            }
+                        });
+                    });
+                ui.add_space(5.0);
+            }
+        }
 
         let max_editor_h = (ui.available_height() - 190.0).max(115.0);
         let palette_copy = *p;
@@ -4203,6 +4636,16 @@ impl DataForgeApp {
                                 ui.close_menu();
                             }
                         });
+                        if show_mode_tabs
+                            && ui
+                                .small_button("📌 Pin Result")
+                                .on_hover_text("Pin a snapshot of this result tab to compare later")
+                                .clicked()
+                        {
+                            let n = tab.pinned_results.len() + 1;
+                            let label = format!("Pin {} ({}r)", n, res.rows.len());
+                            tab.pinned_results.push((label, res.clone()));
+                        }
                         if !show_mode_tabs {
                             ui.add(
                                 egui::Label::new(
@@ -4217,6 +4660,49 @@ impl DataForgeApp {
                     });
                 }
             });
+
+            // Pinned Result Tabs strip (when user pins 1+ query results)
+            if show_mode_tabs && !tab.pinned_results.is_empty() {
+                ui.add_space(4.0);
+                let mut remove_pin: Option<usize> = None;
+                let mut swap_to_pin: Option<Option<usize>> = None;
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(tab.active_pinned_idx.is_none(), "Live Result")
+                        .clicked()
+                    {
+                        swap_to_pin = Some(None);
+                    }
+                    for (pi, (plbl, _)) in tab.pinned_results.iter().enumerate() {
+                        let sel = tab.active_pinned_idx == Some(pi);
+                        if ui.selectable_label(sel, format!("📌 {}", plbl)).clicked() {
+                            swap_to_pin = Some(Some(pi));
+                        }
+                        if ui.small_button("×").clicked() {
+                            remove_pin = Some(pi);
+                        }
+                    }
+                });
+                if let Some(target) = swap_to_pin {
+                    if target != tab.active_pinned_idx {
+                        if let Some(idx) = target {
+                            if let Some((_, pinned)) = tab.pinned_results.get(idx).cloned() {
+                                // Save live result at slot 0 if switching from live? Keep simple: display pinned directly by swapping into tab.result only if needed.
+                                tab.result = Some(pinned);
+                                tab.active_pinned_idx = Some(idx);
+                            }
+                        } else {
+                            tab.active_pinned_idx = None;
+                        }
+                    }
+                }
+                if let Some(ri) = remove_pin {
+                    tab.pinned_results.remove(ri);
+                    if tab.active_pinned_idx == Some(ri) {
+                        tab.active_pinned_idx = None;
+                    }
+                }
+            }
         }
 
         if let Some((cid, tid)) = preview_commit {
@@ -5864,10 +6350,68 @@ impl DataForgeApp {
                                         "Enable Read-Only Guard (blocks INSERT, UPDATE, DELETE, DDL)",
                                     );
                                     ui.add_space(6.0);
-                                    ui.checkbox(
-                                        &mut self.editing_profile.save_password,
-                                        "Save password locally in profile store",
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(
+                                            &mut self.editing_profile.save_password,
+                                            "Save password locally",
+                                        );
+                                        pill_badge(
+                                            ui,
+                                            "Windows DPAPI Encrypted Vault",
+                                            p.success_soft,
+                                            p.success,
+                                        );
+                                    });
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Connection Folder / Group:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.editing_profile.folder,
+                                            )
+                                            .hint_text("e.g., Production, Client A, Docker Local")
+                                            .desired_width(280.0),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Tab Accent Color:");
+                                        if ui
+                                            .selectable_label(
+                                                self.editing_profile.tab_color.is_none(),
+                                                "Auto",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.editing_profile.tab_color = None;
+                                        }
+                                        for (cname, rgb) in [
+                                            ("Blue", [59u8, 130, 246]),
+                                            ("Green", [34, 197, 94]),
+                                            ("Amber", [245, 158, 11]),
+                                            ("Red", [239, 68, 68]),
+                                            ("Purple", [168, 85, 247]),
+                                            ("Teal", [20, 184, 166]),
+                                        ] {
+                                            let selected =
+                                                self.editing_profile.tab_color == Some(rgb);
+                                            let c32 = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                            let btn = egui::Button::new(
+                                                RichText::new(cname)
+                                                    .size(11.0)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(c32.gamma_multiply(if selected { 1.0 } else { 0.6 }))
+                                            .stroke(Stroke::new(
+                                                if selected { 2.0_f32 } else { 1.0_f32 },
+                                                if selected { Color32::WHITE } else { c32 },
+                                            ))
+                                            .corner_radius(CornerRadius::same(5));
+                                            if ui.add(btn).clicked() {
+                                                self.editing_profile.tab_color = Some(rgb);
+                                            }
+                                        }
+                                    });
                                     if self.editing_profile.engine != EngineKind::Sqlite {
                                         ui.add_space(10.0);
                                         ui.horizontal(|ui| {
@@ -6298,6 +6842,15 @@ impl DataForgeApp {
                 self.pwd_change_target = Some((uname, host, new_pwd));
             }
         }
+
+        // 5. Visual Table & Index Designer Modal
+        self.render_table_designer_modal(ctx, p);
+
+        // 6. Mock / Synthetic Data Generator Modal
+        self.render_mock_datagen_modal(ctx, p);
+
+        // 7. Visual Query Builder Modal
+        self.render_query_builder_modal(ctx, p);
     }
 
     // ==================== 9. DATA TRANSFER / COPY / IMPORT SCREEN ====================
@@ -6343,63 +6896,60 @@ impl DataForgeApp {
         if self.import_target_conn.is_empty() || !self.connected.contains_key(&self.import_target_conn) {
             self.import_target_conn = active_conns[0].0.clone();
         }
+        if self.backup_src_conn.is_empty() || !self.connected.contains_key(&self.backup_src_conn) {
+            self.backup_src_conn = active_conns[0].0.clone();
+        }
+        if self.restore_target_conn.is_empty()
+            || !self.connected.contains_key(&self.restore_target_conn)
+        {
+            self.restore_target_conn = active_conns[0].0.clone();
+        }
 
         ScrollArea::vertical().show(ui, |ui| {
-            // Header + Mode Switcher
+            // Header + 5-Mode Switcher
             card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Data Transfer, Copy & Import Studio")
+                        RichText::new("Data Transfer, Backup & Restore Studio")
                             .size(16.0)
                             .strong()
                             .color(p.text_primary),
                     );
                     ui.separator();
-                    let db_btn = egui::Button::new(
-                        RichText::new("DB-to-DB Copy / Sync")
-                            .strong()
-                            .color(if !self.transfer_tab_import {
-                                Color32::WHITE
-                            } else {
-                                p.text_primary
-                            }),
-                    )
-                    .fill(if !self.transfer_tab_import {
-                        p.accent_solid
-                    } else {
-                        p.btn_bg
-                    })
-                    .stroke(Stroke::new(1.2_f32, p.btn_border))
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add(db_btn).clicked() {
-                        self.transfer_tab_import = false;
-                    }
-
-                    let imp_btn = egui::Button::new(
-                        RichText::new("Import CSV / JSON File")
-                            .strong()
-                            .color(if self.transfer_tab_import {
-                                Color32::WHITE
-                            } else {
-                                p.text_primary
-                            }),
-                    )
-                    .fill(if self.transfer_tab_import {
-                        p.accent_solid
-                    } else {
-                        p.btn_bg
-                    })
-                    .stroke(Stroke::new(1.2_f32, p.btn_border))
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add(imp_btn).clicked() {
-                        self.transfer_tab_import = true;
+                    for (tab_mode, lbl) in [
+                        (TransferSubTab::DbCopy, "DB-to-DB Copy"),
+                        (TransferSubTab::ImportFile, "Import CSV / JSON"),
+                        (TransferSubTab::BackupDump, "Backup / Dump"),
+                        (TransferSubTab::RestoreScript, "Restore Script"),
+                        (
+                            TransferSubTab::SavedJobs,
+                            "Saved Jobs",
+                        ),
+                    ] {
+                        let active = self.transfer_subtab == tab_mode;
+                        let display = if tab_mode == TransferSubTab::SavedJobs {
+                            format!("{} ({})", lbl, self.saved_transfer_jobs.len())
+                        } else {
+                            lbl.to_string()
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(display)
+                                .strong()
+                                .color(if active { Color32::WHITE } else { p.text_primary }),
+                        )
+                        .fill(if active { p.accent_solid } else { p.btn_bg })
+                        .stroke(Stroke::new(1.2_f32, p.btn_border))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            self.transfer_subtab = tab_mode;
+                        }
                     }
                 });
             });
 
             ui.add_space(10.0);
 
-            if !self.transfer_tab_import {
+            if self.transfer_subtab == TransferSubTab::DbCopy {
                 // Two-column TablePlus Sync + DBeaver Data Transfer Layout
                 ui.columns(2, |cols| {
                     // LEFT: SOURCE CONNECTION & TABLE/COLLECTION CHECKLIST
@@ -6661,10 +7211,51 @@ impl DataForgeApp {
                                     },
                                 });
                             }
+                            ui.separator();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_job_name)
+                                    .hint_text("Template name...")
+                                    .desired_width(150.0),
+                            );
+                            if ui.button("Save Template").clicked() && sel_n > 0 {
+                                let jname = if self.new_job_name.trim().is_empty() {
+                                    format!("Transfer Job #{}", self.saved_transfer_jobs.len() + 1)
+                                } else {
+                                    self.new_job_name.trim().to_string()
+                                };
+                                let job = SavedTransferJob {
+                                    id: format!("job_{}", chrono::Utc::now().timestamp_millis()),
+                                    name: jname.clone(),
+                                    created_at: chrono::Local::now()
+                                        .format("%Y-%m-%d %H:%M")
+                                        .to_string(),
+                                    spec: DataTransferSpec {
+                                        source_conn_id: self.transfer_src_conn.clone(),
+                                        target_conn_id: self.transfer_dst_conn.clone(),
+                                        tables: self
+                                            .transfer_selected_tables
+                                            .iter()
+                                            .cloned()
+                                            .collect(),
+                                        target_schema: self.transfer_target_schema.clone(),
+                                        target_prefix: self.transfer_prefix.clone(),
+                                        target_suffix: self.transfer_suffix.clone(),
+                                        create_if_missing: self.transfer_create_missing,
+                                        include_indexes: self.transfer_include_indexes,
+                                        write_mode: self.transfer_write_mode,
+                                        row_limit_per_table: self.transfer_row_limit,
+                                    },
+                                };
+                                self.saved_transfer_jobs.insert(0, job);
+                                let _ = save_transfer_jobs(&self.saved_transfer_jobs);
+                                self.new_job_name.clear();
+                                self.status_toast =
+                                    Some((format!("Saved transfer template '{}'.", jname), false));
+                            }
                         });
                     });
                 });
-            } else {
+            } else if self.transfer_subtab == TransferSubTab::ImportFile {
                 // CSV / JSON FILE IMPORT & IMPORT-AND-REPLACE
                 card_frame(p).show(ui, |ui| {
                     ui.label(
@@ -6772,6 +7363,318 @@ impl DataForgeApp {
                                 create_if_missing: self.import_create_missing,
                             },
                         });
+                    }
+                });
+            } else if self.transfer_subtab == TransferSubTab::BackupDump {
+                // DATABASE BACKUP / SQL DUMP / JSON ARCHIVE
+                card_frame(p).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Backup Database (SQL Script Dump / JSON Collection Archive)")
+                            .strong()
+                            .size(14.0)
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(8.0);
+                    egui::Grid::new("backup_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Source Connection:");
+                            let cur_lbl = active_conns
+                                .iter()
+                                .find(|(id, _, _, _)| id == &self.backup_src_conn)
+                                .map(|(_, e, n, _)| format!("[{}] {}", e.short_badge(), n))
+                                .unwrap_or_default();
+                            egui::ComboBox::from_id_salt("backup_src_cb")
+                                .width(320.0)
+                                .selected_text(cur_lbl)
+                                .show_ui(ui, |ui| {
+                                    for (cid, eng, name, _) in &active_conns {
+                                        ui.selectable_value(
+                                            &mut self.backup_src_conn,
+                                            cid.clone(),
+                                            format!("[{}] {}", eng.short_badge(), name),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Backup Format:");
+                            egui::ComboBox::from_id_salt("backup_fmt_cb")
+                                .width(280.0)
+                                .selected_text(self.backup_format.label())
+                                .show_ui(ui, |ui| {
+                                    for fmt in [BackupFormat::SqlDump, BackupFormat::JsonArchive] {
+                                        ui.selectable_value(
+                                            &mut self.backup_format,
+                                            fmt,
+                                            fmt.label(),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Output File:");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.backup_output_path)
+                                        .hint_text("Choose output .sql or .json path...")
+                                        .desired_width(360.0),
+                                );
+                                if ui.button("Browse...").clicked() {
+                                    let ext = if self.backup_format == BackupFormat::JsonArchive {
+                                        "json"
+                                    } else {
+                                        "sql"
+                                    };
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_file_name(format!("dataforge_backup.{}", ext))
+                                        .add_filter(ext.to_uppercase(), &[ext])
+                                        .save_file()
+                                    {
+                                        self.backup_output_path =
+                                            path.to_string_lossy().to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    if self.backup_format == BackupFormat::SqlDump {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.backup_include_schema, "Include Schema (DDL)");
+                            ui.checkbox(&mut self.backup_include_data, "Include Data (INSERTs)");
+                            ui.checkbox(&mut self.backup_include_indexes, "Include Indexes");
+                        });
+                    }
+                    ui.add_space(10.0);
+                    if self.backup_running {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Creating backup...");
+                        });
+                    } else if accent_button(ui, p, "Create Backup").clicked()
+                        && !self.backup_output_path.trim().is_empty()
+                    {
+                        self.backup_running = true;
+                        self.backup_report = None;
+                        let _ = self.cmd_tx.send(DbCommand::RunBackup {
+                            spec: BackupSpec {
+                                source_conn_id: self.backup_src_conn.clone(),
+                                tables: Vec::new(), // all tables
+                                include_schema: self.backup_include_schema,
+                                include_data: self.backup_include_data,
+                                include_indexes: self.backup_include_indexes,
+                                format: self.backup_format,
+                                output_path: self.backup_output_path.trim().to_string(),
+                            },
+                        });
+                    }
+                    if let Some(rep) = &self.backup_report {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "✓ Backed up {} table(s), {} row(s) ({} bytes) in {} ms -> {}",
+                                rep.tables_dumped,
+                                rep.rows_dumped,
+                                rep.bytes_written,
+                                rep.elapsed_ms,
+                                rep.output_path
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(if rep.errors.is_empty() {
+                                p.success
+                            } else {
+                                p.warning
+                            }),
+                        );
+                        for err in &rep.errors {
+                            ui.label(RichText::new(format!("✗ {}", err)).color(p.danger));
+                        }
+                    }
+                });
+            } else if self.transfer_subtab == TransferSubTab::RestoreScript {
+                // RESTORE SQL SCRIPT OR JSON ARCHIVE
+                card_frame(p).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Restore Database from SQL Dump (.sql) or JSON Archive (.json)")
+                            .strong()
+                            .size(14.0)
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(8.0);
+                    egui::Grid::new("restore_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Target Connection:");
+                            let cur_lbl = active_conns
+                                .iter()
+                                .find(|(id, _, _, _)| id == &self.restore_target_conn)
+                                .map(|(_, e, n, _)| format!("[{}] {}", e.short_badge(), n))
+                                .unwrap_or_default();
+                            egui::ComboBox::from_id_salt("restore_dst_cb")
+                                .width(320.0)
+                                .selected_text(cur_lbl)
+                                .show_ui(ui, |ui| {
+                                    for (cid, eng, name, _) in &active_conns {
+                                        ui.selectable_value(
+                                            &mut self.restore_target_conn,
+                                            cid.clone(),
+                                            format!("[{}] {}", eng.short_badge(), name),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Script / Archive File:");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.restore_input_path)
+                                        .hint_text("Select .sql or .json backup file...")
+                                        .desired_width(360.0),
+                                );
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("SQL / JSON Backup", &["sql", "json"])
+                                        .pick_file()
+                                    {
+                                        self.restore_input_path =
+                                            path.to_string_lossy().to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        });
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut self.restore_stop_on_error,
+                        "Stop on first statement error (uncheck to continue on errors)",
+                    );
+                    ui.add_space(10.0);
+                    if self.restore_running {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Running restore script...");
+                        });
+                    } else if accent_button(ui, p, "Execute Restore").clicked()
+                        && !self.restore_input_path.trim().is_empty()
+                    {
+                        self.restore_running = true;
+                        self.restore_report = None;
+                        let _ = self.cmd_tx.send(DbCommand::RunRestore {
+                            spec: RestoreSpec {
+                                target_conn_id: self.restore_target_conn.clone(),
+                                input_path: self.restore_input_path.trim().to_string(),
+                                stop_on_error: self.restore_stop_on_error,
+                            },
+                        });
+                    }
+                    if let Some(rep) = &self.restore_report {
+                        ui.add_space(8.0);
+                        for line in &rep.logs {
+                            ui.label(
+                                RichText::new(format!("✓ {}", line))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.success),
+                            );
+                        }
+                        for err in &rep.errors {
+                            ui.label(
+                                RichText::new(format!("✗ {}", err))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.danger),
+                            );
+                        }
+                    }
+                });
+            } else {
+                // SAVED TRANSFER JOB TEMPLATES
+                card_frame(p).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Saved Data Transfer Templates (1-Click Re-Run)")
+                            .strong()
+                            .size(14.0)
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(8.0);
+                    if self.saved_transfer_jobs.is_empty() {
+                        ui.label(
+                            RichText::new("No saved templates yet. Configure a DB-to-DB copy job and click 'Save Template' to store it here.")
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        let mut run_spec: Option<DataTransferSpec> = None;
+                        let mut load_spec: Option<DataTransferSpec> = None;
+                        let mut del_job_idx: Option<usize> = None;
+                        for (idx, job) in self.saved_transfer_jobs.iter().enumerate() {
+                            tile_frame(p, None).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(&job.name)
+                                                .strong()
+                                                .size(13.0)
+                                                .color(p.text_primary),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} -> {} · {} table(s) · {} · Saved {}",
+                                                job.spec.source_conn_id,
+                                                job.spec.target_conn_id,
+                                                job.spec.tables.len(),
+                                                job.spec.write_mode.label(),
+                                                job.created_at
+                                            ))
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .small_button(RichText::new("Delete").color(p.danger))
+                                            .clicked()
+                                        {
+                                            del_job_idx = Some(idx);
+                                        }
+                                        if ui.small_button("Load into Editor").clicked() {
+                                            load_spec = Some(job.spec.clone());
+                                        }
+                                        if accent_button(ui, p, "Run Now").clicked() {
+                                            run_spec = Some(job.spec.clone());
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(spec) = load_spec {
+                            self.transfer_src_conn = spec.source_conn_id;
+                            self.transfer_dst_conn = spec.target_conn_id;
+                            self.transfer_selected_tables = spec.tables.into_iter().collect();
+                            self.transfer_target_schema = spec.target_schema;
+                            self.transfer_prefix = spec.target_prefix;
+                            self.transfer_suffix = spec.target_suffix;
+                            self.transfer_create_missing = spec.create_if_missing;
+                            self.transfer_include_indexes = spec.include_indexes;
+                            self.transfer_write_mode = spec.write_mode;
+                            self.transfer_row_limit = spec.row_limit_per_table;
+                            self.transfer_subtab = TransferSubTab::DbCopy;
+                        }
+                        if let Some(spec) = run_spec {
+                            self.transfer_running = true;
+                            self.transfer_report = None;
+                            self.transfer_subtab = TransferSubTab::DbCopy;
+                            let _ = self.cmd_tx.send(DbCommand::TransferData { spec });
+                        }
+                        if let Some(di) = del_job_idx {
+                            self.saved_transfer_jobs.remove(di);
+                            let _ = save_transfer_jobs(&self.saved_transfer_jobs);
+                        }
                     }
                 });
             }
@@ -7073,6 +7976,1647 @@ impl DataForgeApp {
         });
     }
 
+    // ==================== 11. SCHEMA & DATA DIFF + MIGRATION SQL SCREEN ====================
+
+    fn render_schema_diff_screen(&mut self, ui: &mut Ui, p: &StudioPalette) {
+        let active_conns: Vec<(String, EngineKind, String)> = self
+            .connected
+            .iter()
+            .map(|(cid, s)| (cid.clone(), s.profile.engine, s.profile.name.clone()))
+            .collect();
+
+        if active_conns.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    ui.label(
+                        RichText::new("Connect to at least one database in the left panel to run Schema or Data Diff.")
+                            .size(14.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(36.0);
+                });
+            });
+            return;
+        }
+
+        if self.diff_src_conn.is_empty() || !self.connected.contains_key(&self.diff_src_conn) {
+            self.diff_src_conn = active_conns[0].0.clone();
+        }
+        if self.diff_dst_conn.is_empty() || !self.connected.contains_key(&self.diff_dst_conn) {
+            self.diff_dst_conn = active_conns
+                .get(1)
+                .map(|c| c.0.clone())
+                .unwrap_or_else(|| active_conns[0].0.clone());
+        }
+
+        ScrollArea::vertical().show(ui, |ui| {
+            // Header & mode switcher
+            card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Schema & Data Diff Studio")
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.separator();
+                    for (mode, lbl) in [
+                        (DiffSubTab::SchemaDiff, "Schema Diff & Migration SQL"),
+                        (DiffSubTab::DataDiff, "Row-Level Data Diff & Sync"),
+                    ] {
+                        let active = self.diff_subtab == mode;
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .strong()
+                                .color(if active { Color32::WHITE } else { p.text_primary }),
+                        )
+                        .fill(if active { p.accent_solid } else { p.btn_bg })
+                        .stroke(Stroke::new(1.2_f32, p.btn_border))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            self.diff_subtab = mode;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Source (Desired):").strong().color(p.text_secondary));
+                    let src_lbl = active_conns
+                        .iter()
+                        .find(|(id, _, _)| id == &self.diff_src_conn)
+                        .map(|(_, e, n)| format!("[{}] {}", e.short_badge(), n))
+                        .unwrap_or_default();
+                    egui::ComboBox::from_id_salt("diff_src_cb")
+                        .width(240.0)
+                        .selected_text(src_lbl)
+                        .show_ui(ui, |ui| {
+                            for (cid, eng, name) in &active_conns {
+                                ui.selectable_value(
+                                    &mut self.diff_src_conn,
+                                    cid.clone(),
+                                    format!("[{}] {}", eng.short_badge(), name),
+                                );
+                            }
+                        });
+
+                    ui.label(RichText::new("→  Target (Current):").strong().color(p.text_secondary));
+                    let dst_lbl = active_conns
+                        .iter()
+                        .find(|(id, _, _)| id == &self.diff_dst_conn)
+                        .map(|(_, e, n)| format!("[{}] {}", e.short_badge(), n))
+                        .unwrap_or_default();
+                    egui::ComboBox::from_id_salt("diff_dst_cb")
+                        .width(240.0)
+                        .selected_text(dst_lbl)
+                        .show_ui(ui, |ui| {
+                            for (cid, eng, name) in &active_conns {
+                                ui.selectable_value(
+                                    &mut self.diff_dst_conn,
+                                    cid.clone(),
+                                    format!("[{}] {}", eng.short_badge(), name),
+                                );
+                            }
+                        });
+
+                    if self.diff_subtab == DiffSubTab::SchemaDiff
+                        && accent_button(ui, p, "Compare Schemas").clicked()
+                    {
+                        if let (Some(src), Some(dst)) = (
+                            self.connected.get(&self.diff_src_conn),
+                            self.connected.get(&self.diff_dst_conn),
+                        ) {
+                            let rep = compare_schemas(
+                                &src.profile.name,
+                                &src.schema,
+                                &dst.profile.name,
+                                &dst.schema,
+                                dst.profile.engine,
+                            );
+                            self.schema_diff_report = Some(rep);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            if self.diff_subtab == DiffSubTab::SchemaDiff {
+                let mut open_migration_sql: Option<String> = None;
+                if let Some(rep) = &self.schema_diff_report {
+                    card_frame(p).show(ui, |ui| {
+                        let added = rep.tables.iter().filter(|t| t.kind == DiffKind::Added).count();
+                        let modified = rep
+                            .tables
+                            .iter()
+                            .filter(|t| t.kind == DiffKind::Modified)
+                            .count();
+                        let removed = rep
+                            .tables
+                            .iter()
+                            .filter(|t| t.kind == DiffKind::Removed)
+                            .count();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} -> {}",
+                                    rep.source_label, rep.target_label
+                                ))
+                                .strong()
+                                .size(13.5)
+                                .color(p.text_primary),
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("+{} New", added),
+                                p.success_soft,
+                                p.success,
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("~{} Changed", modified),
+                                p.warning_soft,
+                                p.warning,
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("-{} Extra in Target", removed),
+                                p.danger_soft,
+                                p.danger,
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("={} Identical", rep.identical_tables),
+                                p.subtle_bg,
+                                p.text_secondary,
+                            );
+                        });
+                        ui.add_space(8.0);
+                        if rep.tables.is_empty() {
+                            ui.label(
+                                RichText::new("✓ Schemas are completely in sync!")
+                                    .strong()
+                                    .color(p.success),
+                            );
+                        } else {
+                            for td in &rep.tables {
+                                let (badge, col, bg) = match td.kind {
+                                    DiffKind::Added => ("+ NEW TABLE", p.success, p.success_soft),
+                                    DiffKind::Modified => ("~ MODIFIED", p.warning, p.warning_soft),
+                                    DiffKind::Removed => ("- TARGET ONLY", p.danger, p.danger_soft),
+                                };
+                                tile_frame(p, Some(col)).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        pill_badge(ui, badge, bg, col);
+                                        ui.label(
+                                            RichText::new(&td.table_name)
+                                                .strong()
+                                                .monospace()
+                                                .color(p.text_primary),
+                                        );
+                                    });
+                                    for cd in &td.column_diffs {
+                                        let sym = match cd.kind {
+                                            DiffKind::Added => ("+", p.success),
+                                            DiffKind::Modified => ("~", p.warning),
+                                            DiffKind::Removed => ("-", p.danger),
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "  {} col `{}`: {}  ->  {}",
+                                                sym.0, cd.name, cd.target_spec, cd.source_spec
+                                            ))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(sym.1),
+                                        );
+                                    }
+                                    for ix in &td.index_diffs {
+                                        let sym = if ix.kind == DiffKind::Added { "+" } else { "-" };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "  {} index `{}` {}",
+                                                sym, ix.name, ix.detail
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.accent),
+                                        );
+                                    }
+                                    for fk in &td.fk_diffs {
+                                        let sym = if fk.kind == DiffKind::Added { "+" } else { "-" };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "  {} fk `{}` ({})",
+                                                sym, fk.name, fk.detail
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.purple),
+                                        );
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Generated Migration SQL")
+                                    .strong()
+                                    .size(13.0)
+                                    .color(p.text_primary),
+                            );
+                            if accent_button(ui, p, "Open Migration in SQL Tab").clicked() {
+                                open_migration_sql = Some(rep.migration_sql.clone());
+                            }
+                            if ui.button("Copy SQL").clicked() {
+                                ui.ctx().copy_text(rep.migration_sql.clone());
+                                self.status_toast =
+                                    Some(("Copied migration SQL to clipboard.".into(), false));
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let mut preview = rep.migration_sql.clone();
+                        ScrollArea::vertical()
+                            .id_salt("mig_sql_preview")
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut preview)
+                                        .code_editor()
+                                        .desired_width(ui.available_width())
+                                        .interactive(false),
+                                );
+                            });
+                    });
+                } else {
+                    card_frame(p).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Select Source & Target connections above and click 'Compare Schemas' to inspect table, column, index, and FK differences plus generate 1-click migration SQL.")
+                                .color(p.text_muted),
+                        );
+                    });
+                }
+                if let Some(sql) = open_migration_sql {
+                    self.open_sql_tab(
+                        self.diff_dst_conn.clone(),
+                        "Migration.sql".into(),
+                        sql,
+                        false,
+                    );
+                }
+            } else {
+                // ROW-LEVEL DATA DIFF
+                let src_tables: Vec<(String, String)> = self
+                    .connected
+                    .get(&self.diff_src_conn)
+                    .map(|s| {
+                        s.schema
+                            .tables
+                            .iter()
+                            .filter(|t| !t.is_view)
+                            .map(|t| (t.schema.clone(), t.name.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let dst_tables: Vec<(String, String)> = self
+                    .connected
+                    .get(&self.diff_dst_conn)
+                    .map(|s| {
+                        s.schema
+                            .tables
+                            .iter()
+                            .filter(|t| !t.is_view)
+                            .map(|t| (t.schema.clone(), t.name.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if self.diff_src_table.is_empty() {
+                    if let Some((_, t)) = src_tables.first() {
+                        self.diff_src_table = t.clone();
+                    }
+                }
+                if self.diff_dst_table.is_empty() {
+                    if dst_tables
+                        .iter()
+                        .any(|(_, t)| t.eq_ignore_ascii_case(&self.diff_src_table))
+                    {
+                        self.diff_dst_table = self.diff_src_table.clone();
+                    } else if let Some((_, t)) = dst_tables.first() {
+                        self.diff_dst_table = t.clone();
+                    }
+                }
+
+                card_frame(p).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Source Table:");
+                        egui::ComboBox::from_id_salt("ddiff_src_t")
+                            .width(180.0)
+                            .selected_text(&self.diff_src_table)
+                            .show_ui(ui, |ui| {
+                                for (_, t) in &src_tables {
+                                    ui.selectable_value(&mut self.diff_src_table, t.clone(), t);
+                                }
+                            });
+                        ui.label("Target Table:");
+                        egui::ComboBox::from_id_salt("ddiff_dst_t")
+                            .width(180.0)
+                            .selected_text(&self.diff_dst_table)
+                            .show_ui(ui, |ui| {
+                                for (_, t) in &dst_tables {
+                                    ui.selectable_value(&mut self.diff_dst_table, t.clone(), t);
+                                }
+                            });
+                        ui.label("Key Col (optional):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.diff_key_col)
+                                .hint_text("auto PK / 1st col")
+                                .desired_width(110.0),
+                        );
+                        if self.data_diff_running {
+                            ui.spinner();
+                        } else if accent_button(ui, p, "Compare Rows").clicked()
+                            && !self.diff_src_table.is_empty()
+                            && !self.diff_dst_table.is_empty()
+                        {
+                            let s_sch = src_tables
+                                .iter()
+                                .find(|(_, t)| t == &self.diff_src_table)
+                                .map(|(s, _)| s.clone())
+                                .unwrap_or_default();
+                            let d_sch = dst_tables
+                                .iter()
+                                .find(|(_, t)| t == &self.diff_dst_table)
+                                .map(|(s, _)| s.clone())
+                                .unwrap_or_default();
+                            let key_hint = if self.diff_key_col.trim().is_empty() {
+                                self.connected
+                                    .get(&self.diff_src_conn)
+                                    .and_then(|s| {
+                                        s.schema
+                                            .tables
+                                            .iter()
+                                            .find(|t| t.name == self.diff_src_table)
+                                            .and_then(|t| {
+                                                t.primary_key_columns()
+                                                    .first()
+                                                    .map(|c| (*c).to_string())
+                                            })
+                                    })
+                            } else {
+                                Some(self.diff_key_col.trim().to_string())
+                            };
+                            self.data_diff_running = true;
+                            self.data_diff_error = None;
+                            let _ = self.cmd_tx.send(DbCommand::CompareData {
+                                source_conn_id: self.diff_src_conn.clone(),
+                                source_schema: s_sch,
+                                source_table: self.diff_src_table.clone(),
+                                target_conn_id: self.diff_dst_conn.clone(),
+                                target_schema: d_sch,
+                                target_table: self.diff_dst_table.clone(),
+                                key_col_hint: key_hint,
+                                row_limit: self.diff_row_limit,
+                            });
+                        }
+                    });
+                });
+
+                if let Some(err) = &self.data_diff_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).color(p.danger));
+                }
+
+                let mut open_sync_sql: Option<String> = None;
+                if let Some(rep) = &self.data_diff_report {
+                    ui.add_space(8.0);
+                    card_frame(p).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Data Diff `{}` (key: `{}`) · {} ms",
+                                    rep.table_name, rep.key_column, rep.elapsed_ms
+                                ))
+                                .strong()
+                                .color(p.text_primary),
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("+{} Insert", rep.only_in_source),
+                                p.success_soft,
+                                p.success,
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("~{} Modified", rep.modified_count),
+                                p.warning_soft,
+                                p.warning,
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("-{} Target Only", rep.only_in_target),
+                                p.danger_soft,
+                                p.danger,
+                            );
+                            pill_badge(
+                                ui,
+                                &format!("={} Same", rep.identical_count),
+                                p.subtle_bg,
+                                p.text_secondary,
+                            );
+                            if accent_button(ui, p, "Open Sync SQL in Tab").clicked() {
+                                open_sync_sql = Some(rep.sync_sql.clone());
+                            }
+                        });
+                        ui.add_space(8.0);
+                        if rep.rows.is_empty() {
+                            ui.label(
+                                RichText::new("✓ All compared rows are identical!")
+                                    .strong()
+                                    .color(p.success),
+                            );
+                        } else {
+                            ScrollArea::both()
+                                .id_salt("data_diff_rows")
+                                .max_height(260.0)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("data_diff_grid")
+                                        .striped(true)
+                                        .spacing([12.0, 5.0])
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("Status").strong());
+                                            ui.label(RichText::new("Key").strong());
+                                            for col in &rep.columns {
+                                                ui.label(RichText::new(col).strong());
+                                            }
+                                            ui.end_row();
+                                            for r in rep.rows.iter().take(200) {
+                                                let (lbl, col) = match r.status {
+                                                    DataDiffStatus::OnlyInSource => ("+ SRC", p.success),
+                                                    DataDiffStatus::OnlyInTarget => ("- DST", p.danger),
+                                                    DataDiffStatus::Modified => ("~ DIFF", p.warning),
+                                                };
+                                                ui.label(
+                                                    RichText::new(lbl).monospace().strong().color(col),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&r.key_display)
+                                                        .monospace()
+                                                        .color(p.text_primary),
+                                                );
+                                                for ci in 0..rep.columns.len() {
+                                                    let sv = r
+                                                        .source_values
+                                                        .get(ci)
+                                                        .map(|s| s.as_str())
+                                                        .unwrap_or("");
+                                                    let dv = r
+                                                        .target_values
+                                                        .get(ci)
+                                                        .map(|s| s.as_str())
+                                                        .unwrap_or("");
+                                                    if r.status == DataDiffStatus::Modified
+                                                        && r.changed_cols.contains(&ci)
+                                                    {
+                                                        ui.label(
+                                                            RichText::new(format!("{} -> {}", dv, sv))
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(p.warning),
+                                                        );
+                                                    } else {
+                                                        let txt = if r.status
+                                                            == DataDiffStatus::OnlyInTarget
+                                                        {
+                                                            dv
+                                                        } else {
+                                                            sv
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(txt)
+                                                                .size(11.0)
+                                                                .color(p.text_secondary),
+                                                        );
+                                                    }
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        }
+                    });
+                }
+                if let Some(sql) = open_sync_sql {
+                    self.open_sql_tab(
+                        self.diff_dst_conn.clone(),
+                        format!("Sync_{}.sql", self.diff_dst_table),
+                        sql,
+                        false,
+                    );
+                }
+            }
+        });
+    }
+
+    // ==================== 12. LIVE SERVER MONITOR & ACTIVE SESSIONS SCREEN ====================
+
+    fn render_server_monitor_screen(&mut self, ctx: &Context, ui: &mut Ui, p: &StudioPalette) {
+        let active_conns: Vec<(String, EngineKind, String)> = self
+            .connected
+            .iter()
+            .map(|(cid, s)| (cid.clone(), s.profile.engine, s.profile.name.clone()))
+            .collect();
+
+        if active_conns.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    ui.label(
+                        RichText::new("Connect to a database in the left panel to monitor live sessions and disk usage.")
+                            .size(14.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(36.0);
+                });
+            });
+            return;
+        }
+
+        if self.monitor_conn_id.is_empty() || !self.connected.contains_key(&self.monitor_conn_id) {
+            self.monitor_conn_id = active_conns[0].0.clone();
+            self.monitor_loading = true;
+            let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
+                conn_id: self.monitor_conn_id.clone(),
+            });
+        }
+
+        // Auto-refresh every 5 seconds when toggled on
+        if self.monitor_auto_refresh {
+            let now = ctx.input(|i| i.time);
+            if !self.monitor_loading && (now - self.monitor_last_poll) >= 5.0 {
+                self.monitor_last_poll = now;
+                self.monitor_loading = true;
+                let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
+                    conn_id: self.monitor_conn_id.clone(),
+                });
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+
+        ScrollArea::vertical().show(ui, |ui| {
+            card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Live Server Monitor & Session Manager")
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.separator();
+                    let cur_lbl = active_conns
+                        .iter()
+                        .find(|(id, _, _)| id == &self.monitor_conn_id)
+                        .map(|(_, e, n)| format!("[{}] {}", e.short_badge(), n))
+                        .unwrap_or_default();
+                    let prev = self.monitor_conn_id.clone();
+                    egui::ComboBox::from_id_salt("mon_conn_cb")
+                        .width(260.0)
+                        .selected_text(cur_lbl)
+                        .show_ui(ui, |ui| {
+                            for (cid, eng, name) in &active_conns {
+                                ui.selectable_value(
+                                    &mut self.monitor_conn_id,
+                                    cid.clone(),
+                                    format!("[{}] {}", eng.short_badge(), name),
+                                );
+                            }
+                        });
+                    if self.monitor_conn_id != prev || ui.button("↻ Refresh Now").clicked() {
+                        self.monitor_loading = true;
+                        self.monitor_last_poll = ctx.input(|i| i.time);
+                        let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
+                            conn_id: self.monitor_conn_id.clone(),
+                        });
+                    }
+                    ui.checkbox(&mut self.monitor_auto_refresh, "Auto-Refresh (5s)");
+                    if self.monitor_loading {
+                        ui.spinner();
+                    }
+                });
+            });
+
+            if let Some(err) = &self.monitor_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).color(p.danger));
+            }
+
+            let mut kill_pid: Option<String> = None;
+            if let Some(snap) = &self.monitor_snapshot {
+                ui.add_space(10.0);
+                // KPI metric cards
+                ui.columns(snap.metrics.len().max(1), |cols| {
+                    for (idx, m) in snap.metrics.iter().enumerate() {
+                        if let Some(ui) = cols.get_mut(idx) {
+                            card_frame(p).inner_margin(Margin::same(12)).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&m.label)
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(&m.value)
+                                        .size(20.0)
+                                        .strong()
+                                        .color(if m.accent { p.accent } else { p.text_primary }),
+                                );
+                            });
+                        }
+                    }
+                });
+
+                if let Some(note) = &snap.note {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(note).size(11.5).color(p.warning));
+                }
+
+                ui.add_space(10.0);
+                // Active Sessions & Running Queries
+                card_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Active Sessions & Running Queries ({}) — {} · Captured {}",
+                                snap.sessions.len(),
+                                snap.engine_label,
+                                snap.captured_at
+                            ))
+                            .strong()
+                            .size(13.5)
+                            .color(p.text_primary),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    if snap.sessions.is_empty() {
+                        ui.label(RichText::new("No active sessions reported.").color(p.text_muted));
+                    } else {
+                        ScrollArea::horizontal()
+                            .id_salt("mon_sess_scroll")
+                            .show(ui, |ui| {
+                                egui::Grid::new("mon_sess_grid")
+                                    .striped(true)
+                                    .spacing([12.0, 5.0])
+                                    .show(ui, |ui| {
+                                        for h in [
+                                            "PID", "User", "DB", "State", "Time", "Wait/Client",
+                                            "Query / Command", "Action",
+                                        ] {
+                                            ui.label(
+                                                RichText::new(h)
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(p.text_secondary),
+                                            );
+                                        }
+                                        ui.end_row();
+                                        for s in &snap.sessions {
+                                            ui.label(
+                                                RichText::new(&s.pid)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(p.accent),
+                                            );
+                                            ui.label(&s.user);
+                                            ui.label(&s.database);
+                                            let st_active = s.state.to_lowercase().contains("active")
+                                                || s.state.to_lowercase().contains("running");
+                                            pill_badge(
+                                                ui,
+                                                &s.state,
+                                                if st_active {
+                                                    p.success_soft
+                                                } else {
+                                                    p.subtle_bg
+                                                },
+                                                if st_active {
+                                                    p.success
+                                                } else {
+                                                    p.text_muted
+                                                },
+                                            );
+                                            ui.label(RichText::new(&s.duration_sec).monospace());
+                                            ui.label(
+                                                RichText::new(&s.wait_or_client)
+                                                    .size(11.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            let q_short: String =
+                                                s.query.chars().take(90).collect();
+                                            ui.label(
+                                                RichText::new(q_short)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(p.text_primary),
+                                            )
+                                            .on_hover_text(&s.query);
+                                            if s.can_kill {
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new("Kill").color(p.danger),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    kill_pid = Some(s.pid.clone());
+                                                }
+                                            } else {
+                                                ui.label("—");
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                });
+
+                ui.add_space(10.0);
+                // Table / Collection Disk Size Breakdown
+                card_frame(p).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Top Tables / Collections by Size ({})",
+                            snap.table_sizes.len()
+                        ))
+                        .strong()
+                        .size(13.5)
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    let max_bytes = snap
+                        .table_sizes
+                        .iter()
+                        .map(|t| t.size_bytes)
+                        .max()
+                        .unwrap_or(1)
+                        .max(1) as f32;
+                    egui::Grid::new("mon_sizes_grid")
+                        .striped(true)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Table / Collection").strong());
+                            ui.label(RichText::new("Est. Rows").strong());
+                            ui.label(RichText::new("Disk Size").strong());
+                            ui.label(RichText::new("Share").strong());
+                            ui.end_row();
+                            for ts in &snap.table_sizes {
+                                ui.label(RichText::new(&ts.name).monospace());
+                                ui.label(ts.rows_est.to_string());
+                                ui.label(RichText::new(&ts.size_pretty).monospace().color(p.accent));
+                                let frac = (ts.size_bytes as f32 / max_bytes).clamp(0.03, 1.0);
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(180.0, 12.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(4),
+                                    p.subtle_bg,
+                                );
+                                let fill_rect = egui::Rect::from_min_size(
+                                    rect.min,
+                                    Vec2::new(rect.width() * frac, rect.height()),
+                                );
+                                ui.painter().rect_filled(
+                                    fill_rect,
+                                    CornerRadius::same(4),
+                                    p.accent_solid,
+                                );
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+
+            if let Some(pid) = kill_pid {
+                let _ = self.cmd_tx.send(DbCommand::KillSession {
+                    conn_id: self.monitor_conn_id.clone(),
+                    pid,
+                });
+            }
+        });
+    }
+
+    // ==================== 13. VISUAL TABLE & INDEX DESIGNER MODAL ====================
+
+    fn render_table_designer_modal(&mut self, ctx: &Context, p: &StudioPalette) {
+        let Some(mut draft) = self.designer_draft.clone() else {
+            return;
+        };
+        let mut close_modal = false;
+        let mut apply_now = false;
+        let mut open_ddl_sql: Option<String> = None;
+
+        let title = match draft.mode {
+            DesignerMode::CreateTable => "Visual Table Designer — Create Table",
+            DesignerMode::AlterTable => "Visual Table & Index Designer — Alter Table",
+            DesignerMode::CreateMongoCollection => "MongoDB Collection & Index Designer",
+        };
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(820.0)
+            .default_height(560.0)
+            .show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        pill_badge(
+                            ui,
+                            draft.engine.short_badge(),
+                            p.accent_soft,
+                            p.accent,
+                        );
+                        if !draft.engine.is_mongo_wire() && draft.engine != EngineKind::Sqlite {
+                            ui.label("Schema:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.schema)
+                                    .desired_width(110.0)
+                                    .interactive(draft.mode != DesignerMode::AlterTable),
+                            );
+                        }
+                        ui.label(if draft.engine.is_mongo_wire() {
+                            "Collection:"
+                        } else {
+                            "Table Name:"
+                        });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.table_name)
+                                .desired_width(220.0)
+                                .interactive(draft.mode != DesignerMode::AlterTable),
+                        );
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Columns Grid (for SQL engines)
+                    if !draft.engine.is_mongo_wire() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Columns")
+                                    .strong()
+                                    .size(13.0)
+                                    .color(p.text_primary),
+                            );
+                            if ui.small_button("+ Add Column").clicked() {
+                                let default_ty = common_data_types(draft.engine)
+                                    .get(3)
+                                    .copied()
+                                    .unwrap_or("TEXT")
+                                    .to_string();
+                                draft.columns.push(DesignerColumn {
+                                    original_name: None,
+                                    name: format!("col_{}", draft.columns.len() + 1),
+                                    data_type: default_ty,
+                                    nullable: true,
+                                    is_primary_key: false,
+                                    is_unique: false,
+                                    auto_increment: false,
+                                    default_value: String::new(),
+                                    drop_marked: false,
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let types = common_data_types(draft.engine);
+                        egui::Grid::new("des_cols_grid")
+                            .striped(true)
+                            .spacing([8.0, 5.0])
+                            .show(ui, |ui| {
+                                for h in ["Column Name", "Data Type", "PK", "Not Null", "Unique", "Default", ""] {
+                                    ui.label(RichText::new(h).strong().size(11.0));
+                                }
+                                ui.end_row();
+                                for (i, col) in draft.columns.iter_mut().enumerate() {
+                                    ui.add_enabled(
+                                        !col.drop_marked,
+                                        egui::TextEdit::singleline(&mut col.name)
+                                            .desired_width(140.0),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add_enabled(
+                                            !col.drop_marked,
+                                            egui::TextEdit::singleline(&mut col.data_type)
+                                                .desired_width(120.0),
+                                        );
+                                        egui::ComboBox::from_id_salt(("des_ty", i))
+                                            .width(24.0)
+                                            .selected_text("▾")
+                                            .show_ui(ui, |ui| {
+                                                for &ty in types {
+                                                    if ui.selectable_label(false, ty).clicked() {
+                                                        col.data_type = ty.to_string();
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    ui.checkbox(&mut col.is_primary_key, "");
+                                    let mut nn = !col.nullable;
+                                    if ui.checkbox(&mut nn, "").changed() {
+                                        col.nullable = !nn;
+                                    }
+                                    ui.checkbox(&mut col.is_unique, "");
+                                    ui.add_enabled(
+                                        !col.drop_marked,
+                                        egui::TextEdit::singleline(&mut col.default_value)
+                                            .hint_text("optional")
+                                            .desired_width(110.0),
+                                    );
+                                    if col.drop_marked {
+                                        if ui.small_button("Undo").clicked() {
+                                            col.drop_marked = false;
+                                        }
+                                    } else if ui
+                                        .small_button(RichText::new("Drop").color(p.danger))
+                                        .clicked()
+                                    {
+                                        col.drop_marked = true;
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(10.0);
+                    }
+
+                    // Indexes Grid (SQL + MongoDB)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Indexes")
+                                .strong()
+                                .size(13.0)
+                                .color(p.text_primary),
+                        );
+                        if ui.small_button("+ Add Index").clicked() {
+                            draft.indexes.push(DesignerIndex {
+                                existing: false,
+                                name: format!("idx_{}_{}", draft.table_name, draft.indexes.len() + 1),
+                                columns: String::new(),
+                                is_unique: false,
+                                drop_marked: false,
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if !draft.indexes.is_empty() {
+                        egui::Grid::new("des_idx_grid")
+                            .striped(true)
+                            .spacing([8.0, 5.0])
+                            .show(ui, |ui| {
+                                for h in ["Index Name", "Columns (comma-separated)", "Unique", ""] {
+                                    ui.label(RichText::new(h).strong().size(11.0));
+                                }
+                                ui.end_row();
+                                for ix in &mut draft.indexes {
+                                    ui.add_enabled(
+                                        !ix.existing && !ix.drop_marked,
+                                        egui::TextEdit::singleline(&mut ix.name)
+                                            .desired_width(180.0),
+                                    );
+                                    ui.add_enabled(
+                                        !ix.existing && !ix.drop_marked,
+                                        egui::TextEdit::singleline(&mut ix.columns)
+                                            .hint_text("col1, col2")
+                                            .desired_width(240.0),
+                                    );
+                                    ui.add_enabled(
+                                        !ix.existing && !ix.drop_marked,
+                                        egui::Checkbox::new(&mut ix.is_unique, ""),
+                                    );
+                                    if ix.drop_marked {
+                                        if ui.small_button("Undo").clicked() {
+                                            ix.drop_marked = false;
+                                        }
+                                    } else if ui
+                                        .small_button(RichText::new("Drop").color(p.danger))
+                                        .clicked()
+                                    {
+                                        ix.drop_marked = true;
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+
+                    // Foreign Keys (SQL engines)
+                    if !draft.engine.is_mongo_wire() {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Foreign Keys")
+                                    .strong()
+                                    .size(13.0)
+                                    .color(p.text_primary),
+                            );
+                            if ui.small_button("+ Add FK").clicked() {
+                                draft.foreign_keys.push(DesignerFk {
+                                    existing: false,
+                                    name: format!("fk_{}_{}", draft.table_name, draft.foreign_keys.len() + 1),
+                                    column: String::new(),
+                                    ref_table: String::new(),
+                                    ref_column: "id".into(),
+                                    drop_marked: false,
+                                });
+                            }
+                        });
+                        if !draft.foreign_keys.is_empty() {
+                            egui::Grid::new("des_fk_grid")
+                                .striped(true)
+                                .spacing([8.0, 5.0])
+                                .show(ui, |ui| {
+                                    for h in ["Constraint", "Column", "Ref Table", "Ref Column", ""] {
+                                        ui.label(RichText::new(h).strong().size(11.0));
+                                    }
+                                    ui.end_row();
+                                    for fk in &mut draft.foreign_keys {
+                                        ui.add_enabled(
+                                            !fk.existing && !fk.drop_marked,
+                                            egui::TextEdit::singleline(&mut fk.name)
+                                                .desired_width(140.0),
+                                        );
+                                        ui.add_enabled(
+                                            !fk.existing && !fk.drop_marked,
+                                            egui::TextEdit::singleline(&mut fk.column)
+                                                .desired_width(120.0),
+                                        );
+                                        ui.add_enabled(
+                                            !fk.existing && !fk.drop_marked,
+                                            egui::TextEdit::singleline(&mut fk.ref_table)
+                                                .desired_width(120.0),
+                                        );
+                                        ui.add_enabled(
+                                            !fk.existing && !fk.drop_marked,
+                                            egui::TextEdit::singleline(&mut fk.ref_column)
+                                                .desired_width(100.0),
+                                        );
+                                        if fk.drop_marked {
+                                            if ui.small_button("Undo").clicked() {
+                                                fk.drop_marked = false;
+                                            }
+                                        } else if ui
+                                            .small_button(RichText::new("Drop").color(p.danger))
+                                            .clicked()
+                                        {
+                                            fk.drop_marked = true;
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                    }
+
+                    // Live DDL Preview
+                    ui.add_space(10.0);
+                    let preview_stmts = build_designer_statements(&draft);
+                    let mut preview_text = if preview_stmts.is_empty() {
+                        "-- Make changes above to preview generated DDL".to_string()
+                    } else {
+                        preview_stmts.join("\n\n")
+                    };
+                    ui.label(
+                        RichText::new("Live DDL Preview")
+                            .strong()
+                            .size(12.0)
+                            .color(p.accent),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut preview_text)
+                            .code_editor()
+                            .desired_rows(5)
+                            .desired_width(ui.available_width())
+                            .interactive(false),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.designer_applying {
+                                ui.spinner();
+                            } else if accent_button(ui, p, "Apply DDL").clicked()
+                                && !preview_stmts.is_empty()
+                            {
+                                apply_now = true;
+                            }
+                            if ui.button("Open in SQL Tab").clicked() && !preview_stmts.is_empty() {
+                                open_ddl_sql = Some(preview_stmts.join("\n\n"));
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        if apply_now {
+            self.designer_applying = true;
+            self.designer_draft = Some(draft.clone());
+            let _ = self.cmd_tx.send(DbCommand::ApplyDesigner { draft });
+        } else if let Some(sql) = open_ddl_sql {
+            let cid = draft.conn_id.clone();
+            let tname = draft.table_name.clone();
+            self.designer_draft = None;
+            self.open_sql_tab(cid, format!("DDL_{}.sql", tname), sql, false);
+        } else if close_modal {
+            self.designer_draft = None;
+        } else {
+            self.designer_draft = Some(draft);
+        }
+    }
+
+    // ==================== 14. MOCK / SYNTHETIC DATA GENERATOR MODAL ====================
+
+    fn render_mock_datagen_modal(&mut self, ctx: &Context, p: &StudioPalette) {
+        let Some((cid, schema, table)) = self.mock_modal_conn.clone() else {
+            return;
+        };
+        let mut close_modal = false;
+        let mut run_now = false;
+
+        egui::Window::new(format!("Mock Test Data Generator — {}", table))
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(760.0)
+            .default_height(500.0)
+            .show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Rows / Documents to generate:");
+                        for n in [10usize, 25, 100, 500, 1000] {
+                            if ui
+                                .selectable_label(self.mock_row_count == n, n.to_string())
+                                .clicked()
+                            {
+                                self.mock_row_count = n;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    egui::Grid::new("mock_rules_grid")
+                        .striped(true)
+                        .spacing([10.0, 5.0])
+                        .show(ui, |ui| {
+                            for h in ["Column", "Type", "Generator", "Options"] {
+                                ui.label(RichText::new(h).strong().size(11.5));
+                            }
+                            ui.end_row();
+                            for (i, rule) in self.mock_rules.iter_mut().enumerate() {
+                                ui.label(RichText::new(&rule.column_name).monospace());
+                                ui.label(
+                                    RichText::new(&rule.data_type)
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                                egui::ComboBox::from_id_salt(("mock_gen_cb", i))
+                                    .width(190.0)
+                                    .selected_text(rule.generator.label())
+                                    .show_ui(ui, |ui| {
+                                        for kind in MockGeneratorKind::all() {
+                                            ui.selectable_value(
+                                                &mut rule.generator,
+                                                kind,
+                                                kind.label(),
+                                            );
+                                        }
+                                    });
+                                match rule.generator {
+                                    MockGeneratorKind::StaticValue => {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut rule.static_value)
+                                                .hint_text("constant value")
+                                                .desired_width(140.0),
+                                        );
+                                    }
+                                    MockGeneratorKind::ForeignKeySample => {
+                                        let fk_txt = rule
+                                            .fk_target
+                                            .as_ref()
+                                            .map(|(t, c)| format!("samples {}.{}", t, c))
+                                            .unwrap_or_else(|| "fallback int".into());
+                                        ui.label(RichText::new(fk_txt).size(11.0).color(p.accent));
+                                    }
+                                    _ => {
+                                        ui.label("—");
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Sample Preview (3 synthetic rows)")
+                            .strong()
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                    let (pcols, prows) =
+                        generate_mock_rows(&self.mock_rules, 3, &HashMap::new(), 12345);
+                    ScrollArea::horizontal()
+                        .id_salt("mock_preview_h")
+                        .show(ui, |ui| {
+                            egui::Grid::new("mock_prev_grid")
+                                .striped(true)
+                                .spacing([10.0, 4.0])
+                                .show(ui, |ui| {
+                                    for c in &pcols {
+                                        ui.label(RichText::new(c).strong().size(11.0));
+                                    }
+                                    ui.end_row();
+                                    for r in &prows {
+                                        for cell in r {
+                                            ui.label(
+                                                RichText::new(cell.display_text())
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(p.text_secondary),
+                                            );
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+
+                    if let Some(rep) = &self.mock_report {
+                        ui.add_space(6.0);
+                        if let Some(err) = &rep.error {
+                            ui.label(RichText::new(err).color(p.danger));
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "✓ Inserted {} mock rows in {} ms!",
+                                    rep.rows_inserted, rep.elapsed_ms
+                                ))
+                                .strong()
+                                .color(p.success),
+                            );
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.mock_running {
+                                ui.spinner();
+                            } else if accent_button(
+                                ui,
+                                p,
+                                &format!("Generate & Insert {} Rows", self.mock_row_count),
+                            )
+                            .clicked()
+                            {
+                                run_now = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        if run_now {
+            self.mock_running = true;
+            self.mock_report = None;
+            let _ = self.cmd_tx.send(DbCommand::GenerateMockData {
+                spec: MockGenSpec {
+                    conn_id: cid,
+                    schema,
+                    table,
+                    row_count: self.mock_row_count,
+                    rules: self.mock_rules.clone(),
+                },
+            });
+        }
+        if close_modal {
+            self.mock_modal_conn = None;
+        }
+    }
+
+    // ==================== 15. VISUAL QUERY BUILDER MODAL ====================
+
+    fn render_query_builder_modal(&mut self, ctx: &Context, p: &StudioPalette) {
+        if !self.show_query_builder {
+            return;
+        }
+
+        let target_cid = if self.connected.contains_key(&self.query_builder.conn_id) {
+            self.query_builder.conn_id.clone()
+        } else {
+            self.focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+                .unwrap_or_default()
+        };
+        self.query_builder.conn_id = target_cid.clone();
+
+        let (engine, schema_clone) = self
+            .connected
+            .get(&target_cid)
+            .map(|s| (s.profile.engine, s.schema.clone()))
+            .unwrap_or((EngineKind::Sqlite, SchemaGraph::default()));
+
+        let mut close_modal = false;
+        let mut insert_sql: Option<(String, bool)> = None;
+
+        egui::Window::new("Visual SQL Query Builder (Auto-FK Joins)")
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(860.0)
+            .default_height(580.0)
+            .show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.columns(2, |cols| {
+                        // Left: Available Tables & Columns
+                        cols[0].label(
+                            RichText::new("1. Click Tables to Add (Auto-Joins via Foreign Keys)")
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        cols[0].add_space(4.0);
+                        cols[0].horizontal_wrapped(|ui| {
+                            for tbl in schema_clone.tables.iter().filter(|t| !t.is_view) {
+                                let in_qb = self
+                                    .query_builder
+                                    .base_table
+                                    .eq_ignore_ascii_case(&tbl.name)
+                                    || self
+                                        .query_builder
+                                        .joined_tables
+                                        .iter()
+                                        .any(|jt| jt.eq_ignore_ascii_case(&tbl.name));
+                                if ui.selectable_label(in_qb, &tbl.name).clicked() {
+                                    self.query_builder
+                                        .add_table_with_auto_join(&tbl.name, &schema_clone);
+                                }
+                            }
+                        });
+                        cols[0].add_space(6.0);
+                        if cols[0].small_button("Clear Builder").clicked() {
+                            let cid = self.query_builder.conn_id.clone();
+                            self.query_builder = QueryBuilderState::default();
+                            self.query_builder.conn_id = cid;
+                        }
+
+                        // Columns picker for active tables
+                        cols[0].add_space(8.0);
+                        cols[0].label(
+                            RichText::new("2. Pick Columns to SELECT")
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        let active_tables: Vec<String> =
+                            std::iter::once(self.query_builder.base_table.clone())
+                                .chain(self.query_builder.joined_tables.iter().cloned())
+                                .filter(|t| !t.is_empty())
+                                .collect();
+                        for tname in &active_tables {
+                            if let Some(tmeta) = schema_clone
+                                .tables
+                                .iter()
+                                .find(|t| t.name.eq_ignore_ascii_case(tname))
+                            {
+                                cols[0].label(
+                                    RichText::new(tname).strong().size(11.5).color(p.accent),
+                                );
+                                cols[0].horizontal_wrapped(|ui| {
+                                    for col in &tmeta.columns {
+                                        let already = self.query_builder.selected_cols.iter().any(
+                                            |sc| sc.table == *tname && sc.column == col.name,
+                                        );
+                                        if ui.selectable_label(already, &col.name).clicked() {
+                                            if already {
+                                                self.query_builder.selected_cols.retain(|sc| {
+                                                    !(sc.table == *tname && sc.column == col.name)
+                                                });
+                                            } else {
+                                                self.query_builder.selected_cols.push(
+                                                    QbSelectColumn {
+                                                        table: tname.clone(),
+                                                        column: col.name.clone(),
+                                                        aggregate: String::new(),
+                                                        alias: String::new(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+
+                        // Right: Joins, Aggregates, Filters, Sort & Limit
+                        cols[1].label(
+                            RichText::new("3. Joins, Filters, Aggregates & Limit")
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        cols[1].add_space(4.0);
+                        for (ji, j) in self.query_builder.joins.iter_mut().enumerate() {
+                            cols[1].horizontal(|ui| {
+                                egui::ComboBox::from_id_salt(("qb_jt", ji))
+                                    .width(105.0)
+                                    .selected_text(&j.join_type)
+                                    .show_ui(ui, |ui| {
+                                        for jt in ["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"] {
+                                            ui.selectable_value(
+                                                &mut j.join_type,
+                                                jt.to_string(),
+                                                jt,
+                                            );
+                                        }
+                                    });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} ON {}.{} = {}.{}",
+                                        j.right_table,
+                                        j.left_table,
+                                        j.left_col,
+                                        j.right_table,
+                                        j.right_col
+                                    ))
+                                    .monospace()
+                                    .size(11.0),
+                                );
+                            });
+                        }
+
+                        if !self.query_builder.selected_cols.is_empty() {
+                            cols[1].add_space(6.0);
+                            cols[1].label(RichText::new("Selected Columns & Aggregates:").size(11.5).strong());
+                            for (si, sc) in self.query_builder.selected_cols.iter_mut().enumerate() {
+                                cols[1].horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}.{}", sc.table, sc.column))
+                                            .monospace()
+                                            .size(11.0),
+                                    );
+                                    egui::ComboBox::from_id_salt(("qb_agg", si))
+                                        .width(75.0)
+                                        .selected_text(if sc.aggregate.is_empty() {
+                                            "None"
+                                        } else {
+                                            &sc.aggregate
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for agg in ["", "COUNT", "SUM", "AVG", "MIN", "MAX"] {
+                                                ui.selectable_value(
+                                                    &mut sc.aggregate,
+                                                    agg.to_string(),
+                                                    if agg.is_empty() { "None" } else { agg },
+                                                );
+                                            }
+                                        });
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut sc.alias)
+                                            .hint_text("alias")
+                                            .desired_width(90.0),
+                                    );
+                                });
+                            }
+                        }
+
+                        cols[1].add_space(6.0);
+                        cols[1].horizontal(|ui| {
+                            ui.label(RichText::new("WHERE Conditions:").size(11.5).strong());
+                            if ui.small_button("+ Add Rule").clicked() {
+                                self.query_builder.conditions.push(QbCondition {
+                                    connector: "AND".into(),
+                                    column_expr: String::new(),
+                                    operator: "=".into(),
+                                    value: String::new(),
+                                });
+                            }
+                        });
+                        let mut del_cond = None;
+                        for (ci, c) in self.query_builder.conditions.iter_mut().enumerate() {
+                            cols[1].horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut c.column_expr)
+                                        .hint_text("col")
+                                        .desired_width(105.0),
+                                );
+                                egui::ComboBox::from_id_salt(("qb_op", ci))
+                                    .width(75.0)
+                                    .selected_text(&c.operator)
+                                    .show_ui(ui, |ui| {
+                                        for op in [
+                                            "=", "!=", ">", "<", ">=", "<=", "LIKE", "IS NULL",
+                                            "IS NOT NULL",
+                                        ] {
+                                            ui.selectable_value(&mut c.operator, op.into(), op);
+                                        }
+                                    });
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut c.value)
+                                        .hint_text("value or :param")
+                                        .desired_width(100.0),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    del_cond = Some(ci);
+                                }
+                            });
+                        }
+                        if let Some(di) = del_cond {
+                            self.query_builder.conditions.remove(di);
+                        }
+
+                        cols[1].add_space(6.0);
+                        cols[1].horizontal(|ui| {
+                            ui.label("GROUP BY:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.query_builder.group_by)
+                                    .desired_width(140.0),
+                            );
+                            ui.checkbox(&mut self.query_builder.distinct, "DISTINCT");
+                        });
+                        cols[1].horizontal(|ui| {
+                            ui.label("ORDER BY:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.query_builder.order_by)
+                                    .desired_width(140.0),
+                            );
+                            ui.checkbox(&mut self.query_builder.order_desc, "DESC");
+                            ui.label("LIMIT:");
+                            let mut lim_s = self.query_builder.limit.to_string();
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut lim_s).desired_width(60.0))
+                                .changed()
+                            {
+                                if let Ok(v) = lim_s.parse::<usize>() {
+                                    self.query_builder.limit = v;
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    let mut generated_sql = self.query_builder.build_sql(engine);
+                    ui.label(
+                        RichText::new("Generated SQL Preview")
+                            .strong()
+                            .size(12.0)
+                            .color(p.accent),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut generated_sql)
+                            .code_editor()
+                            .desired_rows(5)
+                            .desired_width(ui.available_width())
+                            .interactive(false),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if accent_button(ui, p, "Run in Workbench").clicked()
+                                && !self.query_builder.base_table.is_empty()
+                            {
+                                insert_sql = Some((generated_sql.clone(), true));
+                            }
+                            if ui.button("Insert into SQL Tab").clicked()
+                                && !self.query_builder.base_table.is_empty()
+                            {
+                                insert_sql = Some((generated_sql.clone(), false));
+                            }
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        if let Some((sql, auto_run)) = insert_sql {
+            self.show_query_builder = false;
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                if matches!(tab.kind, TabKind::SqlScript) {
+                    tab.sql = sql;
+                    if auto_run {
+                        self.run_active_tab_query();
+                    }
+                    return;
+                }
+            }
+            self.open_sql_tab(target_cid, "BuiltQuery.sql".into(), sql, auto_run);
+        } else if close_modal {
+            self.show_query_builder = false;
+        }
+    }
+
     fn upsert_editing_profile(&mut self) {
         if let Some(existing) = self
             .profiles
@@ -7156,6 +9700,12 @@ impl eframe::App for DataForgeApp {
                 }
                 MainScreenMode::DataTransfer => {
                     self.render_data_transfer_screen(ui, &palette);
+                }
+                MainScreenMode::SchemaDiff => {
+                    self.render_schema_diff_screen(ui, &palette);
+                }
+                MainScreenMode::ServerMonitor => {
+                    self.render_server_monitor_screen(ctx, ui, &palette);
                 }
                 MainScreenMode::UserManagement => {
                     self.render_user_management_screen(ui, &palette);

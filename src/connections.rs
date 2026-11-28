@@ -1,7 +1,10 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
-use crate::models::{ConnectionProfile, EngineKind, EnvironmentTag, QueryHistoryEntry, SslMode};
+use crate::models::{
+    ConnectionProfile, EngineKind, EnvironmentTag, QueryHistoryEntry, SavedTransferJob, SslMode,
+};
+use crate::vault::{decrypt_secret, encrypt_secret};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -35,6 +38,10 @@ pub fn history_file_path() -> PathBuf {
     config_dir().join("history.json")
 }
 
+pub fn transfer_jobs_file_path() -> PathBuf {
+    config_dir().join("transfer_jobs.json")
+}
+
 pub fn sample_db_path() -> PathBuf {
     config_dir().join("dataforge_sample_ecommerce.sqlite")
 }
@@ -51,6 +58,7 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     pg.username = "forge".into();
     pg.password = "ForgePass123!".into();
     pg.ssl_mode = SslMode::Prefer;
+    pg.folder = "Docker Local".into();
 
     let mut my = ConnectionProfile::new_default(EngineKind::MySql);
     my.id = "docker_mysql_demo".into();
@@ -62,6 +70,7 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     my.username = "forge".into();
     my.password = "ForgePass123!".into();
     my.ssl_mode = SslMode::Prefer;
+    my.folder = "Docker Local".into();
 
     let mut ms = ConnectionProfile::new_default(EngineKind::MsSql);
     ms.id = "docker_mssql_demo".into();
@@ -74,6 +83,7 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     ms.password = "ForgePass123!".into();
     ms.ssl_mode = SslMode::Prefer;
     ms.trust_server_cert = true;
+    ms.folder = "Docker Local".into();
 
     let mut mg = ConnectionProfile::new_default(EngineKind::MongoDb);
     mg.id = "docker_mongo_demo".into();
@@ -85,6 +95,7 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     mg.username = "forge".into();
     mg.password = "ForgePass123!".into();
     mg.ssl_mode = SslMode::Disable;
+    mg.folder = "Docker Local".into();
 
     vec![pg, my, ms, mg]
 }
@@ -94,7 +105,13 @@ pub fn load_connections() -> Vec<ConnectionProfile> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    serde_json::from_str(&content).unwrap_or_default()
+    let mut profiles: Vec<ConnectionProfile> = serde_json::from_str(&content).unwrap_or_default();
+    for p in &mut profiles {
+        if !p.password.is_empty() {
+            p.password = decrypt_secret(&p.password);
+        }
+    }
+    profiles
 }
 
 pub fn save_connections(profiles: &[ConnectionProfile]) -> Result<(), String> {
@@ -104,6 +121,8 @@ pub fn save_connections(profiles: &[ConnectionProfile]) -> Result<(), String> {
             let mut copy = p.clone();
             if !copy.save_password {
                 copy.password.clear();
+            } else if !copy.password.is_empty() {
+                copy.password = encrypt_secret(&copy.password);
             }
             copy
         })
@@ -112,6 +131,20 @@ pub fn save_connections(profiles: &[ConnectionProfile]) -> Result<(), String> {
         .map_err(|e| format!("Failed to serialize connections: {}", e))?;
     std::fs::write(connections_file_path(), json)
         .map_err(|e| format!("Failed to save connections: {}", e))
+}
+
+pub fn load_transfer_jobs() -> Vec<SavedTransferJob> {
+    let Ok(content) = std::fs::read_to_string(transfer_jobs_file_path()) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&content).unwrap_or_default()
+}
+
+pub fn save_transfer_jobs(jobs: &[SavedTransferJob]) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(jobs)
+        .map_err(|e| format!("Failed to serialize transfer jobs: {}", e))?;
+    std::fs::write(transfer_jobs_file_path(), json)
+        .map_err(|e| format!("Failed to save transfer jobs: {}", e))
 }
 
 pub fn export_connections_to(path: &Path, profiles: &[ConnectionProfile]) -> Result<(), String> {
