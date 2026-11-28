@@ -311,6 +311,7 @@ pub fn accent_button(ui: &mut egui::Ui, p: &StudioPalette, label: &str) -> egui:
     )
 }
 
+#[allow(dead_code)]
 pub fn danger_button(ui: &mut egui::Ui, p: &StudioPalette, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(egui::RichText::new(label).strong().color(p.danger))

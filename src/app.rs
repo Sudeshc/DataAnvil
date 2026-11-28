@@ -19,8 +19,8 @@ use crate::sql_editor::{
     autocomplete_suggestions, default_snippets, format_sql, highlight_sql,
 };
 use crate::theme::{
-    accent_button, apply_studio_theme, card_frame, configure_studio_fonts, danger_button,
-    pill_badge, tile_frame, StudioPalette,
+    accent_button, apply_studio_theme, card_frame, configure_studio_fonts, pill_badge, tile_frame,
+    StudioPalette,
 };
 use egui::{
     Align, Color32, Context, CornerRadius, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
@@ -61,8 +61,122 @@ enum ConnFormTab {
     General,
     Security,
     SshTunnel,
-    PasteUri,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WizardStep {
+    SelectDatabase,
+    ConfigureConnection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WizardCategory {
+    All,
+    Popular,
+    Sql,
+    Embedded,
+    Docker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectByMode {
+    Host,
+    Url,
+}
+
+struct WizardDriverTile {
+    id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    abbr: &'static str,
+    engine: EngineKind,
+    categories: &'static [WizardCategory],
+    preset_id: Option<&'static str>,
+}
+
+const WIZARD_DRIVERS: &[WizardDriverTile] = &[
+    WizardDriverTile {
+        id: "pg",
+        title: "PostgreSQL",
+        subtitle: "Native TLS • Port 5432",
+        abbr: "Pg",
+        engine: EngineKind::Postgres,
+        categories: &[WizardCategory::All, WizardCategory::Popular, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "mysql",
+        title: "MySQL",
+        subtitle: "Native TLS • Port 3306",
+        abbr: "My",
+        engine: EngineKind::MySql,
+        categories: &[WizardCategory::All, WizardCategory::Popular, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "mariadb",
+        title: "MariaDB",
+        subtitle: "MySQL Protocol • Port 3306",
+        abbr: "Ma",
+        engine: EngineKind::MySql,
+        categories: &[WizardCategory::All, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "mssql",
+        title: "SQL Server",
+        subtitle: "TDS / TLS • Port 1433",
+        abbr: "Ms",
+        engine: EngineKind::MsSql,
+        categories: &[WizardCategory::All, WizardCategory::Popular, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "sqlite",
+        title: "SQLite",
+        subtitle: "Embedded Local File",
+        abbr: "Sl",
+        engine: EngineKind::Sqlite,
+        categories: &[WizardCategory::All, WizardCategory::Popular, WizardCategory::Embedded],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "docker_pg",
+        title: "Docker PostgreSQL",
+        subtitle: "127.0.0.1:5439 • Demo DB",
+        abbr: "Pg",
+        engine: EngineKind::Postgres,
+        categories: &[WizardCategory::All, WizardCategory::Docker],
+        preset_id: Some("docker_postgres_demo"),
+    },
+    WizardDriverTile {
+        id: "docker_mysql",
+        title: "Docker MySQL 8.4",
+        subtitle: "127.0.0.1:3309 • Demo DB",
+        abbr: "My",
+        engine: EngineKind::MySql,
+        categories: &[WizardCategory::All, WizardCategory::Docker],
+        preset_id: Some("docker_mysql_demo"),
+    },
+    WizardDriverTile {
+        id: "docker_mssql",
+        title: "Docker SQL Server",
+        subtitle: "127.0.0.1:1439 • Demo DB",
+        abbr: "Ms",
+        engine: EngineKind::MsSql,
+        categories: &[WizardCategory::All, WizardCategory::Docker],
+        preset_id: Some("docker_mssql_demo"),
+    },
+    WizardDriverTile {
+        id: "sample_sqlite",
+        title: "Sample E-Commerce",
+        subtitle: "Bundled Demo SQLite",
+        abbr: "Sl",
+        engine: EngineKind::Sqlite,
+        categories: &[WizardCategory::All, WizardCategory::Embedded, WizardCategory::Docker],
+        preset_id: Some("sample_ecommerce_sqlite"),
+    },
+];
 
 struct ConnectedSession {
     profile: ConnectionProfile,
@@ -190,8 +304,19 @@ pub struct DataForgeApp {
     show_quick_search: bool,
     quick_search_query: String,
 
-    // Connection Manager Wizard Modal
+    // Connections Hub Table Filters
+    hub_search: String,
+    hub_engine_filter: Option<EngineKind>,
+    hub_env_filter: Option<EnvironmentTag>,
+
+    // DBeaver-style 2-Step Connection Wizard Modal
     show_conn_modal: bool,
+    wizard_step: WizardStep,
+    wizard_category: WizardCategory,
+    wizard_driver_filter: String,
+    wizard_selected_driver: String,
+    wizard_is_editing: bool,
+    connect_by_mode: ConnectByMode,
     conn_form_tab: ConnFormTab,
     editing_profile: ConnectionProfile,
     uri_input: String,
@@ -277,7 +402,16 @@ impl DataForgeApp {
             snippets: default_snippets(),
             show_quick_search: false,
             quick_search_query: String::new(),
+            hub_search: String::new(),
+            hub_engine_filter: None,
+            hub_env_filter: None,
             show_conn_modal: false,
+            wizard_step: WizardStep::SelectDatabase,
+            wizard_category: WizardCategory::All,
+            wizard_driver_filter: String::new(),
+            wizard_selected_driver: "pg".into(),
+            wizard_is_editing: false,
+            connect_by_mode: ConnectByMode::Host,
             conn_form_tab: ConnFormTab::General,
             editing_profile,
             uri_input: String::new(),
@@ -302,6 +436,93 @@ impl DataForgeApp {
         let _ = self.cmd_tx.send(DbCommand::Disconnect {
             conn_id: conn_id.to_string(),
         });
+    }
+
+    fn open_new_connection_wizard(&mut self) {
+        self.show_conn_modal = true;
+        self.wizard_step = WizardStep::SelectDatabase;
+        self.wizard_category = WizardCategory::All;
+        self.wizard_driver_filter.clear();
+        self.wizard_selected_driver = "pg".into();
+        self.wizard_is_editing = false;
+        self.connect_by_mode = ConnectByMode::Host;
+        self.conn_form_tab = ConnFormTab::General;
+        self.uri_input.clear();
+        self.test_result = None;
+        self.testing_conn = false;
+    }
+
+    fn open_edit_connection_wizard(&mut self, prof: ConnectionProfile) {
+        self.editing_profile = prof;
+        self.show_conn_modal = true;
+        self.wizard_step = WizardStep::ConfigureConnection;
+        self.wizard_is_editing = true;
+        self.connect_by_mode = ConnectByMode::Host;
+        self.conn_form_tab = ConnFormTab::General;
+        self.uri_input.clear();
+        self.test_result = None;
+        self.testing_conn = false;
+    }
+
+    fn apply_wizard_driver_tile(&mut self, tile_id: &str) {
+        let Some(tile) = WIZARD_DRIVERS.iter().find(|t| t.id == tile_id) else {
+            return;
+        };
+        if let Some(preset_id) = tile.preset_id {
+            if preset_id == "sample_ecommerce_sqlite" {
+                let sp = sample_db_path();
+                if !sp.exists() {
+                    let _ = create_sample_database(&sp);
+                }
+                let mut prof = ConnectionProfile::new_default(EngineKind::Sqlite);
+                prof.id = "sample_ecommerce_sqlite".into();
+                prof.name = "Sample E-Commerce (SQLite)".into();
+                prof.environment = EnvironmentTag::Local;
+                prof.file_path = sp.to_string_lossy().to_string();
+                self.editing_profile = prof;
+            } else if let Some(preset) = docker_dev_profiles()
+                .into_iter()
+                .find(|p| p.id == preset_id)
+            {
+                self.editing_profile = preset;
+            } else {
+                self.editing_profile = ConnectionProfile::new_default(tile.engine);
+            }
+        } else {
+            let mut prof = ConnectionProfile::new_default(tile.engine);
+            if tile.id == "mariadb" {
+                prof.name = "MariaDB@New Connection".into();
+            } else {
+                prof.name = format!("{}@New Connection", tile.title);
+            }
+            self.editing_profile = prof;
+        }
+        self.conn_form_tab = ConnFormTab::General;
+        self.connect_by_mode = ConnectByMode::Host;
+        self.uri_input.clear();
+        self.test_result = None;
+    }
+
+    fn duplicate_profile(&mut self, prof: &ConnectionProfile) {
+        let mut copy = prof.clone();
+        copy.id = format!(
+            "conn_{}_{}",
+            chrono::Utc::now().timestamp_millis(),
+            self.profiles.len() + 1
+        );
+        copy.name = format!("{} (Copy)", prof.name);
+        self.profiles.push(copy);
+        let _ = save_connections(&self.profiles);
+        self.status_toast = Some((format!("Duplicated '{}'.", prof.name), false));
+    }
+
+    fn delete_profile(&mut self, conn_id: &str) {
+        if self.connected.contains_key(conn_id) {
+            self.disconnect_conn(conn_id);
+        }
+        self.profiles.retain(|p| p.id != conn_id);
+        let _ = save_connections(&self.profiles);
+        self.status_toast = Some(("Connection profile deleted.".into(), false));
     }
 
     fn focused_session(&self) -> Option<&ConnectedSession> {
@@ -831,9 +1052,7 @@ impl DataForgeApp {
                     ui.separator();
 
                     if accent_button(ui, p, "+ Connection").clicked() {
-                        self.show_conn_modal = true;
-                        self.conn_form_tab = ConnFormTab::General;
-                        self.test_result = None;
+                        self.open_new_connection_wizard();
                     }
                     if ui.button("+ SQL").clicked() {
                         let cid = self
@@ -1070,17 +1289,20 @@ impl DataForgeApp {
             });
     }
 
-    // ==================== 3. CLEANER DATAGRIP/DBEAVER ALWAYS-VISIBLE LEFT TREE ====================
+    // ==================== 3. COMPACT DBEAVER-STYLE LEFT CONNECTIONS TREE ====================
 
     fn render_persistent_left_panel(&mut self, ctx: &Context, p: &StudioPalette) {
         let mut connect_prof: Option<ConnectionProfile> = None;
         let mut disconnect_id: Option<String> = None;
         let mut refresh_id: Option<String> = None;
         let mut edit_prof: Option<ConnectionProfile> = None;
+        let mut dup_prof: Option<ConnectionProfile> = None;
+        let mut del_id: Option<String> = None;
+        let mut open_new_sql_for: Option<String> = None;
         let mut open_table: Option<(String, String, String, TableBrowserSubTab)> = None;
         let mut open_er_for: Option<String> = None;
+        let mut open_new_conn = false;
 
-        // Track currently open table (conn_id, table_name) for DataGrip-style active row highlight!
         let active_table_key: Option<(String, String)> =
             self.tabs.get(self.active_tab_idx).and_then(|t| match &t.kind {
                 TabKind::TableBrowser { table, .. } => Some((t.conn_id.clone(), table.clone())),
@@ -1089,22 +1311,27 @@ impl DataForgeApp {
 
         egui::SidePanel::left("persistent_db_objects")
             .resizable(true)
-            .default_width(285.0)
-            .min_width(235.0)
+            .default_width(275.0)
+            .min_width(225.0)
             .max_width(450.0)
             .frame(
                 egui::Frame::NONE
                     .fill(p.sidebar_bg)
                     .stroke(Stroke::new(1.2_f32, p.card_border))
-                    .inner_margin(Margin::same(9)),
+                    .inner_margin(Margin::same(8)),
             )
             .show(ctx, |ui| {
+                // DBeaver-style Connections tree header
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("DATABASE NAVIGATOR")
-                            .size(11.0)
-                            .strong()
-                            .color(p.text_muted),
+                        RichText::new(format!(
+                            "CONNECTIONS ({}/{})",
+                            self.connected.len(),
+                            self.profiles.len()
+                        ))
+                        .size(11.0)
+                        .strong()
+                        .color(p.text_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -1118,15 +1345,22 @@ impl DataForgeApp {
                                 });
                             }
                         }
+                        if ui
+                            .small_button("+")
+                            .on_hover_text("New Database Connection")
+                            .clicked()
+                        {
+                            open_new_conn = true;
+                        }
                     });
                 });
                 ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.explorer_filter)
-                        .hint_text("Filter tables, columns, indexes...")
+                        .hint_text("Filter connections or tables...")
                         .desired_width(ui.available_width()),
                 );
-                ui.add_space(7.0);
+                ui.add_space(6.0);
 
                 let filter = self.explorer_filter.trim().to_lowercase();
                 let mut ordered_profiles = self.profiles.clone();
@@ -1135,54 +1369,128 @@ impl DataForgeApp {
                 ScrollArea::vertical()
                     .id_salt("always_visible_conn_tree")
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         for prof in &ordered_profiles {
                             let cid = &prof.id;
                             let is_connected = self.connected.contains_key(cid);
                             let is_connecting = self.connecting_ids.contains(cid);
                             let is_expanded = self.expanded_conns.contains(cid);
+                            let is_focused = self.focused_conn_id.as_deref() == Some(cid.as_str());
                             let ec = p.engine_color(prof.engine);
 
-                            // Single clean bordered container per connection (no noisy boxes inside!)
-                            egui::Frame::NONE
-                                .fill(if is_connected { p.card_bg } else { p.subtle_bg })
-                                .stroke(Stroke::new(
-                                    if is_connected { 1.4_f32 } else { 1.0_f32 },
-                                    if is_connected { ec } else { p.card_border },
-                                ))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::same(8))
+                            // If filter is active, hide unconnected profiles whose name/endpoint doesn't match,
+                            // and hide connected profiles with no matching name or child object
+                            if !filter.is_empty() {
+                                let name_match = prof.name.to_lowercase().contains(&filter)
+                                    || prof.summary_endpoint().to_lowercase().contains(&filter);
+                                let obj_match = self.connected.get(cid).is_some_and(|s| {
+                                    s.schema.tables.iter().any(|t| {
+                                        t.name.to_lowercase().contains(&filter)
+                                            || t.columns
+                                                .iter()
+                                                .any(|c| c.name.to_lowercase().contains(&filter))
+                                    }) || s
+                                        .schema
+                                        .indexes
+                                        .iter()
+                                        .any(|ix| ix.name.to_lowercase().contains(&filter))
+                                });
+                                if !name_match && !obj_match {
+                                    continue;
+                                }
+                            }
+
+                            // Compact DBeaver single-line connection row (scales cleanly to 50+ connections!)
+                            let row_bg = if is_focused && is_connected {
+                                p.card_hover_bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let row_stroke = if is_focused && is_connected {
+                                Stroke::new(1.0_f32, ec.gamma_multiply(0.65))
+                            } else {
+                                Stroke::NONE
+                            };
+
+                            let row_resp = egui::Frame::NONE
+                                .fill(row_bg)
+                                .stroke(row_stroke)
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(5, 4))
                                 .show(ui, |ui| {
-                                    // Connection Header Row
                                     ui.horizontal(|ui| {
-                                        if is_connected {
-                                            let arrow = if is_expanded { "▾" } else { "▸" };
-                                            if ui.small_button(arrow).clicked() {
-                                                if is_expanded {
-                                                    self.expanded_conns.remove(cid);
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if is_connecting {
+                                            ui.spinner();
+                                        } else {
+                                            let arrow = if is_connected && is_expanded {
+                                                "▾"
+                                            } else {
+                                                "▸"
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(arrow)
+                                                            .size(11.0)
+                                                            .color(p.text_muted),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                )
+                                                .clicked()
+                                            {
+                                                if is_connected {
+                                                    if is_expanded {
+                                                        self.expanded_conns.remove(cid);
+                                                    } else {
+                                                        self.expanded_conns.insert(cid.clone());
+                                                    }
+                                                    self.focused_conn_id = Some(cid.clone());
                                                 } else {
-                                                    self.expanded_conns.insert(cid.clone());
+                                                    connect_prof = Some(prof.clone());
                                                 }
-                                                self.focused_conn_id = Some(cid.clone());
                                             }
                                         }
-                                        let (dot_r, _) =
-                                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                        ui.painter().circle_filled(
-                                            dot_r.center(),
-                                            3.5,
-                                            if is_connected { p.success } else { p.text_muted },
+
+                                        // Status dot (green when live, muted when offline)
+                                        let (dot_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(8.0),
+                                            Sense::hover(),
                                         );
+                                        if is_connected {
+                                            ui.painter().circle_filled(
+                                                dot_r.center(),
+                                                3.5,
+                                                p.success,
+                                            );
+                                        } else {
+                                            ui.painter().circle_stroke(
+                                                dot_r.center(),
+                                                3.0,
+                                                Stroke::new(1.2_f32, p.text_muted),
+                                            );
+                                        }
+
+                                        // Mini engine tag (Pg / My / Ms / Sl)
+                                        let eng_abbr = match prof.engine {
+                                            EngineKind::Postgres => "Pg",
+                                            EngineKind::MySql => "My",
+                                            EngineKind::MsSql => "Ms",
+                                            EngineKind::Sqlite => "Sl",
+                                        };
                                         ui.label(
-                                            RichText::new(prof.engine.short_badge())
+                                            RichText::new(eng_abbr)
                                                 .monospace()
-                                                .size(10.0)
+                                                .size(10.5)
                                                 .strong()
                                                 .color(ec),
                                         );
-                                        let name_resp = ui.add(
+
+                                        // Connection name (truncated cleanly)
+                                        let name_lbl = ui.add(
                                             egui::Label::new(
                                                 RichText::new(&prof.name)
-                                                    .size(12.5)
+                                                    .size(12.0)
                                                     .strong()
                                                     .color(if is_connected {
                                                         p.text_primary
@@ -1193,7 +1501,14 @@ impl DataForgeApp {
                                             .truncate()
                                             .sense(Sense::click()),
                                         );
-                                        if name_resp.clicked() {
+                                        if name_lbl.double_clicked() {
+                                            if !is_connected && !is_connecting {
+                                                connect_prof = Some(prof.clone());
+                                            } else if is_connected {
+                                                self.expanded_conns.insert(cid.clone());
+                                                self.focused_conn_id = Some(cid.clone());
+                                            }
+                                        } else if name_lbl.clicked() {
                                             if is_connected {
                                                 if is_expanded {
                                                     self.expanded_conns.remove(cid);
@@ -1201,513 +1516,528 @@ impl DataForgeApp {
                                                     self.expanded_conns.insert(cid.clone());
                                                 }
                                                 self.focused_conn_id = Some(cid.clone());
-                                            } else if !is_connecting {
-                                                connect_prof = Some(prof.clone());
+                                            } else {
+                                                self.focused_conn_id = Some(cid.clone());
                                             }
                                         }
+
+                                        // Subtle right-side indicator (latency if live, or tiny env dot)
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if let Some(sess) = self.connected.get(cid) {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}ms",
+                                                            sess.latency_ms
+                                                        ))
+                                                        .monospace()
+                                                        .size(9.5)
+                                                        .color(p.text_muted),
+                                                    );
+                                                } else if prof.environment
+                                                    == EnvironmentTag::Production
+                                                {
+                                                    let (eb, ef) = p.env_colors(prof.environment);
+                                                    pill_badge(ui, "PROD", eb, ef);
+                                                }
+                                            },
+                                        );
                                     });
+                                })
+                                .response
+                                .interact(Sense::click());
 
-                                    // Compact sub-bar: latency + quick controls OR Connect button
-                                    ui.horizontal(|ui| {
-                                        if is_connecting {
-                                            ui.spinner();
-                                            ui.label(
-                                                RichText::new("Connecting...")
-                                                    .size(10.5)
-                                                    .color(p.accent),
-                                            );
-                                        } else if let Some(sess) = self.connected.get(cid) {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} · {}ms",
-                                                    sess.schema.database_name, sess.latency_ms
-                                                ))
-                                                .size(10.5)
-                                                .color(p.text_muted),
-                                            );
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .small_button("×")
-                                                        .on_hover_text("Disconnect")
-                                                        .clicked()
-                                                    {
-                                                        disconnect_id = Some(cid.clone());
-                                                    }
-                                                    if ui
-                                                        .small_button("↻")
-                                                        .on_hover_text("Refresh schema")
-                                                        .clicked()
-                                                    {
-                                                        refresh_id = Some(cid.clone());
-                                                    }
-                                                    if ui
-                                                        .small_button("ER")
-                                                        .on_hover_text("Open ER Diagram")
-                                                        .clicked()
-                                                    {
-                                                        open_er_for = Some(cid.clone());
-                                                    }
-                                                },
-                                            );
-                                        } else {
-                                            ui.label(
-                                                RichText::new(prof.summary_endpoint())
-                                                    .size(10.5)
-                                                    .color(p.text_muted),
-                                            );
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if accent_button(ui, p, "Connect").clicked() {
-                                                        connect_prof = Some(prof.clone());
-                                                    }
-                                                    if ui.small_button("Edit").clicked() {
-                                                        edit_prof = Some(prof.clone());
-                                                    }
-                                                },
-                                            );
-                                        }
-                                    });
+                            let row_resp = row_resp.on_hover_text(format!(
+                                "{}\n{}\nDouble-click to connect · Right-click for options",
+                                prof.name,
+                                prof.summary_endpoint()
+                            ));
 
-                                    // Clean DataGrip/DBeaver Flat Indented Tree (NO nested inner boxes!)
-                                    if is_connected && is_expanded {
-                                        if let Some(sess) = self.connected.get(cid) {
-                                            ui.add_space(4.0);
-                                            ui.separator();
-                                            ui.add_space(2.0);
+                            row_resp.context_menu(|ui| {
+                                if is_connected {
+                                    if ui.button("New SQL Script").clicked() {
+                                        open_new_sql_for = Some(cid.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Open ER Diagram").clicked() {
+                                        open_er_for = Some(cid.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Refresh Schema").clicked() {
+                                        refresh_id = Some(cid.clone());
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Disconnect").clicked() {
+                                        disconnect_id = Some(cid.clone());
+                                        ui.close_menu();
+                                    }
+                                } else if !is_connecting && ui.button("Connect").clicked() {
+                                    connect_prof = Some(prof.clone());
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Edit Connection...").clicked() {
+                                    edit_prof = Some(prof.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button("Duplicate").clicked() {
+                                    dup_prof = Some(prof.clone());
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(RichText::new("Delete").color(p.danger))
+                                    .clicked()
+                                {
+                                    del_id = Some(cid.clone());
+                                    ui.close_menu();
+                                }
+                            });
 
-                                            let tables_only: Vec<_> = sess
-                                                .schema
-                                                .tables
-                                                .iter()
-                                                .filter(|t| !t.is_view)
-                                                .collect();
-                                            let views_only: Vec<_> = sess
-                                                .schema
-                                                .tables
-                                                .iter()
-                                                .filter(|t| t.is_view)
-                                                .collect();
+                            // Clean DBeaver Flat Indented Object Tree when connected & expanded
+                            if is_connected && is_expanded {
+                                if let Some(sess) = self.connected.get(cid) {
+                                    ui.indent(("conn_indent", cid), |ui| {
+                                        let tables_only: Vec<_> = sess
+                                            .schema
+                                            .tables
+                                            .iter()
+                                            .filter(|t| !t.is_view)
+                                            .collect();
+                                        let views_only: Vec<_> = sess
+                                            .schema
+                                            .tables
+                                            .iter()
+                                            .filter(|t| t.is_view)
+                                            .collect();
 
-                                            // Tables
-                                            egui::CollapsingHeader::new(
-                                                RichText::new(format!(
-                                                    "Tables ({})",
-                                                    tables_only.len()
-                                                ))
-                                                .strong()
-                                                .size(12.0)
-                                                .color(p.text_secondary),
-                                            )
-                                            .id_salt(("dg_tbls", cid))
-                                            .default_open(true)
-                                            .show(ui, |ui| {
-                                                for tbl in &tables_only {
-                                                    let tbl_idxs: Vec<_> = sess
-                                                        .schema
-                                                        .indexes
-                                                        .iter()
-                                                        .filter(|ix| {
-                                                            ix.table_name
-                                                                .eq_ignore_ascii_case(&tbl.name)
-                                                        })
-                                                        .collect();
-                                                    let tbl_fks: Vec<_> = sess
-                                                        .schema
-                                                        .foreign_keys
-                                                        .iter()
-                                                        .filter(|fk| {
-                                                            fk.from_table
-                                                                .eq_ignore_ascii_case(&tbl.name)
-                                                        })
-                                                        .collect();
-                                                    let tbl_trigs: Vec<_> = sess
-                                                        .schema
-                                                        .triggers
-                                                        .iter()
-                                                        .filter(|tr| {
-                                                            tr.table_name
-                                                                .eq_ignore_ascii_case(&tbl.name)
-                                                        })
-                                                        .collect();
+                                        // Tables
+                                        egui::CollapsingHeader::new(
+                                            RichText::new(format!(
+                                                "Tables ({})",
+                                                tables_only.len()
+                                            ))
+                                            .strong()
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                        )
+                                        .id_salt(("dg_tbls", cid))
+                                        .default_open(true)
+                                        .show(ui, |ui| {
+                                            for tbl in &tables_only {
+                                                let tbl_idxs: Vec<_> = sess
+                                                    .schema
+                                                    .indexes
+                                                    .iter()
+                                                    .filter(|ix| {
+                                                        ix.table_name
+                                                            .eq_ignore_ascii_case(&tbl.name)
+                                                    })
+                                                    .collect();
+                                                let tbl_fks: Vec<_> = sess
+                                                    .schema
+                                                    .foreign_keys
+                                                    .iter()
+                                                    .filter(|fk| {
+                                                        fk.from_table
+                                                            .eq_ignore_ascii_case(&tbl.name)
+                                                    })
+                                                    .collect();
+                                                let tbl_trigs: Vec<_> = sess
+                                                    .schema
+                                                    .triggers
+                                                    .iter()
+                                                    .filter(|tr| {
+                                                        tr.table_name
+                                                            .eq_ignore_ascii_case(&tbl.name)
+                                                    })
+                                                    .collect();
 
-                                                    let matches = filter.is_empty()
-                                                        || tbl.name.to_lowercase().contains(&filter)
-                                                        || tbl.columns.iter().any(|c| {
-                                                            c.name.to_lowercase().contains(&filter)
-                                                        })
-                                                        || tbl_idxs.iter().any(|ix| {
-                                                            ix.name.to_lowercase().contains(&filter)
-                                                        });
-                                                    if !matches {
-                                                        continue;
-                                                    }
+                                                let matches = filter.is_empty()
+                                                    || prof.name.to_lowercase().contains(&filter)
+                                                    || tbl.name.to_lowercase().contains(&filter)
+                                                    || tbl.columns.iter().any(|c| {
+                                                        c.name.to_lowercase().contains(&filter)
+                                                    })
+                                                    || tbl_idxs.iter().any(|ix| {
+                                                        ix.name.to_lowercase().contains(&filter)
+                                                    });
+                                                if !matches {
+                                                    continue;
+                                                }
 
-                                                    let is_sel = active_table_key
-                                                        .as_ref()
-                                                        .is_some_and(|(ac, at)| {
-                                                            ac == cid
-                                                                && at.eq_ignore_ascii_case(
-                                                                    &tbl.name,
-                                                                )
-                                                        });
+                                                let is_sel = active_table_key
+                                                    .as_ref()
+                                                    .is_some_and(|(ac, at)| {
+                                                        ac == cid
+                                                            && at.eq_ignore_ascii_case(&tbl.name)
+                                                    });
 
-                                                    // Clean selectable row with highlight (like DataGrip & TablePlus!)
-                                                    let row_frame = egui::Frame::NONE
-                                                        .fill(if is_sel {
-                                                            p.accent_soft
+                                                let row_frame = egui::Frame::NONE
+                                                    .fill(if is_sel {
+                                                        p.accent_soft
+                                                    } else {
+                                                        Color32::TRANSPARENT
+                                                    })
+                                                    .corner_radius(CornerRadius::same(4))
+                                                    .inner_margin(Margin::symmetric(3, 1));
+
+                                                row_frame.show(ui, |ui| {
+                                                    let row_s = tbl
+                                                        .row_count_estimate
+                                                        .map(|n| format!("  {}", n))
+                                                        .unwrap_or_default();
+                                                    let hdr = egui::CollapsingHeader::new(
+                                                        RichText::new(format!(
+                                                            "{}{}",
+                                                            tbl.name, row_s
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(if is_sel {
+                                                            p.accent
                                                         } else {
-                                                            Color32::TRANSPARENT
-                                                        })
-                                                        .corner_radius(CornerRadius::same(5))
-                                                        .inner_margin(Margin::symmetric(4, 2));
-
-                                                    row_frame.show(ui, |ui| {
-                                                        let row_s = tbl
-                                                            .row_count_estimate
-                                                            .map(|n| format!("  {}", n))
-                                                            .unwrap_or_default();
-                                                        let hdr = egui::CollapsingHeader::new(
+                                                            p.text_primary
+                                                        }),
+                                                    )
+                                                    .id_salt(("trow", cid, tbl.qualified_key()))
+                                                    .default_open(false)
+                                                    .show(ui, |ui| {
+                                                        egui::CollapsingHeader::new(
                                                             RichText::new(format!(
-                                                                "{}{}",
-                                                                tbl.name, row_s
+                                                                "Columns ({})",
+                                                                tbl.columns.len()
                                                             ))
-                                                            .size(12.0)
-                                                            .strong()
-                                                            .color(if is_sel {
-                                                                p.accent
-                                                            } else {
-                                                                p.text_primary
-                                                            }),
+                                                            .size(11.0)
+                                                            .color(p.text_secondary),
                                                         )
-                                                        .id_salt(("trow", cid, tbl.qualified_key()))
-                                                        .default_open(!filter.is_empty())
+                                                        .id_salt(("tc", cid, &tbl.name))
+                                                        .default_open(false)
                                                         .show(ui, |ui| {
-                                                            // Clean DBeaver-style child object folders: Columns, Indexes, FKs, Triggers
-                                                            egui::CollapsingHeader::new(
-                                                                RichText::new(format!(
-                                                                    "Columns ({})",
-                                                                    tbl.columns.len()
-                                                                ))
-                                                                .size(11.0)
-                                                                .color(p.text_secondary),
-                                                            )
-                                                            .id_salt(("tc", cid, &tbl.name))
-                                                            .default_open(false)
-                                                            .show(ui, |ui| {
-                                                                for col in &tbl.columns {
-                                                                    ui.horizontal(|ui| {
-                                                                        if col.is_primary_key {
-                                                                            ui.label(
-                                                                                RichText::new("PK")
-                                                                                    .monospace()
-                                                                                    .size(9.5)
-                                                                                    .strong()
-                                                                                    .color(p.gold),
-                                                                            );
-                                                                        } else if col.is_foreign_key
-                                                                        {
-                                                                            ui.label(
-                                                                                RichText::new("FK")
-                                                                                    .monospace()
-                                                                                    .size(9.5)
-                                                                                    .strong()
-                                                                                    .color(
-                                                                                        p.accent,
-                                                                                    ),
-                                                                            );
-                                                                        }
+                                                            for col in &tbl.columns {
+                                                                ui.horizontal(|ui| {
+                                                                    if col.is_primary_key {
                                                                         ui.label(
-                                                                            RichText::new(&col.name)
-                                                                                .size(11.0)
-                                                                                .color(
-                                                                                    p.text_primary,
-                                                                                ),
+                                                                            RichText::new("PK")
+                                                                                .monospace()
+                                                                                .size(9.5)
+                                                                                .strong()
+                                                                                .color(p.gold),
                                                                         );
-                                                                        ui.with_layout(
-                                                                            Layout::right_to_left(
-                                                                                Align::Center,
-                                                                            ),
-                                                                            |ui| {
-                                                                                ui.label(
-                                                                                    RichText::new(
-                                                                                        &col.data_type,
-                                                                                    )
-                                                                                    .monospace()
-                                                                                    .size(9.5)
-                                                                                    .color(
-                                                                                        p.text_muted,
-                                                                                    ),
-                                                                                );
-                                                                            },
+                                                                    } else if col.is_foreign_key {
+                                                                        ui.label(
+                                                                            RichText::new("FK")
+                                                                                .monospace()
+                                                                                .size(9.5)
+                                                                                .strong()
+                                                                                .color(p.accent),
                                                                         );
-                                                                    });
-                                                                }
-                                                            });
-
-                                                            egui::CollapsingHeader::new(
-                                                                RichText::new(format!(
-                                                                    "Indexes ({})",
-                                                                    tbl_idxs.len()
-                                                                ))
-                                                                .size(11.0)
-                                                                .color(p.warning),
-                                                            )
-                                                            .id_salt(("ti", cid, &tbl.name))
-                                                            .default_open(false)
-                                                            .show(ui, |ui| {
-                                                                for ix in &tbl_idxs {
-                                                                    if ui
-                                                                        .add(
-                                                                            egui::Label::new(
+                                                                    }
+                                                                    ui.label(
+                                                                        RichText::new(&col.name)
+                                                                            .size(11.0)
+                                                                            .color(p.text_primary),
+                                                                    );
+                                                                    ui.with_layout(
+                                                                        Layout::right_to_left(
+                                                                            Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.label(
                                                                                 RichText::new(
-                                                                                    format!(
-                                                                                        "{} ({})",
-                                                                                        ix.name,
-                                                                                        ix.columns
-                                                                                            .join(
-                                                                                                ","
-                                                                                            )
-                                                                                    ),
+                                                                                    &col.data_type,
                                                                                 )
                                                                                 .monospace()
-                                                                                .size(10.0)
+                                                                                .size(9.5)
                                                                                 .color(
-                                                                                    if ix.is_primary
-                                                                                    {
-                                                                                        p.gold
-                                                                                    } else {
-                                                                                        p.text_secondary
-                                                                                    },
+                                                                                    p.text_muted,
                                                                                 ),
-                                                                            )
-                                                                            .truncate()
-                                                                            .sense(Sense::click()),
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        open_table = Some((
-                                                                            cid.clone(),
-                                                                            tbl.schema.clone(),
-                                                                            tbl.name.clone(),
-                                                                            TableBrowserSubTab::Indexes,
-                                                                        ));
-                                                                    }
-                                                                }
-                                                            });
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                });
+                                                            }
+                                                        });
 
-                                                            if !tbl_fks.is_empty() {
-                                                                egui::CollapsingHeader::new(
-                                                                    RichText::new(format!(
-                                                                        "Foreign Keys ({})",
-                                                                        tbl_fks.len()
-                                                                    ))
-                                                                    .size(11.0)
-                                                                    .color(p.accent),
-                                                                )
-                                                                .id_salt(("tf", cid, &tbl.name))
-                                                                .default_open(false)
-                                                                .show(ui, |ui| {
-                                                                    for fk in &tbl_fks {
-                                                                        ui.label(
+                                                        egui::CollapsingHeader::new(
+                                                            RichText::new(format!(
+                                                                "Indexes ({})",
+                                                                tbl_idxs.len()
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(p.warning),
+                                                        )
+                                                        .id_salt(("ti", cid, &tbl.name))
+                                                        .default_open(false)
+                                                        .show(ui, |ui| {
+                                                            for ix in &tbl_idxs {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Label::new(
                                                                             RichText::new(format!(
-                                                                                "{} -> {}.{}",
-                                                                                fk.from_column,
-                                                                                fk.to_table,
-                                                                                fk.to_column
+                                                                                "{} ({})",
+                                                                                ix.name,
+                                                                                ix.columns
+                                                                                    .join(",")
                                                                             ))
                                                                             .monospace()
                                                                             .size(10.0)
-                                                                            .color(p.text_muted),
-                                                                        );
-                                                                    }
-                                                                });
-                                                            }
-
-                                                            if !tbl_trigs.is_empty() {
-                                                                egui::CollapsingHeader::new(
-                                                                    RichText::new(format!(
-                                                                        "Triggers ({})",
-                                                                        tbl_trigs.len()
-                                                                    ))
-                                                                    .size(11.0)
-                                                                    .color(p.purple),
-                                                                )
-                                                                .id_salt(("ttr", cid, &tbl.name))
-                                                                .default_open(false)
-                                                                .show(ui, |ui| {
-                                                                    for tr in &tbl_trigs {
-                                                                        ui.label(
-                                                                            RichText::new(&tr.name)
-                                                                                .monospace()
-                                                                                .size(10.0)
-                                                                                .color(p.purple),
-                                                                        );
-                                                                    }
-                                                                });
+                                                                            .color(if ix.is_primary {
+                                                                                p.gold
+                                                                            } else {
+                                                                                p.text_secondary
+                                                                            }),
+                                                                        )
+                                                                        .truncate()
+                                                                        .sense(Sense::click()),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    open_table = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableBrowserSubTab::Indexes,
+                                                                    ));
+                                                                }
                                                             }
                                                         });
 
-                                                        // Double-click table header to open Table Data immediately!
-                                                        if hdr.header_response.double_clicked() {
+                                                        if !tbl_fks.is_empty() {
+                                                            egui::CollapsingHeader::new(
+                                                                RichText::new(format!(
+                                                                    "Foreign Keys ({})",
+                                                                    tbl_fks.len()
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(p.accent),
+                                                            )
+                                                            .id_salt(("tf", cid, &tbl.name))
+                                                            .default_open(false)
+                                                            .show(ui, |ui| {
+                                                                for fk in &tbl_fks {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{} -> {}.{}",
+                                                                            fk.from_column,
+                                                                            fk.to_table,
+                                                                            fk.to_column
+                                                                        ))
+                                                                        .monospace()
+                                                                        .size(10.0)
+                                                                        .color(p.text_muted),
+                                                                    );
+                                                                }
+                                                            });
+                                                        }
+
+                                                        if !tbl_trigs.is_empty() {
+                                                            egui::CollapsingHeader::new(
+                                                                RichText::new(format!(
+                                                                    "Triggers ({})",
+                                                                    tbl_trigs.len()
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(p.purple),
+                                                            )
+                                                            .id_salt(("ttr", cid, &tbl.name))
+                                                            .default_open(false)
+                                                            .show(ui, |ui| {
+                                                                for tr in &tbl_trigs {
+                                                                    ui.label(
+                                                                        RichText::new(&tr.name)
+                                                                            .monospace()
+                                                                            .size(10.0)
+                                                                            .color(p.purple),
+                                                                    );
+                                                                }
+                                                            });
+                                                        }
+                                                    });
+
+                                                    if hdr.header_response.double_clicked() {
+                                                        open_table = Some((
+                                                            cid.clone(),
+                                                            tbl.schema.clone(),
+                                                            tbl.name.clone(),
+                                                            TableBrowserSubTab::Data,
+                                                        ));
+                                                    }
+                                                    hdr.header_response.context_menu(|ui| {
+                                                        if ui.button("Open Data").clicked() {
                                                             open_table = Some((
                                                                 cid.clone(),
                                                                 tbl.schema.clone(),
                                                                 tbl.name.clone(),
                                                                 TableBrowserSubTab::Data,
                                                             ));
+                                                            ui.close_menu();
                                                         }
-                                                        hdr.header_response.context_menu(|ui| {
-                                                            if ui.button("Open Data").clicked() {
-                                                                open_table = Some((
-                                                                    cid.clone(),
-                                                                    tbl.schema.clone(),
-                                                                    tbl.name.clone(),
-                                                                    TableBrowserSubTab::Data,
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui.button("View Columns").clicked() {
-                                                                open_table = Some((
-                                                                    cid.clone(),
-                                                                    tbl.schema.clone(),
-                                                                    tbl.name.clone(),
-                                                                    TableBrowserSubTab::Columns,
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui.button("View Indexes").clicked() {
-                                                                open_table = Some((
-                                                                    cid.clone(),
-                                                                    tbl.schema.clone(),
-                                                                    tbl.name.clone(),
-                                                                    TableBrowserSubTab::Indexes,
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui.button("View DDL").clicked() {
-                                                                open_table = Some((
-                                                                    cid.clone(),
-                                                                    tbl.schema.clone(),
-                                                                    tbl.name.clone(),
-                                                                    TableBrowserSubTab::Ddl,
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                        });
-                                                    });
-                                                }
-                                            });
-
-                                            // Views
-                                            if !views_only.is_empty() {
-                                                egui::CollapsingHeader::new(
-                                                    RichText::new(format!(
-                                                        "Views ({})",
-                                                        views_only.len()
-                                                    ))
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(p.purple),
-                                                )
-                                                .id_salt(("dg_views", cid))
-                                                .default_open(true)
-                                                .show(ui, |ui| {
-                                                    for vw in &views_only {
-                                                        if !filter.is_empty()
-                                                            && !vw
-                                                                .name
-                                                                .to_lowercase()
-                                                                .contains(&filter)
-                                                        {
-                                                            continue;
-                                                        }
-                                                        if ui
-                                                            .add(
-                                                                egui::Label::new(
-                                                                    RichText::new(&vw.name)
-                                                                        .size(12.0)
-                                                                        .color(p.purple),
-                                                                )
-                                                                .truncate()
-                                                                .sense(Sense::click()),
-                                                            )
-                                                            .clicked()
-                                                        {
+                                                        if ui.button("View Columns").clicked() {
                                                             open_table = Some((
                                                                 cid.clone(),
-                                                                vw.schema.clone(),
-                                                                vw.name.clone(),
-                                                                TableBrowserSubTab::Data,
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
+                                                                TableBrowserSubTab::Columns,
                                                             ));
+                                                            ui.close_menu();
                                                         }
-                                                    }
-                                                });
-                                            }
-
-                                            // All Indexes
-                                            if !sess.schema.indexes.is_empty() {
-                                                egui::CollapsingHeader::new(
-                                                    RichText::new(format!(
-                                                        "All Indexes ({})",
-                                                        sess.schema.indexes.len()
-                                                    ))
-                                                    .strong()
-                                                    .size(11.5)
-                                                    .color(p.warning),
-                                                )
-                                                .id_salt(("dg_all_idx", cid))
-                                                .default_open(false)
-                                                .show(ui, |ui| {
-                                                    for ix in &sess.schema.indexes {
-                                                        if !filter.is_empty()
-                                                            && !ix
-                                                                .name
-                                                                .to_lowercase()
-                                                                .contains(&filter)
-                                                            && !ix
-                                                                .table_name
-                                                                .to_lowercase()
-                                                                .contains(&filter)
-                                                        {
-                                                            continue;
-                                                        }
-                                                        if ui
-                                                            .add(
-                                                                egui::Label::new(
-                                                                    RichText::new(format!(
-                                                                        "{} · {}",
-                                                                        ix.table_name, ix.name
-                                                                    ))
-                                                                    .monospace()
-                                                                    .size(10.5)
-                                                                    .color(p.text_secondary),
-                                                                )
-                                                                .truncate()
-                                                                .sense(Sense::click()),
-                                                            )
-                                                            .clicked()
-                                                        {
+                                                        if ui.button("View Indexes").clicked() {
                                                             open_table = Some((
                                                                 cid.clone(),
-                                                                ix.table_schema.clone(),
-                                                                ix.table_name.clone(),
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
                                                                 TableBrowserSubTab::Indexes,
                                                             ));
+                                                            ui.close_menu();
                                                         }
-                                                    }
+                                                        if ui.button("View DDL").clicked() {
+                                                            open_table = Some((
+                                                                cid.clone(),
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
+                                                                TableBrowserSubTab::Ddl,
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
+                                                    });
                                                 });
                                             }
+                                        });
+
+                                        // Views
+                                        if !views_only.is_empty() {
+                                            egui::CollapsingHeader::new(
+                                                RichText::new(format!(
+                                                    "Views ({})",
+                                                    views_only.len()
+                                                ))
+                                                .strong()
+                                                .size(11.5)
+                                                .color(p.purple),
+                                            )
+                                            .id_salt(("dg_views", cid))
+                                            .default_open(false)
+                                            .show(ui, |ui| {
+                                                for vw in &views_only {
+                                                    if !filter.is_empty()
+                                                        && !prof.name.to_lowercase().contains(&filter)
+                                                        && !vw.name.to_lowercase().contains(&filter)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                RichText::new(&vw.name)
+                                                                    .size(11.5)
+                                                                    .color(p.purple),
+                                                            )
+                                                            .truncate()
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        open_table = Some((
+                                                            cid.clone(),
+                                                            vw.schema.clone(),
+                                                            vw.name.clone(),
+                                                            TableBrowserSubTab::Data,
+                                                        ));
+                                                    }
+                                                }
+                                            });
                                         }
-                                    }
-                                });
-                            ui.add_space(6.0);
+
+                                        // Indexes
+                                        if !sess.schema.indexes.is_empty() {
+                                            egui::CollapsingHeader::new(
+                                                RichText::new(format!(
+                                                    "Indexes ({})",
+                                                    sess.schema.indexes.len()
+                                                ))
+                                                .strong()
+                                                .size(11.5)
+                                                .color(p.warning),
+                                            )
+                                            .id_salt(("dg_all_idx", cid))
+                                            .default_open(false)
+                                            .show(ui, |ui| {
+                                                for ix in &sess.schema.indexes {
+                                                    if !filter.is_empty()
+                                                        && !prof.name.to_lowercase().contains(&filter)
+                                                        && !ix.name.to_lowercase().contains(&filter)
+                                                        && !ix
+                                                            .table_name
+                                                            .to_lowercase()
+                                                            .contains(&filter)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "{} · {}",
+                                                                    ix.table_name, ix.name
+                                                                ))
+                                                                .monospace()
+                                                                .size(10.5)
+                                                                .color(p.text_secondary),
+                                                            )
+                                                            .truncate()
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        open_table = Some((
+                                                            cid.clone(),
+                                                            ix.table_schema.clone(),
+                                                            ix.table_name.clone(),
+                                                            TableBrowserSubTab::Indexes,
+                                                        ));
+                                                    }
+                                                }
+                                            });
+                                        }
+
+                                        // Table Triggers
+                                        if !sess.schema.triggers.is_empty() {
+                                            egui::CollapsingHeader::new(
+                                                RichText::new(format!(
+                                                    "Table Triggers ({})",
+                                                    sess.schema.triggers.len()
+                                                ))
+                                                .strong()
+                                                .size(11.5)
+                                                .color(p.purple),
+                                            )
+                                            .id_salt(("dg_all_trig", cid))
+                                            .default_open(false)
+                                            .show(ui, |ui| {
+                                                for tr in &sess.schema.triggers {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} · {}",
+                                                            tr.table_name, tr.name
+                                                        ))
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(p.text_secondary),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                            }
                         }
                     });
             });
 
+        if open_new_conn {
+            self.open_new_connection_wizard();
+        }
         if let Some(prof) = connect_prof {
             self.connect_profile(prof);
         }
@@ -1718,10 +2048,17 @@ impl DataForgeApp {
             let _ = self.cmd_tx.send(DbCommand::RefreshSchema { conn_id: cid });
         }
         if let Some(prof) = edit_prof {
-            self.editing_profile = prof;
-            self.show_conn_modal = true;
-            self.conn_form_tab = ConnFormTab::General;
-            self.test_result = None;
+            self.open_edit_connection_wizard(prof);
+        }
+        if let Some(prof) = dup_prof {
+            self.duplicate_profile(&prof);
+        }
+        if let Some(cid) = del_id {
+            self.delete_profile(&cid);
+        }
+        if let Some(cid) = open_new_sql_for {
+            let n = self.next_tab_id;
+            self.open_sql_tab(cid, format!("Query {}.sql", n), String::new(), false);
         }
         if let Some((cid, schema, table, subtab)) = open_table {
             self.open_table_browser(cid, schema, table, subtab);
@@ -1732,174 +2069,352 @@ impl DataForgeApp {
         }
     }
 
-    // ==================== 4. MAIN RIGHT PANEL: CONNECTIONS HUB ====================
+    // ==================== 4. MAIN RIGHT PANEL: SCALABLE CONNECTIONS TABLE ====================
 
     fn render_connections_hub(&mut self, ui: &mut Ui, p: &StudioPalette) {
         let mut connect_prof: Option<ConnectionProfile> = None;
         let mut disconnect_id: Option<String> = None;
         let mut edit_prof: Option<ConnectionProfile> = None;
+        let mut dup_prof: Option<ConnectionProfile> = None;
+        let mut del_id: Option<String> = None;
         let mut browse_conn: Option<String> = None;
 
-        ScrollArea::vertical().show(ui, |ui| {
+        // Clean Compact Header & Filter Toolbar (handles 50+ connections effortlessly)
+        card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Connections Hub — {} Active / {} Saved",
-                            self.connected.len(),
-                            self.profiles.len()
-                        ))
-                        .size(18.0)
-                        .strong()
-                        .color(p.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Connect multiple databases simultaneously. Double-click any table in the left navigator to open it.",
-                        )
-                        .size(12.0)
-                        .color(p.text_muted),
-                    );
-                });
+                ui.label(
+                    RichText::new(format!(
+                        "Connections ({} active / {} saved)",
+                        self.connected.len(),
+                        self.profiles.len()
+                    ))
+                    .size(15.5)
+                    .strong()
+                    .color(p.text_primary),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if accent_button(ui, p, "+ New Connection").clicked() {
-                        self.show_conn_modal = true;
-                        self.conn_form_tab = ConnFormTab::General;
-                        self.test_result = None;
+                        self.open_new_connection_wizard();
                     }
-                    if ui.button("Load Docker Dev DBs").clicked() {
-                        self.add_or_refresh_docker_profiles();
-                    }
-                    if ui.button("Connect All Saved").clicked() {
-                        let to_connect: Vec<_> = self
-                            .profiles
-                            .iter()
-                            .filter(|pr| {
-                                !self.connected.contains_key(&pr.id)
-                                    && !self.connecting_ids.contains(&pr.id)
-                            })
-                            .cloned()
-                            .collect();
-                        for pr in to_connect {
-                            self.connect_profile(pr);
+                    ui.menu_button("Manage ▾", |ui| {
+                        if ui.button("Connect All Saved").clicked() {
+                            let to_connect: Vec<_> = self
+                                .profiles
+                                .iter()
+                                .filter(|pr| {
+                                    !self.connected.contains_key(&pr.id)
+                                        && !self.connecting_ids.contains(&pr.id)
+                                })
+                                .cloned()
+                                .collect();
+                            for pr in to_connect {
+                                self.connect_profile(pr);
+                            }
+                            ui.close_menu();
                         }
-                    }
+                        if ui.button("Load Docker Dev DBs").clicked() {
+                            self.add_or_refresh_docker_profiles();
+                            ui.close_menu();
+                        }
+                        if ui.button("Reset Sample SQLite").clicked() {
+                            let sp = sample_db_path();
+                            if create_sample_database(&sp).is_ok() {
+                                self.status_toast = Some((
+                                    "Recreated Sample E-Commerce SQLite DB.".into(),
+                                    false,
+                                ));
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Import Connections JSON...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("JSON", &["json"])
+                                .pick_file()
+                            {
+                                match import_connections_from(&path) {
+                                    Ok(imported) => {
+                                        let n = imported.len();
+                                        self.profiles.extend(imported);
+                                        let _ = save_connections(&self.profiles);
+                                        self.status_toast = Some((
+                                            format!("Imported {} connection(s).", n),
+                                            false,
+                                        ));
+                                    }
+                                    Err(e) => self.status_toast = Some((e, true)),
+                                }
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Export Connections JSON...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("dataforge-connections.json")
+                                .add_filter("JSON", &["json"])
+                                .save_file()
+                            {
+                                match export_connections_to(&path, &self.profiles) {
+                                    Ok(()) => {
+                                        self.status_toast = Some((
+                                            format!("Exported to {}", path.display()),
+                                            false,
+                                        ));
+                                    }
+                                    Err(e) => self.status_toast = Some((e, true)),
+                                }
+                            }
+                            ui.close_menu();
+                        }
+                    });
                 });
             });
 
-            ui.add_space(12.0);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hub_search)
+                        .hint_text("Search by connection name, host, or database...")
+                        .desired_width(280.0),
+                );
+                egui::ComboBox::from_id_salt("hub_eng_filter")
+                    .width(135.0)
+                    .selected_text(
+                        self.hub_engine_filter
+                            .map(|e| e.label())
+                            .unwrap_or("All Engines"),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.hub_engine_filter, None, "All Engines");
+                        for eng in [
+                            EngineKind::Postgres,
+                            EngineKind::MySql,
+                            EngineKind::MsSql,
+                            EngineKind::Sqlite,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.hub_engine_filter,
+                                Some(eng),
+                                eng.label(),
+                            );
+                        }
+                    });
+                egui::ComboBox::from_id_salt("hub_env_filter")
+                    .width(125.0)
+                    .selected_text(
+                        self.hub_env_filter
+                            .map(|e| e.label())
+                            .unwrap_or("All Environments"),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.hub_env_filter, None, "All Environments");
+                        for env in EnvironmentTag::all() {
+                            ui.selectable_value(
+                                &mut self.hub_env_filter,
+                                Some(env),
+                                env.label(),
+                            );
+                        }
+                    });
+                if (!self.hub_search.is_empty()
+                    || self.hub_engine_filter.is_some()
+                    || self.hub_env_filter.is_some())
+                    && ui.small_button("Reset Filters").clicked()
+                {
+                    self.hub_search.clear();
+                    self.hub_engine_filter = None;
+                    self.hub_env_filter = None;
+                }
+            });
+        });
 
-            let profiles_snapshot = self.profiles.clone();
-            for chunk in profiles_snapshot.chunks(2) {
-                ui.columns(2, |cols| {
-                    for (idx, prof) in chunk.iter().enumerate() {
+        ui.add_space(8.0);
+
+        // Filtered & sorted list (active connections first)
+        let q = self.hub_search.trim().to_lowercase();
+        let mut rows: Vec<ConnectionProfile> = self
+            .profiles
+            .iter()
+            .filter(|pr| {
+                if let Some(eng) = self.hub_engine_filter {
+                    if pr.engine != eng {
+                        return false;
+                    }
+                }
+                if let Some(env) = self.hub_env_filter {
+                    if pr.environment != env {
+                        return false;
+                    }
+                }
+                if !q.is_empty() {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        pr.name,
+                        pr.summary_endpoint(),
+                        pr.engine.label(),
+                        pr.database
+                    )
+                    .to_lowercase();
+                    if !hay.contains(&q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        rows.sort_by_key(|pr| !self.connected.contains_key(&pr.id));
+
+        card_frame(p).inner_margin(Margin::same(6)).show(ui, |ui| {
+            if rows.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(28.0);
+                    ui.label(
+                        RichText::new("No connections match the current filters.")
+                            .size(13.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(28.0);
+                });
+                return;
+            }
+
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::initial(92.0).at_least(80.0)) // Status
+                .column(Column::initial(220.0).at_least(150.0)) // Name
+                .column(Column::initial(110.0).at_least(85.0)) // Engine
+                .column(Column::remainder().at_least(160.0)) // Endpoint
+                .column(Column::initial(84.0).at_least(70.0)) // Env
+                .column(Column::initial(215.0).at_least(195.0)) // Actions
+                .header(26.0, |mut h| {
+                    for title in ["Status", "Connection Name", "Engine", "Host / Endpoint", "Env", "Actions"] {
+                        h.col(|ui| {
+                            ui.label(
+                                RichText::new(title)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.text_secondary),
+                            );
+                        });
+                    }
+                })
+                .body(|mut body| {
+                    for prof in &rows {
                         let is_conn = self.connected.contains_key(&prof.id);
                         let is_connecting = self.connecting_ids.contains(&prof.id);
                         let ec = p.engine_color(prof.engine);
 
-                        tile_frame(p, if is_conn { Some(ec) } else { None }).show(
-                            &mut cols[idx],
-                            |ui| {
-                                ui.horizontal(|ui| {
-                                    // TablePlus-style circular colored engine badge
-                                    let (cr, _) =
-                                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                                    ui.painter().circle_filled(cr.center(), 14.0, ec);
-                                    ui.painter().text(
-                                        cr.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        match prof.engine {
-                                            EngineKind::Postgres => "Pg",
-                                            EngineKind::MySql => "My",
-                                            EngineKind::MsSql => "Ms",
-                                            EngineKind::Sqlite => "Sl",
-                                        },
-                                        egui::FontId::proportional(12.0),
-                                        Color32::WHITE,
+                        body.row(30.0, |mut row| {
+                            row.col(|ui| {
+                                if is_connecting {
+                                    ui.spinner();
+                                    ui.label(RichText::new("...").size(11.0).color(p.accent));
+                                } else if let Some(sess) = self.connected.get(&prof.id) {
+                                    pill_badge(
+                                        ui,
+                                        &format!("● {}ms", sess.latency_ms),
+                                        p.success_soft,
+                                        p.success,
                                     );
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.label(
-                                            RichText::new(&prof.name)
-                                                .size(14.0)
-                                                .strong()
-                                                .color(p.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(prof.summary_endpoint())
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(p.text_muted),
-                                        );
-                                    });
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            let (eb, ef) = p.env_colors(prof.environment);
-                                            pill_badge(ui, prof.environment.label(), eb, ef);
-                                        },
+                                } else {
+                                    ui.label(
+                                        RichText::new("○ Offline")
+                                            .size(11.0)
+                                            .color(p.text_muted),
                                     );
-                                });
-                                ui.add_space(8.0);
-                                ui.separator();
-                                ui.add_space(6.0);
-
-                                ui.horizontal(|ui| {
-                                    if is_connecting {
-                                        ui.spinner();
-                                        ui.label(RichText::new("Connecting...").color(p.accent));
-                                    } else if let Some(sess) = self.connected.get(&prof.id) {
-                                        pill_badge(
-                                            ui,
-                                            &format!("ACTIVE · {} ms", sess.latency_ms),
-                                            p.success_soft,
-                                            p.success,
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} tbl · {} idx · {} FKs",
-                                                sess.schema.tables.len(),
-                                                sess.schema.indexes.len(),
-                                                sess.schema.foreign_keys.len()
-                                            ))
-                                            .size(11.5)
-                                            .color(p.text_secondary),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new("Disconnected")
-                                                .size(11.5)
-                                                .color(p.text_muted),
-                                        );
+                                }
+                            });
+                            row.col(|ui| {
+                                let (cr, _) =
+                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                ui.painter().circle_filled(cr.center(), 9.5, ec);
+                                ui.painter().text(
+                                    cr.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    match prof.engine {
+                                        EngineKind::Postgres => "Pg",
+                                        EngineKind::MySql => "My",
+                                        EngineKind::MsSql => "Ms",
+                                        EngineKind::Sqlite => "Sl",
+                                    },
+                                    egui::FontId::proportional(9.5),
+                                    Color32::WHITE,
+                                );
+                                let lbl = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&prof.name)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    )
+                                    .truncate()
+                                    .sense(Sense::click()),
+                                );
+                                if lbl.double_clicked() {
+                                    if is_conn {
+                                        browse_conn = Some(prof.id.clone());
+                                    } else if !is_connecting {
+                                        connect_prof = Some(prof.clone());
                                     }
-
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if is_conn {
-                                                if accent_button(ui, p, "Workbench").clicked() {
-                                                    browse_conn = Some(prof.id.clone());
-                                                }
-                                                if danger_button(ui, p, "Disconnect").clicked() {
-                                                    disconnect_id = Some(prof.id.clone());
-                                                }
-                                            } else if !is_connecting
-                                                && accent_button(ui, p, "Connect").clicked()
-                                            {
-                                                connect_prof = Some(prof.clone());
-                                            }
-                                            if ui.small_button("Edit").clicked() {
-                                                edit_prof = Some(prof.clone());
-                                            }
-                                        },
-                                    );
-                                });
-                            },
-                        );
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.label(
+                                    RichText::new(prof.engine.label())
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                );
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(prof.summary_endpoint())
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            row.col(|ui| {
+                                let (eb, ef) = p.env_colors(prof.environment);
+                                pill_badge(ui, prof.environment.label(), eb, ef);
+                            });
+                            row.col(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if is_conn {
+                                    if ui.small_button("Open").clicked() {
+                                        browse_conn = Some(prof.id.clone());
+                                    }
+                                    if ui
+                                        .small_button(RichText::new("Disc").color(p.danger))
+                                        .on_hover_text("Disconnect")
+                                        .clicked()
+                                    {
+                                        disconnect_id = Some(prof.id.clone());
+                                    }
+                                } else if !is_connecting && accent_button(ui, p, "Connect").clicked() {
+                                    connect_prof = Some(prof.clone());
+                                }
+                                if ui.small_button("Edit").clicked() {
+                                    edit_prof = Some(prof.clone());
+                                }
+                                if ui.small_button("Copy").on_hover_text("Duplicate").clicked() {
+                                    dup_prof = Some(prof.clone());
+                                }
+                                if ui
+                                    .small_button(RichText::new("×").color(p.danger))
+                                    .on_hover_text("Delete")
+                                    .clicked()
+                                {
+                                    del_id = Some(prof.id.clone());
+                                }
+                            });
+                        });
                     }
                 });
-                ui.add_space(10.0);
-            }
         });
 
         if let Some(pr) = connect_prof {
@@ -1909,10 +2424,13 @@ impl DataForgeApp {
             self.disconnect_conn(&cid);
         }
         if let Some(pr) = edit_prof {
-            self.editing_profile = pr;
-            self.show_conn_modal = true;
-            self.conn_form_tab = ConnFormTab::General;
-            self.test_result = None;
+            self.open_edit_connection_wizard(pr);
+        }
+        if let Some(pr) = dup_prof {
+            self.duplicate_profile(&pr);
+        }
+        if let Some(cid) = del_id {
+            self.delete_profile(&cid);
         }
         if let Some(cid) = browse_conn {
             self.focused_conn_id = Some(cid.clone());
@@ -3973,512 +4491,683 @@ impl DataForgeApp {
             }
         }
 
-        // 1. Visual Connection Manager Modal (TablePlus circular engine badges)
+        // 1. DBeaver-Style Clean 2-Step "Connect to a database" Wizard Modal
         if self.show_conn_modal {
             let mut open = self.show_conn_modal;
             let mut connect_now: Option<ConnectionProfile> = None;
+            let mut close_after = false;
 
-            egui::Window::new("Connection Manager")
+            let win_title = match self.wizard_step {
+                WizardStep::SelectDatabase => "Connect to a database".to_string(),
+                WizardStep::ConfigureConnection => {
+                    format!("Connect to a database - {}", self.editing_profile.name)
+                }
+            };
+
+            egui::Window::new(win_title)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .default_width(820.0)
-                .default_height(575.0)
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new("Select Database Engine (New Connection)")
+                .default_width(720.0)
+                .default_height(500.0)
+                .show(ctx, |ui| match self.wizard_step {
+                    WizardStep::SelectDatabase => {
+                        // Step 1 Header (matching DBeaver Screenshot 1)
+                        ui.label(
+                            RichText::new("Select your database")
+                                .size(16.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Create a new database connection. Select your database from the list below.",
+                            )
                             .size(12.0)
-                            .strong()
                             .color(p.text_muted),
-                    );
-                    ui.add_space(4.0);
-                    ui.columns(4, |cols| {
-                        let cards = [
-                            (EngineKind::Postgres, "Pg", "PostgreSQL", "Port 5432 • TLS"),
-                            (EngineKind::MySql, "My", "MySQL / MariaDB", "Port 3306 • TLS"),
-                            (EngineKind::MsSql, "Ms", "SQL Server", "Port 1433 • TDS"),
-                            (EngineKind::Sqlite, "Sl", "SQLite", "Local File • Bundled"),
-                        ];
-                        for (i, (eng, abbr, title, desc)) in cards.into_iter().enumerate() {
-                            let active = self.editing_profile.engine == eng;
-                            let ec = p.engine_color(eng);
-                            let resp = egui::Frame::NONE
-                                .fill(if active { p.card_hover_bg } else { p.subtle_bg })
-                                .stroke(Stroke::new(
-                                    if active { 1.8_f32 } else { 1.2_f32 },
-                                    if active { ec } else { p.card_border },
-                                ))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 7))
-                                .show(&mut cols[i], |ui| {
-                                    ui.horizontal(|ui| {
-                                        let (cr, _) = ui.allocate_exact_size(
-                                            Vec2::splat(28.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(cr.center(), 13.0, ec);
-                                        ui.painter().text(
-                                            cr.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            abbr,
-                                            egui::FontId::proportional(11.5),
-                                            Color32::WHITE,
-                                        );
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 0.0;
-                                            ui.label(RichText::new(title).strong().size(12.5));
-                                            ui.label(
-                                                RichText::new(desc).size(10.5).color(p.text_muted),
-                                            );
-                                        });
-                                    });
-                                })
-                                .response
-                                .interact(Sense::click());
-                            if resp.clicked() {
-                                self.editing_profile = ConnectionProfile::new_default(eng);
-                                self.conn_form_tab = ConnFormTab::General;
-                                self.test_result = None;
-                            }
-                        }
-                    });
+                        );
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
 
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.small_button("Load Docker Dev DBs").clicked() {
-                                    self.add_or_refresh_docker_profiles();
-                                }
-                                if ui.small_button("Reset Sample SQLite").clicked() {
-                                    let sp = sample_db_path();
-                                    if create_sample_database(&sp).is_ok() {
-                                        let mut prof =
-                                            ConnectionProfile::new_default(EngineKind::Sqlite);
-                                        prof.id = "sample_ecommerce_sqlite".into();
-                                        prof.name = "Sample E-Commerce (SQLite)".into();
-                                        prof.environment = EnvironmentTag::Local;
-                                        prof.file_path = sp.to_string_lossy().to_string();
-                                        self.editing_profile = prof;
-                                        self.test_result = Some((
-                                            true,
-                                            "Recreated Sample E-Commerce SQLite DB.".into(),
-                                        ));
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Export JSON").clicked() {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .set_file_name("dataforge-connections.json")
-                                        .add_filter("JSON", &["json"])
-                                        .save_file()
-                                    {
-                                        match export_connections_to(&path, &self.profiles) {
-                                            Ok(()) => {
-                                                self.test_result = Some((
-                                                    true,
-                                                    format!("Exported to {}", path.display()),
-                                                ));
-                                            }
-                                            Err(e) => self.test_result = Some((false, e)),
-                                        }
-                                    }
-                                }
-                                if ui.small_button("Import JSON").clicked() {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("JSON", &["json"])
-                                        .pick_file()
-                                    {
-                                        match import_connections_from(&path) {
-                                            Ok(imported) => {
-                                                let n = imported.len();
-                                                self.profiles.extend(imported);
-                                                let _ = save_connections(&self.profiles);
-                                                self.test_result = Some((
-                                                    true,
-                                                    format!("Imported {} profile(s).", n),
-                                                ));
-                                            }
-                                            Err(e) => self.test_result = Some((false, e)),
-                                        }
-                                    }
-                                }
-                            });
-
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!("Saved Profiles ({})", self.profiles.len()))
-                                    .strong()
-                                    .size(12.5),
-                            );
-                            ScrollArea::vertical()
-                                .id_salt("wizard_saved_list")
-                                .max_height(330.0)
+                        // Left Category Rail + Right Driver Grid (DBeaver style!)
+                        ui.horizontal_top(|ui| {
+                            // Left Category Sidebar
+                            egui::Frame::NONE
+                                .fill(p.subtle_bg)
+                                .stroke(Stroke::new(1.0_f32, p.card_border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(6))
                                 .show(ui, |ui| {
-                                    for prof in &self.profiles {
-                                        let sel = prof.id == self.editing_profile.id;
-                                        let resp = egui::Frame::NONE
-                                            .fill(if sel { p.card_hover_bg } else { p.subtle_bg })
-                                            .stroke(Stroke::new(
-                                                if sel { 1.6_f32 } else { 1.0_f32 },
-                                                if sel { p.accent } else { p.card_border },
-                                            ))
-                                            .corner_radius(CornerRadius::same(7))
-                                            .inner_margin(Margin::same(8))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    let ec = p.engine_color(prof.engine);
-                                                    pill_badge(
-                                                        ui,
-                                                        prof.engine.short_badge(),
-                                                        ec.gamma_multiply(0.22),
-                                                        ec,
-                                                    );
-                                                    let (eb, ef) = p.env_colors(prof.environment);
-                                                    pill_badge(ui, prof.environment.label(), eb, ef);
-                                                    ui.label(RichText::new(&prof.name).strong());
-                                                });
-                                                ui.label(
-                                                    RichText::new(prof.summary_endpoint())
-                                                        .size(11.0)
-                                                        .color(p.text_muted),
-                                                );
-                                            })
-                                            .response
-                                            .interact(Sense::click());
-                                        if resp.clicked() {
-                                            self.editing_profile = prof.clone();
-                                            self.test_result = None;
-                                        }
-                                        ui.add_space(4.0);
-                                    }
-                                });
-                        });
-
-                        cols[1].vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                for (ft, lbl) in [
-                                    (ConnFormTab::General, "General"),
-                                    (ConnFormTab::Security, "SSL & Safety"),
-                                    (ConnFormTab::SshTunnel, "SSH Tunnel"),
-                                    (ConnFormTab::PasteUri, "Paste URI"),
-                                ] {
-                                    if ui.selectable_label(self.conn_form_tab == ft, lbl).clicked() {
-                                        self.conn_form_tab = ft;
-                                    }
-                                }
-                            });
-                            ui.separator();
-                            ui.add_space(6.0);
-
-                            ScrollArea::vertical()
-                                .id_salt("wizard_form_scroll")
-                                .max_height(335.0)
-                                .show(ui, |ui| match self.conn_form_tab {
-                                    ConnFormTab::General => {
-                                        egui::Grid::new("conn_general_grid")
-                                            .num_columns(2)
-                                            .spacing([12.0, 8.0])
-                                            .show(ui, |ui| {
-                                                ui.label("Connection Name:");
-                                                ui.text_edit_singleline(
-                                                    &mut self.editing_profile.name,
-                                                );
-                                                ui.end_row();
-
-                                                ui.label("Environment:");
-                                                egui::ComboBox::from_id_salt("wiz_env")
-                                                    .selected_text(
-                                                        self.editing_profile.environment.label(),
-                                                    )
-                                                    .show_ui(ui, |ui| {
-                                                        for env in EnvironmentTag::all() {
-                                                            ui.selectable_value(
-                                                                &mut self
-                                                                    .editing_profile
-                                                                    .environment,
-                                                                env,
-                                                                env.label(),
-                                                            );
-                                                        }
-                                                    });
-                                                ui.end_row();
-
-                                                if self.editing_profile.engine == EngineKind::Sqlite
-                                                {
-                                                    ui.label("SQLite File:");
-                                                    ui.horizontal(|ui| {
-                                                        ui.text_edit_singleline(
-                                                            &mut self.editing_profile.file_path,
-                                                        );
-                                                        if ui.small_button("Browse...").clicked() {
-                                                            if let Some(f) = rfd::FileDialog::new()
-                                                                .add_filter(
-                                                                    "SQLite DB",
-                                                                    &["sqlite", "sqlite3", "db"],
-                                                                )
-                                                                .pick_file()
-                                                            {
-                                                                self.editing_profile.file_path =
-                                                                    f.to_string_lossy().to_string();
-                                                            }
-                                                        }
-                                                    });
-                                                    ui.end_row();
+                                    ui.set_min_width(135.0);
+                                    ui.set_min_height(330.0);
+                                    ui.vertical(|ui| {
+                                        let cats = [
+                                            (WizardCategory::All, "All"),
+                                            (WizardCategory::Popular, "Popular"),
+                                            (WizardCategory::Sql, "SQL"),
+                                            (WizardCategory::Embedded, "Embedded"),
+                                            (WizardCategory::Docker, "Docker Presets"),
+                                        ];
+                                        for (cat, lbl) in cats {
+                                            let active = self.wizard_category == cat;
+                                            let btn = egui::Button::new(
+                                                RichText::new(lbl).size(12.5).color(if active {
+                                                    Color32::WHITE
                                                 } else {
-                                                    ui.label("Host:");
-                                                    ui.text_edit_singleline(
-                                                        &mut self.editing_profile.host,
-                                                    );
-                                                    ui.end_row();
-                                                    ui.label("Port:");
-                                                    let mut port_s =
-                                                        self.editing_profile.port.to_string();
-                                                    if ui.text_edit_singleline(&mut port_s).changed()
-                                                    {
-                                                        if let Ok(v) = port_s.parse::<u16>() {
-                                                            self.editing_profile.port = v;
-                                                        }
+                                                    p.text_primary
+                                                }),
+                                            )
+                                            .fill(if active {
+                                                p.accent_solid
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(4));
+                                            if ui.add_sized([125.0, 26.0], btn).clicked() {
+                                                self.wizard_category = cat;
+                                            }
+                                        }
+                                    });
+                                });
+
+                            ui.add_space(10.0);
+
+                            // Right side: Filter box + Engine Tile Grid
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.wizard_driver_filter)
+                                        .hint_text("Type part of database/driver name to filter...")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(10.0);
+
+                                let fq = self.wizard_driver_filter.trim().to_lowercase();
+                                let filtered: Vec<&WizardDriverTile> = WIZARD_DRIVERS
+                                    .iter()
+                                    .filter(|d| {
+                                        let cat_ok = d.categories.contains(&self.wizard_category);
+                                        let q_ok = fq.is_empty()
+                                            || d.title.to_lowercase().contains(&fq)
+                                            || d.subtitle.to_lowercase().contains(&fq);
+                                        cat_ok && q_ok
+                                    })
+                                    .collect();
+
+                                let mut advance_step = false;
+                                ScrollArea::vertical()
+                                    .id_salt("wizard_driver_grid")
+                                    .max_height(290.0)
+                                    .show(ui, |ui| {
+                                        for chunk in filtered.chunks(3) {
+                                            ui.columns(3, |cols| {
+                                                for (idx, tile) in chunk.iter().enumerate() {
+                                                    let selected =
+                                                        self.wizard_selected_driver == tile.id;
+                                                    let ec = p.engine_color(tile.engine);
+                                                    let resp = egui::Frame::NONE
+                                                        .fill(if selected {
+                                                            p.accent_solid
+                                                        } else {
+                                                            p.card_bg
+                                                        })
+                                                        .stroke(Stroke::new(
+                                                            if selected { 1.8_f32 } else { 1.0_f32 },
+                                                            if selected {
+                                                                p.accent
+                                                            } else {
+                                                                p.card_border
+                                                            },
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .inner_margin(Margin::symmetric(10, 12))
+                                                        .show(&mut cols[idx], |ui| {
+                                                            ui.vertical_centered(|ui| {
+                                                                let (cr, _) =
+                                                                    ui.allocate_exact_size(
+                                                                        Vec2::splat(38.0),
+                                                                        Sense::hover(),
+                                                                    );
+                                                                ui.painter().rect_filled(
+                                                                    cr,
+                                                                    CornerRadius::same(9),
+                                                                    if selected {
+                                                                        Color32::from_rgba_unmultiplied(
+                                                                            255, 255, 255, 42,
+                                                                        )
+                                                                    } else {
+                                                                        ec
+                                                                    },
+                                                                );
+                                                                ui.painter().text(
+                                                                    cr.center(),
+                                                                    egui::Align2::CENTER_CENTER,
+                                                                    tile.abbr,
+                                                                    egui::FontId::proportional(
+                                                                        16.0,
+                                                                    ),
+                                                                    Color32::WHITE,
+                                                                );
+                                                                ui.add_space(6.0);
+                                                                ui.label(
+                                                                    RichText::new(tile.title)
+                                                                        .size(13.0)
+                                                                        .strong()
+                                                                        .color(if selected {
+                                                                            Color32::WHITE
+                                                                        } else {
+                                                                            p.text_primary
+                                                                        }),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(tile.subtitle)
+                                                                        .size(10.5)
+                                                                        .color(if selected {
+                                                                            Color32::from_rgb(
+                                                                                225, 240, 255,
+                                                                            )
+                                                                        } else {
+                                                                            p.text_muted
+                                                                        }),
+                                                                );
+                                                            });
+                                                        })
+                                                        .response
+                                                        .interact(Sense::click());
+                                                    if resp.clicked() {
+                                                        self.wizard_selected_driver =
+                                                            tile.id.to_string();
                                                     }
-                                                    ui.end_row();
-                                                    ui.label("Database:");
-                                                    ui.text_edit_singleline(
-                                                        &mut self.editing_profile.database,
-                                                    );
-                                                    ui.end_row();
-                                                    ui.label("Username:");
-                                                    ui.text_edit_singleline(
-                                                        &mut self.editing_profile.username,
-                                                    );
-                                                    ui.end_row();
-                                                    ui.label("Password:");
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut self.editing_profile.password,
-                                                        )
-                                                        .password(true),
-                                                    );
-                                                    ui.end_row();
+                                                    if resp.double_clicked() {
+                                                        self.wizard_selected_driver =
+                                                            tile.id.to_string();
+                                                        advance_step = true;
+                                                    }
                                                 }
                                             });
-                                    }
-                                    ConnFormTab::Security => {
-                                        ui.checkbox(
-                                            &mut self.editing_profile.read_only,
-                                            "Enable Read-Only Guard (block writes & DDL)",
-                                        );
-                                        ui.add_space(6.0);
-                                        ui.checkbox(
-                                            &mut self.editing_profile.save_password,
-                                            "Remember password in local profile store",
-                                        );
-                                        if self.editing_profile.engine != EngineKind::Sqlite {
-                                            ui.add_space(10.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label("SSL / TLS Mode:");
-                                                egui::ComboBox::from_id_salt("wiz_ssl")
-                                                    .selected_text(
-                                                        self.editing_profile.ssl_mode.label(),
-                                                    )
-                                                    .show_ui(ui, |ui| {
-                                                        for mode in SslMode::all() {
-                                                            ui.selectable_value(
-                                                                &mut self.editing_profile.ssl_mode,
-                                                                mode,
-                                                                mode.label(),
-                                                            );
-                                                        }
-                                                    });
-                                            });
-                                            ui.add_space(6.0);
-                                            ui.checkbox(
-                                                &mut self.editing_profile.trust_server_cert,
-                                                "Trust self-signed server certificate",
-                                            );
+                                            ui.add_space(8.0);
                                         }
-                                    }
-                                    ConnFormTab::SshTunnel => {
-                                        if self.editing_profile.engine == EngineKind::Sqlite {
-                                            ui.label(
-                                                RichText::new("SSH tunneling applies to network engines.")
-                                                    .color(p.text_muted),
-                                            );
-                                        } else {
-                                            ui.checkbox(
-                                                &mut self.editing_profile.ssh_tunnel.enabled,
-                                                "Connect through an SSH jump host (`ssh -N -L`)",
-                                            );
-                                            ui.add_space(6.0);
-                                            if self.editing_profile.ssh_tunnel.enabled {
-                                                egui::Grid::new("wiz_ssh_grid")
-                                                    .num_columns(2)
-                                                    .spacing([10.0, 6.0])
-                                                    .show(ui, |ui| {
-                                                        ui.label("SSH Host:");
-                                                        ui.text_edit_singleline(
-                                                            &mut self
-                                                                .editing_profile
-                                                                .ssh_tunnel
-                                                                .ssh_host,
-                                                        );
-                                                        ui.end_row();
-                                                        ui.label("SSH Port:");
-                                                        let mut sp = self
-                                                            .editing_profile
-                                                            .ssh_tunnel
-                                                            .ssh_port
-                                                            .to_string();
-                                                        if ui.text_edit_singleline(&mut sp).changed()
-                                                        {
-                                                            if let Ok(v) = sp.parse::<u16>() {
-                                                                self.editing_profile
-                                                                    .ssh_tunnel
-                                                                    .ssh_port = v;
-                                                            }
-                                                        }
-                                                        ui.end_row();
-                                                        ui.label("SSH User:");
-                                                        ui.text_edit_singleline(
-                                                            &mut self
-                                                                .editing_profile
-                                                                .ssh_tunnel
-                                                                .ssh_user,
-                                                        );
-                                                        ui.end_row();
-                                                        ui.label("Private Key:");
-                                                        ui.horizontal(|ui| {
-                                                            ui.text_edit_singleline(
-                                                                &mut self
-                                                                    .editing_profile
-                                                                    .ssh_tunnel
-                                                                    .identity_file,
-                                                            );
-                                                            if ui.small_button("Key...").clicked() {
-                                                                if let Some(f) =
-                                                                    rfd::FileDialog::new()
-                                                                        .pick_file()
-                                                                {
-                                                                    self.editing_profile
-                                                                        .ssh_tunnel
-                                                                        .identity_file = f
-                                                                        .to_string_lossy()
-                                                                        .to_string();
-                                                                }
-                                                            }
-                                                        });
-                                                        ui.end_row();
-                                                        ui.label("Local Port:");
-                                                        let mut lp = self
-                                                            .editing_profile
-                                                            .ssh_tunnel
-                                                            .local_port
-                                                            .to_string();
-                                                        if ui.text_edit_singleline(&mut lp).changed()
-                                                        {
-                                                            if let Ok(v) = lp.parse::<u16>() {
-                                                                self.editing_profile
-                                                                    .ssh_tunnel
-                                                                    .local_port = v;
-                                                            }
-                                                        }
-                                                        ui.end_row();
-                                                    });
-                                            }
-                                        }
-                                    }
-                                    ConnFormTab::PasteUri => {
+                                    });
+
+                                if advance_step {
+                                    let chosen = self.wizard_selected_driver.clone();
+                                    self.apply_wizard_driver_tile(&chosen);
+                                    self.wizard_step = WizardStep::ConfigureConnection;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Cancel").clicked() {
+                                    close_after = true;
+                                }
+                                if accent_button(ui, p, "Next >").clicked() {
+                                    let chosen = self.wizard_selected_driver.clone();
+                                    self.apply_wizard_driver_tile(&chosen);
+                                    self.wizard_step = WizardStep::ConfigureConnection;
+                                }
+                                ui.add_enabled(false, egui::Button::new("< Back"));
+                            });
+                        });
+                    }
+
+                    WizardStep::ConfigureConnection => {
+                        // Step 2 Header (matching DBeaver Screenshot 2!)
+                        let ec = p.engine_color(self.editing_profile.engine);
+                        let eng_abbr = match self.editing_profile.engine {
+                            EngineKind::Postgres => "Pg",
+                            EngineKind::MySql => "My",
+                            EngineKind::MsSql => "Ms",
+                            EngineKind::Sqlite => "Sl",
+                        };
+                        let driver_sub = match self.editing_profile.engine {
+                            EngineKind::Postgres => "Native Rust PostgreSQL driver (tokio-postgres + TLS)",
+                            EngineKind::MySql => "Native Rust MySQL / MariaDB driver (TLS)",
+                            EngineKind::MsSql => "Native Rust SQL Server TDS driver (tiberius + TLS)",
+                            EngineKind::Sqlite => "Bundled native SQLite engine (rusqlite)",
+                        };
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(self.editing_profile.engine.label())
+                                        .size(16.0)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(driver_sub).size(11.5).color(p.text_muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (cr, _) =
+                                    ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                                ui.painter().rect_filled(cr, CornerRadius::same(8), ec);
+                                ui.painter().text(
+                                    cr.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    eng_abbr,
+                                    egui::FontId::proportional(15.0),
+                                    Color32::WHITE,
+                                );
+                            });
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Clean Horizontal Tabs: Main | SSL & Safety | SSH Tunnel
+                        ui.horizontal(|ui| {
+                            for (ft, lbl) in [
+                                (ConnFormTab::General, "Main"),
+                                (ConnFormTab::Security, "SSL & Safety"),
+                                (ConnFormTab::SshTunnel, "SSH Tunnel"),
+                            ] {
+                                if ui.selectable_label(self.conn_form_tab == ft, lbl).clicked() {
+                                    self.conn_form_tab = ft;
+                                }
+                            }
+                        });
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        ScrollArea::vertical()
+                            .id_salt("wizard_step2_form")
+                            .max_height(265.0)
+                            .show(ui, |ui| match self.conn_form_tab {
+                                ConnFormTab::General => {
+                                    // DBeaver-style "Connect by: (●) Host  ( ) URL" toggle
+                                    ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new("Paste a connection URI to auto-fill all fields:")
-                                                .size(12.0)
+                                            RichText::new("Connect by:")
+                                                .strong()
                                                 .color(p.text_secondary),
                                         );
-                                        ui.add_space(6.0);
+                                        ui.radio_value(
+                                            &mut self.connect_by_mode,
+                                            ConnectByMode::Host,
+                                            if self.editing_profile.engine == EngineKind::Sqlite {
+                                                "File Path"
+                                            } else {
+                                                "Host"
+                                            },
+                                        );
+                                        ui.radio_value(
+                                            &mut self.connect_by_mode,
+                                            ConnectByMode::Url,
+                                            "URL",
+                                        );
+                                    });
+                                    ui.add_space(10.0);
+
+                                    if self.connect_by_mode == ConnectByMode::Url {
+                                        ui.label(
+                                            RichText::new(
+                                                "Paste a connection URL (postgres://, mysql://, mssql://, sqlite:///):",
+                                            )
+                                            .size(12.0)
+                                            .color(p.text_muted),
+                                        );
+                                        ui.add_space(4.0);
                                         ui.add(
-                                            egui::TextEdit::multiline(&mut self.uri_input)
-                                                .hint_text("postgres://forge:ForgePass123!@127.0.0.1:5439/dataforge_demo?sslmode=prefer")
-                                                .desired_rows(3)
+                                            egui::TextEdit::singleline(&mut self.uri_input)
+                                                .hint_text("postgres://forge:ForgePass123!@127.0.0.1:5439/dataforge_demo")
                                                 .desired_width(ui.available_width()),
                                         );
-                                        ui.add_space(6.0);
-                                        if accent_button(ui, p, "Parse URI into Profile").clicked()
+                                        ui.add_space(8.0);
+                                        if accent_button(ui, p, "Parse URL into Settings").clicked()
                                         {
                                             match parse_connection_uri(&self.uri_input) {
-                                                Ok(parsed) => {
+                                                Ok(mut parsed) => {
+                                                    if self.wizard_is_editing {
+                                                        parsed.id = self.editing_profile.id.clone();
+                                                    }
                                                     self.editing_profile = parsed;
-                                                    self.conn_form_tab = ConnFormTab::General;
+                                                    self.connect_by_mode = ConnectByMode::Host;
                                                     self.test_result = Some((
                                                         true,
-                                                        "Parsed URI cleanly into form fields."
+                                                        "Parsed URL cleanly into connection settings."
                                                             .into(),
                                                     ));
                                                 }
                                                 Err(e) => self.test_result = Some((false, e)),
                                             }
                                         }
+                                    } else if self.editing_profile.engine == EngineKind::Sqlite {
+                                        egui::Grid::new("wiz_sqlite_grid")
+                                            .num_columns(2)
+                                            .spacing([14.0, 10.0])
+                                            .show(ui, |ui| {
+                                                ui.label("Path:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.file_path,
+                                                        )
+                                                        .desired_width(380.0),
+                                                    );
+                                                    if ui.button("Open...").clicked() {
+                                                        if let Some(f) = rfd::FileDialog::new()
+                                                            .add_filter(
+                                                                "SQLite DB",
+                                                                &["sqlite", "sqlite3", "db"],
+                                                            )
+                                                            .pick_file()
+                                                        {
+                                                            self.editing_profile.file_path =
+                                                                f.to_string_lossy().to_string();
+                                                        }
+                                                    }
+                                                    if ui.button("Create...").clicked() {
+                                                        if let Some(f) = rfd::FileDialog::new()
+                                                            .set_file_name("new_database.sqlite")
+                                                            .add_filter(
+                                                                "SQLite DB",
+                                                                &["sqlite", "sqlite3", "db"],
+                                                            )
+                                                            .save_file()
+                                                        {
+                                                            self.editing_profile.file_path =
+                                                                f.to_string_lossy().to_string();
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            });
+                                    } else {
+                                        egui::Grid::new("wiz_host_grid")
+                                            .num_columns(2)
+                                            .spacing([16.0, 10.0])
+                                            .show(ui, |ui| {
+                                                ui.label("Host & Port:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.host,
+                                                        )
+                                                        .desired_width(340.0),
+                                                    );
+                                                    ui.label("Port:");
+                                                    let mut port_s =
+                                                        self.editing_profile.port.to_string();
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(&mut port_s)
+                                                                .desired_width(72.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        if let Ok(v) = port_s.parse::<u16>() {
+                                                            self.editing_profile.port = v;
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+
+                                                ui.label("Database:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.database,
+                                                    )
+                                                    .desired_width(455.0),
+                                                );
+                                                ui.end_row();
+
+                                                ui.label("Username:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.username,
+                                                    )
+                                                    .desired_width(455.0),
+                                                );
+                                                ui.end_row();
+
+                                                ui.label("Password:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.password,
+                                                    )
+                                                    .password(true)
+                                                    .desired_width(455.0),
+                                                );
+                                                ui.end_row();
+                                            });
                                     }
-                                });
-
-                            ui.add_space(6.0);
-                            if self.testing_conn {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label("Testing connection...");
-                                });
-                            } else if let Some((ok, msg)) = &self.test_result {
-                                ui.label(
-                                    RichText::new(msg)
-                                        .size(12.0)
-                                        .color(if *ok { p.success } else { p.danger }),
-                                );
-                            }
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                if ui.button("Test Connection").clicked() {
-                                    self.testing_conn = true;
-                                    self.test_result = None;
-                                    let _ = self.cmd_tx.send(DbCommand::TestConnection {
-                                        profile: self.editing_profile.clone(),
-                                    });
                                 }
 
-                                if self.profiles.iter().any(|x| x.id == self.editing_profile.id)
-                                    && danger_button(ui, p, "Delete").clicked()
-                                {
-                                    self.profiles.retain(|x| x.id != self.editing_profile.id);
-                                    let _ = save_connections(&self.profiles);
-                                    self.editing_profile = self
-                                        .profiles
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| {
-                                            ConnectionProfile::new_default(EngineKind::Postgres)
+                                ConnFormTab::Security => {
+                                    ui.checkbox(
+                                        &mut self.editing_profile.read_only,
+                                        "Enable Read-Only Guard (blocks INSERT, UPDATE, DELETE, DDL)",
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.checkbox(
+                                        &mut self.editing_profile.save_password,
+                                        "Save password locally in profile store",
+                                    );
+                                    if self.editing_profile.engine != EngineKind::Sqlite {
+                                        ui.add_space(10.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("SSL / TLS Mode:");
+                                            egui::ComboBox::from_id_salt("wiz_ssl")
+                                                .selected_text(
+                                                    self.editing_profile.ssl_mode.label(),
+                                                )
+                                                .show_ui(ui, |ui| {
+                                                    for mode in SslMode::all() {
+                                                        ui.selectable_value(
+                                                            &mut self.editing_profile.ssl_mode,
+                                                            mode,
+                                                            mode.label(),
+                                                        );
+                                                    }
+                                                });
                                         });
+                                        ui.add_space(6.0);
+                                        ui.checkbox(
+                                            &mut self.editing_profile.trust_server_cert,
+                                            "Trust self-signed server certificate",
+                                        );
+                                    }
                                 }
 
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if accent_button(ui, p, "Save & Connect").clicked() {
-                                        self.upsert_editing_profile();
-                                        connect_now = Some(self.editing_profile.clone());
+                                ConnFormTab::SshTunnel => {
+                                    if self.editing_profile.engine == EngineKind::Sqlite {
+                                        ui.label(
+                                            RichText::new("SSH tunneling applies to network databases.")
+                                                .color(p.text_muted),
+                                        );
+                                    } else {
+                                        ui.checkbox(
+                                            &mut self.editing_profile.ssh_tunnel.enabled,
+                                            "Use SSH jump host (`ssh -N -L`)",
+                                        );
+                                        ui.add_space(8.0);
+                                        if self.editing_profile.ssh_tunnel.enabled {
+                                            egui::Grid::new("wiz_ssh_grid")
+                                                .num_columns(2)
+                                                .spacing([14.0, 8.0])
+                                                .show(ui, |ui| {
+                                                    ui.label("SSH Host:");
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self
+                                                                .editing_profile
+                                                                .ssh_tunnel
+                                                                .ssh_host,
+                                                        )
+                                                        .desired_width(360.0),
+                                                    );
+                                                    ui.end_row();
+                                                    ui.label("SSH Port:");
+                                                    let mut sp = self
+                                                        .editing_profile
+                                                        .ssh_tunnel
+                                                        .ssh_port
+                                                        .to_string();
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(&mut sp)
+                                                                .desired_width(80.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        if let Ok(v) = sp.parse::<u16>() {
+                                                            self.editing_profile
+                                                                .ssh_tunnel
+                                                                .ssh_port = v;
+                                                        }
+                                                    }
+                                                    ui.end_row();
+                                                    ui.label("SSH User:");
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self
+                                                                .editing_profile
+                                                                .ssh_tunnel
+                                                                .ssh_user,
+                                                        )
+                                                        .desired_width(360.0),
+                                                    );
+                                                    ui.end_row();
+                                                    ui.label("Private Key:");
+                                                    ui.horizontal(|ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self
+                                                                    .editing_profile
+                                                                    .ssh_tunnel
+                                                                    .identity_file,
+                                                            )
+                                                            .desired_width(290.0),
+                                                        );
+                                                        if ui.button("Browse...").clicked() {
+                                                            if let Some(f) =
+                                                                rfd::FileDialog::new().pick_file()
+                                                            {
+                                                                self.editing_profile
+                                                                    .ssh_tunnel
+                                                                    .identity_file = f
+                                                                    .to_string_lossy()
+                                                                    .to_string();
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.end_row();
+                                                    ui.label("Local Port:");
+                                                    let mut lp = self
+                                                        .editing_profile
+                                                        .ssh_tunnel
+                                                        .local_port
+                                                        .to_string();
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(&mut lp)
+                                                                .desired_width(80.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        if let Ok(v) = lp.parse::<u16>() {
+                                                            self.editing_profile
+                                                                .ssh_tunnel
+                                                                .local_port = v;
+                                                        }
+                                                    }
+                                                    ui.end_row();
+                                                });
+                                        }
                                     }
-                                    if ui.button("Save").clicked() {
-                                        self.upsert_editing_profile();
-                                        self.test_result =
-                                            Some((true, "Connection profile saved.".into()));
-                                    }
-                                });
+                                }
+                            });
+
+                        // Test Result Banner
+                        ui.add_space(6.0);
+                        if self.testing_conn {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Testing connection...").color(p.accent));
+                            });
+                        } else if let Some((ok, msg)) = &self.test_result {
+                            ui.label(
+                                RichText::new(msg)
+                                    .size(12.0)
+                                    .color(if *ok { p.success } else { p.danger }),
+                            );
+                        }
+
+                        // DBeaver-style Connection Name + Environment Footer Strip
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Connection name:").color(p.text_secondary));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.editing_profile.name)
+                                    .desired_width(290.0),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                egui::ComboBox::from_id_salt("wiz_env_footer")
+                                    .width(110.0)
+                                    .selected_text(self.editing_profile.environment.label())
+                                    .show_ui(ui, |ui| {
+                                        for env in EnvironmentTag::all() {
+                                            ui.selectable_value(
+                                                &mut self.editing_profile.environment,
+                                                env,
+                                                env.label(),
+                                            );
+                                        }
+                                    });
+                                ui.label(RichText::new("Environment:").color(p.text_muted));
                             });
                         });
-                    });
+
+                        // DBeaver-style Bottom Wizard Buttons: Test Connection... | < Back | Save | Finish | Cancel
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Test Connection...").clicked() {
+                                self.testing_conn = true;
+                                self.test_result = None;
+                                let _ = self.cmd_tx.send(DbCommand::TestConnection {
+                                    profile: self.editing_profile.clone(),
+                                });
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Cancel").clicked() {
+                                    close_after = true;
+                                }
+                                if accent_button(ui, p, "Finish").clicked() {
+                                    self.upsert_editing_profile();
+                                    connect_now = Some(self.editing_profile.clone());
+                                }
+                                if ui.button("Save Only").clicked() {
+                                    self.upsert_editing_profile();
+                                    close_after = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.wizard_is_editing,
+                                        egui::Button::new("< Back"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.wizard_step = WizardStep::SelectDatabase;
+                                    self.test_result = None;
+                                }
+                            });
+                        });
+                    }
                 });
 
-            self.show_conn_modal = open;
+            self.show_conn_modal = open && !close_after;
             if let Some(prof) = connect_now {
                 self.show_conn_modal = false;
                 self.connect_profile(prof);
