@@ -6,6 +6,7 @@ pub mod clickhouse;
 pub mod couchdb;
 pub mod dynamodb;
 pub mod elasticsearch;
+pub mod extra_engines;
 pub mod mongo;
 pub mod mssql;
 pub mod mysql;
@@ -110,6 +111,7 @@ enum ActiveBackend {
     CouchDb(couchdb::CouchDbClient),
     Cassandra(Box<cassandra::CassandraClient>),
     DynamoDb(dynamodb::DynamoDbClient),
+    Extra(extra_engines::ExtraEngineClient),
 }
 
 struct LiveSession {
@@ -388,7 +390,7 @@ fn is_ddl_sql(sql: &str) -> bool {
 }
 
 async fn open_session(profile: &ConnectionProfile) -> Result<LiveSession, String> {
-    let tunnel = if profile.ssh_tunnel.enabled && profile.engine != EngineKind::Sqlite {
+    let tunnel = if profile.ssh_tunnel.enabled && !profile.engine.is_file_based() {
         Some(open_ssh_tunnel(profile)?)
     } else {
         None
@@ -423,7 +425,7 @@ async fn open_session(profile: &ConnectionProfile) -> Result<LiveSession, String
             host_override,
             port_override,
         )?)),
-        EngineKind::Elasticsearch => ActiveBackend::Elasticsearch(
+        e if e.is_elastic_wire() => ActiveBackend::Elasticsearch(
             elasticsearch::ElasticsearchClient::connect(profile, host_override, port_override)?,
         ),
         EngineKind::CouchDb => ActiveBackend::CouchDb(couchdb::CouchDbClient::connect(
@@ -435,6 +437,18 @@ async fn open_session(profile: &ConnectionProfile) -> Result<LiveSession, String
             cassandra::CassandraClient::connect(profile, host_override, port_override)?,
         )),
         EngineKind::DynamoDb => ActiveBackend::DynamoDb(dynamodb::DynamoDbClient::connect(
+            profile,
+            host_override,
+            port_override,
+        )?),
+        EngineKind::DuckDb
+        | EngineKind::Trino
+        | EngineKind::Neo4j
+        | EngineKind::InfluxDb
+        | EngineKind::Snowflake
+        | EngineKind::BigQuery
+        | EngineKind::Databricks
+        | EngineKind::Oracle => ActiveBackend::Extra(extra_engines::ExtraEngineClient::connect(
             profile,
             host_override,
             port_override,
@@ -468,6 +482,7 @@ async fn introspect_session(sess: &mut LiveSession) -> Result<SchemaGraph, Strin
         ActiveBackend::CouchDb(client) => client.introspect(),
         ActiveBackend::Cassandra(client) => client.introspect(),
         ActiveBackend::DynamoDb(client) => client.introspect(),
+        ActiveBackend::Extra(client) => client.introspect(),
     }
 }
 
@@ -493,6 +508,7 @@ async fn run_query_on_session(sess: &mut LiveSession, sql: &str) -> Result<Query
         ActiveBackend::CouchDb(client) => client.execute_query(sql),
         ActiveBackend::Cassandra(client) => client.execute_cql(sql),
         ActiveBackend::DynamoDb(client) => client.execute_query(sql),
+        ActiveBackend::Extra(client) => client.execute_query(sql),
     }
 }
 
@@ -516,6 +532,14 @@ async fn run_explain_on_session(sess: &mut LiveSession, sql: &str) -> Result<Que
         | ActiveBackend::DynamoDb(_) => {
             Err("EXPLAIN plan preview is available for SQL engines and MongoDB/DocumentDB.".into())
         }
+        ActiveBackend::Extra(client) => match client.engine {
+            EngineKind::DuckDb
+            | EngineKind::Trino
+            | EngineKind::Snowflake
+            | EngineKind::Databricks => client.execute_query(&format!("EXPLAIN {}", trimmed)),
+            EngineKind::Neo4j => client.execute_query(&format!("EXPLAIN {}", trimmed)),
+            _ => Err("EXPLAIN is not supported for this HTTP engine.".into()),
+        },
         ActiveBackend::Mongo(client) => {
             let sel = sql_to_nosql::parse_sql_select(trimmed)?;
             let filter = sql_to_nosql::to_mongo_filter(&sel.filters);

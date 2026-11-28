@@ -11,16 +11,34 @@ pub enum EngineIconKind {
     MariaDb,
     MsSql,
     AzureSql,
+    Oracle,
     Sqlite,
+    DuckDb,
+    AuroraPostgres,
+    AuroraMySql,
+    Supabase,
+    Neon,
+    AlloyDb,
     CockroachDb,
     TiDb,
+    YugabyteDb,
+    SingleStore,
+    Greenplum,
     ClickHouse,
+    Snowflake,
+    BigQuery,
+    Databricks,
     Redshift,
+    Trino,
     TimescaleDb,
+    QuestDb,
+    InfluxDb,
+    Neo4j,
     MongoDb,
     DocumentDb,
     Redis,
     Elasticsearch,
+    OpenSearch,
     CouchDb,
     Cassandra,
     DynamoDb,
@@ -34,16 +52,34 @@ impl From<EngineKind> for EngineIconKind {
             EngineKind::MariaDb => Self::MariaDb,
             EngineKind::MsSql => Self::MsSql,
             EngineKind::AzureSql => Self::AzureSql,
+            EngineKind::Oracle => Self::Oracle,
             EngineKind::Sqlite => Self::Sqlite,
+            EngineKind::DuckDb => Self::DuckDb,
+            EngineKind::AuroraPostgres => Self::AuroraPostgres,
+            EngineKind::AuroraMySql => Self::AuroraMySql,
+            EngineKind::Supabase => Self::Supabase,
+            EngineKind::Neon => Self::Neon,
+            EngineKind::AlloyDb => Self::AlloyDb,
             EngineKind::CockroachDb => Self::CockroachDb,
             EngineKind::TiDb => Self::TiDb,
+            EngineKind::YugabyteDb => Self::YugabyteDb,
+            EngineKind::SingleStore => Self::SingleStore,
+            EngineKind::Greenplum => Self::Greenplum,
             EngineKind::ClickHouse => Self::ClickHouse,
+            EngineKind::Snowflake => Self::Snowflake,
+            EngineKind::BigQuery => Self::BigQuery,
+            EngineKind::Databricks => Self::Databricks,
             EngineKind::Redshift => Self::Redshift,
+            EngineKind::Trino => Self::Trino,
             EngineKind::TimescaleDb => Self::TimescaleDb,
+            EngineKind::QuestDb => Self::QuestDb,
+            EngineKind::InfluxDb => Self::InfluxDb,
+            EngineKind::Neo4j => Self::Neo4j,
             EngineKind::MongoDb => Self::MongoDb,
             EngineKind::DocumentDb => Self::DocumentDb,
             EngineKind::Redis => Self::Redis,
             EngineKind::Elasticsearch => Self::Elasticsearch,
+            EngineKind::OpenSearch => Self::OpenSearch,
             EngineKind::CouchDb => Self::CouchDb,
             EngineKind::Cassandra => Self::Cassandra,
             EngineKind::DynamoDb => Self::DynamoDb,
@@ -476,6 +512,280 @@ pub fn paint_engine_icon(
                     gold,
                 );
             }
+        }
+
+        EngineIconKind::Oracle => {
+            // Oracle Signature Crimson Red tile + Iconic White Horizontal Pill Ring
+            let bg = Color32::from_rgb(208, 22, 22);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, Color32::from_rgb(255, 108, 108)),
+                egui::StrokeKind::Inside,
+            );
+            let pill = Rect::from_min_max(pt(rect, 0.14, 0.30), pt(rect, 0.86, 0.70));
+            painter.rect_stroke(
+                pill,
+                CornerRadius::same((pill.height() * 0.5) as u8),
+                Stroke::new((rect.width() * 0.13).clamp(2.0, 4.8), Color32::WHITE),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        EngineIconKind::DuckDb => {
+            // DuckDB Charcoal tile + Iconic Bright Yellow Circle & Duck Silhouette
+            let bg = Color32::from_rgb(24, 24, 28);
+            let yellow = Color32::from_rgb(255, 240, 0);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, yellow),
+                egui::StrokeKind::Inside,
+            );
+            // Yellow disc + stylized duck head/beak
+            painter.circle_filled(rect.center(), rect.width() * 0.36, yellow);
+            painter.circle_filled(pt(rect, 0.44, 0.44), rect.width() * 0.16, bg);
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, 0.56, 0.44), pt(rect, 0.78, 0.55)),
+                CornerRadius::same(2),
+                bg,
+            );
+            painter.circle_filled(pt(rect, 0.45, 0.41), (rect.width() * 0.045).max(1.0), yellow);
+        }
+
+        EngineIconKind::AuroraPostgres => {
+            // Amazon Aurora PostgreSQL Blue tile + Cyan Aurora Arc + DB Cylinder
+            let bg = Color32::from_rgb(32, 74, 152);
+            let aurora = Color32::from_rgb(56, 214, 255);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, aurora), egui::StrokeKind::Inside);
+            let wave = vec![pt(rect, 0.14, 0.32), pt(rect, 0.48, 0.16), pt(rect, 0.86, 0.28)];
+            painter.add(Shape::line(wave, Stroke::new((rect.width() * 0.11).clamp(1.6, 3.8), aurora)));
+            let cyl = Rect::from_min_max(pt(rect, 0.26, 0.42), pt(rect, 0.74, 0.82));
+            painter.rect_filled(cyl, CornerRadius::same(3), Color32::WHITE);
+            painter.line_segment([pt(rect, 0.28, 0.56), pt(rect, 0.72, 0.56)], Stroke::new(sw, bg));
+            painter.line_segment([pt(rect, 0.28, 0.69), pt(rect, 0.72, 0.69)], Stroke::new(sw, bg));
+        }
+
+        EngineIconKind::AuroraMySql => {
+            // Amazon Aurora MySQL Teal-Navy tile + Orange Aurora Arc + DB Cylinder
+            let bg = Color32::from_rgb(20, 76, 114);
+            let orange = Color32::from_rgb(248, 152, 29);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, orange), egui::StrokeKind::Inside);
+            let wave = vec![pt(rect, 0.14, 0.32), pt(rect, 0.48, 0.16), pt(rect, 0.86, 0.28)];
+            painter.add(Shape::line(wave, Stroke::new((rect.width() * 0.11).clamp(1.6, 3.8), orange)));
+            let cyl = Rect::from_min_max(pt(rect, 0.26, 0.42), pt(rect, 0.74, 0.82));
+            painter.rect_filled(cyl, CornerRadius::same(3), Color32::WHITE);
+            painter.line_segment([pt(rect, 0.28, 0.56), pt(rect, 0.72, 0.56)], Stroke::new(sw, bg));
+            painter.line_segment([pt(rect, 0.28, 0.69), pt(rect, 0.72, 0.69)], Stroke::new(sw, bg));
+        }
+
+        EngineIconKind::Supabase => {
+            // Supabase Dark Slate tile + Iconic Emerald Lightning Bolt
+            let bg = Color32::from_rgb(22, 32, 28);
+            let green = Color32::from_rgb(62, 207, 142);
+            let green_dark = Color32::from_rgb(36, 148, 98);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, green), egui::StrokeKind::Inside);
+            let top = vec![pt(rect, 0.54, 0.14), pt(rect, 0.20, 0.54), pt(rect, 0.54, 0.54)];
+            let bot = vec![pt(rect, 0.46, 0.46), pt(rect, 0.80, 0.46), pt(rect, 0.46, 0.86)];
+            painter.add(Shape::convex_polygon(top, green_dark, Stroke::NONE));
+            painter.add(Shape::convex_polygon(bot, green, Stroke::NONE));
+        }
+
+        EngineIconKind::Neon => {
+            // Neon Deep Obsidian tile + Iconic Electric-Green Framed 'N'
+            let bg = Color32::from_rgb(14, 24, 26);
+            let neon = Color32::from_rgb(0, 229, 153);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.2_f32, neon), egui::StrokeKind::Inside);
+            let n_stroke = Stroke::new((rect.width() * 0.13).clamp(1.8, 4.5), neon);
+            let pts = vec![
+                pt(rect, 0.25, 0.76),
+                pt(rect, 0.25, 0.24),
+                pt(rect, 0.75, 0.76),
+                pt(rect, 0.75, 0.24),
+            ];
+            painter.add(Shape::line(pts, n_stroke));
+        }
+
+        EngineIconKind::AlloyDb => {
+            // Google Cloud AlloyDB Blue tile + Isometric White/Cyan Hexagon
+            let bg = Color32::from_rgb(34, 96, 204);
+            let cyan = Color32::from_rgb(138, 202, 255);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, cyan), egui::StrokeKind::Inside);
+            let hex = vec![
+                pt(rect, 0.50, 0.15),
+                pt(rect, 0.82, 0.33),
+                pt(rect, 0.82, 0.67),
+                pt(rect, 0.50, 0.85),
+                pt(rect, 0.18, 0.67),
+                pt(rect, 0.18, 0.33),
+            ];
+            painter.add(Shape::convex_polygon(hex, Color32::WHITE, Stroke::NONE));
+            painter.circle_filled(rect.center(), rect.width() * 0.16, bg);
+        }
+
+        EngineIconKind::YugabyteDb => {
+            // YugabyteDB Deep Navy tile + Iconic Vivid Orange 'Y' Triad
+            let bg = Color32::from_rgb(24, 30, 56);
+            let orange = Color32::from_rgb(255, 110, 66);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, orange), egui::StrokeKind::Inside);
+            let s = Stroke::new((rect.width() * 0.14).clamp(1.8, 4.6), orange);
+            painter.line_segment([pt(rect, 0.24, 0.22), pt(rect, 0.50, 0.52)], s);
+            painter.line_segment([pt(rect, 0.76, 0.22), pt(rect, 0.50, 0.52)], s);
+            painter.line_segment([pt(rect, 0.50, 0.50), pt(rect, 0.50, 0.82)], s);
+        }
+
+        EngineIconKind::SingleStore => {
+            // SingleStore Deep Violet tile + Concentric Bright Purple Ring & Slash
+            let bg = Color32::from_rgb(56, 14, 108);
+            let violet = Color32::from_rgb(196, 86, 255);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, violet), egui::StrokeKind::Inside);
+            painter.circle_stroke(rect.center(), rect.width() * 0.31, Stroke::new(sw * 1.4, Color32::WHITE));
+            painter.circle_stroke(rect.center(), rect.width() * 0.17, Stroke::new(sw * 1.2, violet));
+        }
+
+        EngineIconKind::Greenplum => {
+            // Greenplum Emerald Teal tile + Layered White Rings
+            let bg = Color32::from_rgb(0, 118, 96);
+            let mint = Color32::from_rgb(122, 240, 206);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, mint), egui::StrokeKind::Inside);
+            for y in [0.28_f32, 0.50, 0.72] {
+                let r = Rect::from_min_max(pt(rect, 0.20, y - 0.08), pt(rect, 0.80, y + 0.08));
+                painter.rect_filled(r, CornerRadius::same(4), if y == 0.50 { mint } else { Color32::WHITE });
+            }
+        }
+
+        EngineIconKind::Snowflake => {
+            // Snowflake Ice-Blue tile + Iconic 6-Spoke White Crystal Snowflake
+            let bg = Color32::from_rgb(18, 128, 188);
+            let ice = Color32::from_rgb(138, 224, 255);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, ice), egui::StrokeKind::Inside);
+            let c = rect.center();
+            let rad = rect.width() * 0.34;
+            let st = Stroke::new((rect.width() * 0.085).clamp(1.3, 3.0), Color32::WHITE);
+            for k in 0..3 {
+                let a = (k as f32) * std::f32::consts::FRAC_PI_3;
+                let dx = a.cos() * rad;
+                let dy = a.sin() * rad;
+                painter.line_segment([pos2(c.x - dx, c.y - dy), pos2(c.x + dx, c.y + dy)], st);
+            }
+            painter.circle_filled(c, rect.width() * 0.11, bg);
+            painter.circle_stroke(c, rect.width() * 0.11, st);
+        }
+
+        EngineIconKind::BigQuery => {
+            // Google BigQuery Blue tile + White Magnifying Glass + Bar Chart
+            let bg = Color32::from_rgb(46, 106, 224);
+            let sky = Color32::from_rgb(156, 204, 255);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, sky), egui::StrokeKind::Inside);
+            let lc = pt(rect, 0.45, 0.45);
+            let lr = rect.width() * 0.27;
+            painter.circle_stroke(lc, lr, Stroke::new((rect.width() * 0.095).clamp(1.5, 3.2), Color32::WHITE));
+            painter.line_segment(
+                [pt(rect, 0.64, 0.64), pt(rect, 0.84, 0.84)],
+                Stroke::new((rect.width() * 0.12).clamp(1.8, 4.0), Color32::WHITE),
+            );
+            // 3 tiny chart bars inside lens
+            for (x, top) in [(0.34_f32, 0.46_f32), (0.43, 0.34), (0.52, 0.40)] {
+                painter.rect_filled(
+                    Rect::from_min_max(pt(rect, x, top), pt(rect, x + 0.06, 0.56)),
+                    CornerRadius::same(1),
+                    sky,
+                );
+            }
+        }
+
+        EngineIconKind::Databricks => {
+            // Databricks Charcoal tile + Iconic Vermilion Stacked 3D Isometric Chevrons
+            let bg = Color32::from_rgb(28, 24, 26);
+            let red = Color32::from_rgb(255, 54, 33);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, red), egui::StrokeKind::Inside);
+            let st = Stroke::new((rect.width() * 0.095).clamp(1.5, 3.4), red);
+            for dy in [0.0_f32, 0.18, 0.36] {
+                let v = vec![
+                    pt(rect, 0.18, 0.28 + dy),
+                    pt(rect, 0.50, 0.42 + dy),
+                    pt(rect, 0.82, 0.28 + dy),
+                ];
+                painter.add(Shape::line(v, st));
+            }
+        }
+
+        EngineIconKind::Trino => {
+            // Trino Deep Space Navy tile + Iconic Magenta Double Orbital Rings
+            let bg = Color32::from_rgb(28, 24, 58);
+            let pink = Color32::from_rgb(221, 0, 161);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, pink), egui::StrokeKind::Inside);
+            painter.circle_stroke(rect.center(), rect.width() * 0.31, Stroke::new(sw * 1.3, pink));
+            painter.circle_filled(rect.center(), rect.width() * 0.14, Color32::WHITE);
+            painter.circle_filled(pt(rect, 0.74, 0.26), (rect.width() * 0.08).max(1.5), pink);
+        }
+
+        EngineIconKind::QuestDb => {
+            // QuestDB Charcoal tile + Iconic Magenta 'Q' Ring with Tail
+            let bg = Color32::from_rgb(28, 26, 38);
+            let pink = Color32::from_rgb(209, 70, 113);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, pink), egui::StrokeKind::Inside);
+            let st = Stroke::new((rect.width() * 0.12).clamp(1.8, 4.0), pink);
+            painter.circle_stroke(pt(rect, 0.47, 0.47), rect.width() * 0.25, st);
+            painter.line_segment([pt(rect, 0.56, 0.56), pt(rect, 0.82, 0.82)], Stroke::new((rect.width() * 0.12).clamp(1.8, 4.0), Color32::WHITE));
+        }
+
+        EngineIconKind::InfluxDb => {
+            // InfluxDB Deep Navy tile + Electric Blue Geometric Crystal
+            let bg = Color32::from_rgb(20, 26, 48);
+            let blue = Color32::from_rgb(34, 173, 246);
+            let purple = Color32::from_rgb(148, 86, 255);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, blue), egui::StrokeKind::Inside);
+            let left = vec![pt(rect, 0.50, 0.16), pt(rect, 0.18, 0.48), pt(rect, 0.50, 0.84)];
+            let right = vec![pt(rect, 0.50, 0.16), pt(rect, 0.82, 0.48), pt(rect, 0.50, 0.84)];
+            painter.add(Shape::convex_polygon(left, blue, Stroke::NONE));
+            painter.add(Shape::convex_polygon(right, purple, Stroke::NONE));
+            painter.line_segment([pt(rect, 0.50, 0.16), pt(rect, 0.50, 0.84)], Stroke::new(sw, Color32::WHITE));
+        }
+
+        EngineIconKind::Neo4j => {
+            // Neo4j Deep Graph Blue tile + Connected 3-Node Graph Emblem
+            let bg = Color32::from_rgb(12, 58, 102);
+            let sky = Color32::from_rgb(46, 176, 255);
+            let green = Color32::from_rgb(104, 224, 152);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, sky), egui::StrokeKind::Inside);
+            let n1 = pt(rect, 0.30, 0.30);
+            let n2 = pt(rect, 0.72, 0.34);
+            let n3 = pt(rect, 0.48, 0.72);
+            let edge = Stroke::new(sw, Color32::WHITE);
+            painter.line_segment([n1, n2], edge);
+            painter.line_segment([n2, n3], edge);
+            painter.line_segment([n1, n3], edge);
+            painter.circle_filled(n1, rect.width() * 0.13, sky);
+            painter.circle_filled(n2, rect.width() * 0.11, green);
+            painter.circle_filled(n3, rect.width() * 0.12, Color32::WHITE);
+        }
+
+        EngineIconKind::OpenSearch => {
+            // OpenSearch AWS Navy tile + Iconic Bright Cyan Circular Radar 'O'
+            let bg = Color32::from_rgb(0, 62, 122);
+            let cyan = Color32::from_rgb(0, 176, 232);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0_f32, cyan), egui::StrokeKind::Inside);
+            painter.circle_stroke(rect.center(), rect.width() * 0.28, Stroke::new((rect.width() * 0.13).clamp(2.0, 4.4), cyan));
+            painter.circle_filled(pt(rect, 0.66, 0.34), (rect.width() * 0.10).max(1.8), Color32::WHITE);
         }
 
         EngineIconKind::MongoDb => {

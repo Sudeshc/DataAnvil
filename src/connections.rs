@@ -157,7 +157,7 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         return Err("Connection URI is empty.".into());
     }
 
-    // Handle direct SQLite file paths or sqlite:// URIs
+    // Handle direct SQLite / DuckDB file URIs
     if let Some(rest) = trimmed
         .strip_prefix("sqlite:///")
         .or_else(|| trimmed.strip_prefix("sqlite://"))
@@ -172,31 +172,63 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         p.environment = EnvironmentTag::Local;
         return Ok(p);
     }
+    if let Some(rest) = trimmed
+        .strip_prefix("duckdb:///")
+        .or_else(|| trimmed.strip_prefix("duckdb://"))
+    {
+        let mut p = ConnectionProfile::new_default(EngineKind::DuckDb);
+        p.file_path = rest.to_string();
+        p.name = Path::new(rest)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("DuckDB")
+            .to_string();
+        p.environment = EnvironmentTag::Local;
+        return Ok(p);
+    }
 
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid connection URI: {}", e))?;
     let scheme = parsed.scheme().to_lowercase();
     let engine = match scheme.as_str() {
         "postgres" | "postgresql" => EngineKind::Postgres,
+        "aurora-pg" | "aurorapg" => EngineKind::AuroraPostgres,
+        "aurora-mysql" | "auroramysql" => EngineKind::AuroraMySql,
+        "supabase" => EngineKind::Supabase,
+        "neon" => EngineKind::Neon,
+        "alloydb" => EngineKind::AlloyDb,
         "cockroach" | "cockroachdb" => EngineKind::CockroachDb,
+        "yugabyte" | "yugabytedb" => EngineKind::YugabyteDb,
+        "greenplum" => EngineKind::Greenplum,
         "redshift" => EngineKind::Redshift,
         "timescale" | "timescaledb" => EngineKind::TimescaleDb,
+        "questdb" => EngineKind::QuestDb,
         "mysql" => EngineKind::MySql,
         "mariadb" => EngineKind::MariaDb,
         "tidb" => EngineKind::TiDb,
+        "singlestore" | "memsql" => EngineKind::SingleStore,
         "mssql" | "sqlserver" => EngineKind::MsSql,
         "azuresql" => EngineKind::AzureSql,
+        "oracle" | "oraclesql" => EngineKind::Oracle,
         "clickhouse" | "clickhouses" => EngineKind::ClickHouse,
+        "snowflake" => EngineKind::Snowflake,
+        "bigquery" | "bq" => EngineKind::BigQuery,
+        "databricks" => EngineKind::Databricks,
+        "trino" | "presto" => EngineKind::Trino,
+        "influxdb" | "influx" => EngineKind::InfluxDb,
+        "neo4j" | "neo4j+s" | "bolt" => EngineKind::Neo4j,
         "mongodb" | "mongodb+srv" | "mongo" => EngineKind::MongoDb,
         "documentdb" | "docdb" => EngineKind::DocumentDb,
         "redis" | "rediss" | "valkey" => EngineKind::Redis,
-        "elasticsearch" | "es" | "opensearch" => EngineKind::Elasticsearch,
+        "elasticsearch" | "es" => EngineKind::Elasticsearch,
+        "opensearch" => EngineKind::OpenSearch,
         "couchdb" => EngineKind::CouchDb,
         "cassandra" | "scylla" | "scylladb" | "cql" => EngineKind::Cassandra,
         "dynamodb" => EngineKind::DynamoDb,
         "sqlite" => EngineKind::Sqlite,
+        "duckdb" => EngineKind::DuckDb,
         other => {
             return Err(format!(
-                "Unsupported URI scheme '{}'. Expected postgres://, mysql://, mariadb://, mssql://, mongodb://, documentdb://, elasticsearch://, couchdb://, cassandra://, dynamodb://, clickhouse://, redis://, or sqlite://",
+                "Unsupported URI scheme '{}'. Try postgres://, mysql://, mssql://, oracle://, mongodb://, snowflake://, trino://, neo4j://, redis://, duckdb://, or sqlite://",
                 other
             ));
         }
@@ -205,7 +237,15 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
     let mut profile = ConnectionProfile::new_default(engine);
     if matches!(
         scheme.as_str(),
-        "rediss" | "clickhouses" | "mongodb+srv" | "documentdb" | "docdb"
+        "rediss"
+            | "clickhouses"
+            | "mongodb+srv"
+            | "documentdb"
+            | "docdb"
+            | "neo4j+s"
+            | "snowflake"
+            | "bigquery"
+            | "databricks"
     ) {
         profile.ssl_mode = SslMode::Require;
     }

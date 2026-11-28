@@ -74,10 +74,13 @@ enum WizardStep {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WizardCategory {
-    Engines,
+    Popular,
+    AllEngines,
     Sql,
-    Analytical,
-    EmbeddedNoSql,
+    NoSqlDocument,
+    AnalyticalCloud,
+    TimeSeriesGraph,
+    Embedded,
     Templates,
 }
 
@@ -98,31 +101,32 @@ struct WizardDriverTile {
 }
 
 const WIZARD_DRIVERS: &[WizardDriverTile] = &[
+    // --- Core & Popular ---
     WizardDriverTile {
         id: "pg",
         title: "PostgreSQL",
-        subtitle: "Port 5432 • TLS",
+        subtitle: "Port 5432 • SQL",
         icon: EngineIconKind::Postgres,
         engine: EngineKind::Postgres,
-        categories: &[WizardCategory::Engines, WizardCategory::Sql],
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::Sql],
         preset_id: None,
     },
     WizardDriverTile {
         id: "mysql",
         title: "MySQL",
-        subtitle: "Port 3306 • TLS",
+        subtitle: "Port 3306 • SQL",
         icon: EngineIconKind::MySql,
         engine: EngineKind::MySql,
-        categories: &[WizardCategory::Engines, WizardCategory::Sql],
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::Sql],
         preset_id: None,
     },
     WizardDriverTile {
         id: "mariadb",
         title: "MariaDB",
-        subtitle: "Port 3306 • TLS",
+        subtitle: "Port 3306 • SQL",
         icon: EngineIconKind::MariaDb,
         engine: EngineKind::MariaDb,
-        categories: &[WizardCategory::Engines, WizardCategory::Sql],
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::Sql],
         preset_id: None,
     },
     WizardDriverTile {
@@ -131,16 +135,16 @@ const WIZARD_DRIVERS: &[WizardDriverTile] = &[
         subtitle: "Port 1433 • TDS",
         icon: EngineIconKind::MsSql,
         engine: EngineKind::MsSql,
-        categories: &[WizardCategory::Engines, WizardCategory::Sql],
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::Sql],
         preset_id: None,
     },
     WizardDriverTile {
-        id: "azuresql",
-        title: "Azure SQL",
-        subtitle: "Port 1433 • Cloud",
-        icon: EngineIconKind::AzureSql,
-        engine: EngineKind::AzureSql,
-        categories: &[WizardCategory::Engines, WizardCategory::Sql],
+        id: "oracle",
+        title: "Oracle DB",
+        subtitle: "Port 1521/ORDS",
+        icon: EngineIconKind::Oracle,
+        engine: EngineKind::Oracle,
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::Sql],
         preset_id: None,
     },
     WizardDriverTile {
@@ -149,52 +153,16 @@ const WIZARD_DRIVERS: &[WizardDriverTile] = &[
         subtitle: "Local DB File",
         icon: EngineIconKind::Sqlite,
         engine: EngineKind::Sqlite,
-        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::Embedded],
         preset_id: None,
     },
     WizardDriverTile {
-        id: "cockroachdb",
-        title: "CockroachDB",
-        subtitle: "Port 26257 • SQL",
-        icon: EngineIconKind::CockroachDb,
-        engine: EngineKind::CockroachDb,
-        categories: &[WizardCategory::Engines, WizardCategory::Sql],
-        preset_id: None,
-    },
-    WizardDriverTile {
-        id: "tidb",
-        title: "TiDB",
-        subtitle: "Port 4000 • SQL",
-        icon: EngineIconKind::TiDb,
-        engine: EngineKind::TiDb,
-        categories: &[WizardCategory::Engines, WizardCategory::Sql],
-        preset_id: None,
-    },
-    WizardDriverTile {
-        id: "clickhouse",
-        title: "ClickHouse",
-        subtitle: "Port 8123 • OLAP",
-        icon: EngineIconKind::ClickHouse,
-        engine: EngineKind::ClickHouse,
-        categories: &[WizardCategory::Engines, WizardCategory::Analytical],
-        preset_id: None,
-    },
-    WizardDriverTile {
-        id: "redshift",
-        title: "Redshift",
-        subtitle: "Port 5439 • AWS",
-        icon: EngineIconKind::Redshift,
-        engine: EngineKind::Redshift,
-        categories: &[WizardCategory::Engines, WizardCategory::Analytical],
-        preset_id: None,
-    },
-    WizardDriverTile {
-        id: "timescaledb",
-        title: "TimescaleDB",
-        subtitle: "Port 5432 • Time",
-        icon: EngineIconKind::TimescaleDb,
-        engine: EngineKind::TimescaleDb,
-        categories: &[WizardCategory::Engines, WizardCategory::Analytical],
+        id: "duckdb",
+        title: "DuckDB",
+        subtitle: "OLAP File DB",
+        icon: EngineIconKind::DuckDb,
+        engine: EngineKind::DuckDb,
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::AnalyticalCloud, WizardCategory::Embedded],
         preset_id: None,
     },
     WizardDriverTile {
@@ -203,52 +171,7 @@ const WIZARD_DRIVERS: &[WizardDriverTile] = &[
         subtitle: "Port 27017 • Docs",
         icon: EngineIconKind::MongoDb,
         engine: EngineKind::MongoDb,
-        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
-        preset_id: None,
-    },
-    WizardDriverTile {
-        id: "documentdb",
-        title: "AWS DocumentDB",
-        subtitle: "Port 27017 • AWS",
-        icon: EngineIconKind::DocumentDb,
-        engine: EngineKind::DocumentDb,
-        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
-        preset_id: None,
-    },
-    WizardDriverTile {
-        id: "elasticsearch",
-        title: "Elasticsearch",
-        subtitle: "Port 9200 • Search",
-        icon: EngineIconKind::Elasticsearch,
-        engine: EngineKind::Elasticsearch,
-        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
-        preset_id: None,
-    },
-    WizardDriverTile {
-        id: "couchdb",
-        title: "CouchDB",
-        subtitle: "Port 5984 • JSON",
-        icon: EngineIconKind::CouchDb,
-        engine: EngineKind::CouchDb,
-        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
-        preset_id: None,
-    },
-    WizardDriverTile {
-        id: "cassandra",
-        title: "Cassandra",
-        subtitle: "Port 9042 • CQL",
-        icon: EngineIconKind::Cassandra,
-        engine: EngineKind::Cassandra,
-        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
-        preset_id: None,
-    },
-    WizardDriverTile {
-        id: "dynamodb",
-        title: "DynamoDB",
-        subtitle: "Port 8000 • AWS",
-        icon: EngineIconKind::DynamoDb,
-        engine: EngineKind::DynamoDb,
-        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::NoSqlDocument],
         preset_id: None,
     },
     WizardDriverTile {
@@ -257,9 +180,257 @@ const WIZARD_DRIVERS: &[WizardDriverTile] = &[
         subtitle: "Port 6379 • KV",
         icon: EngineIconKind::Redis,
         engine: EngineKind::Redis,
-        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::NoSqlDocument],
         preset_id: None,
     },
+    WizardDriverTile {
+        id: "clickhouse",
+        title: "ClickHouse",
+        subtitle: "Port 8123 • OLAP",
+        icon: EngineIconKind::ClickHouse,
+        engine: EngineKind::ClickHouse,
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::AnalyticalCloud],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "snowflake",
+        title: "Snowflake",
+        subtitle: "HTTPS • Cloud",
+        icon: EngineIconKind::Snowflake,
+        engine: EngineKind::Snowflake,
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::AnalyticalCloud],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "bigquery",
+        title: "BigQuery",
+        subtitle: "HTTPS • GCP",
+        icon: EngineIconKind::BigQuery,
+        engine: EngineKind::BigQuery,
+        categories: &[WizardCategory::Popular, WizardCategory::AllEngines, WizardCategory::AnalyticalCloud],
+        preset_id: None,
+    },
+    // --- Cloud & Distributed Relational SQL ---
+    WizardDriverTile {
+        id: "azuresql",
+        title: "Azure SQL",
+        subtitle: "Port 1433 • Azure",
+        icon: EngineIconKind::AzureSql,
+        engine: EngineKind::AzureSql,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "aurora_pg",
+        title: "Aurora PG",
+        subtitle: "Port 5432 • AWS",
+        icon: EngineIconKind::AuroraPostgres,
+        engine: EngineKind::AuroraPostgres,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "aurora_mysql",
+        title: "Aurora MySQL",
+        subtitle: "Port 3306 • AWS",
+        icon: EngineIconKind::AuroraMySql,
+        engine: EngineKind::AuroraMySql,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "supabase",
+        title: "Supabase",
+        subtitle: "Port 5432 • PG",
+        icon: EngineIconKind::Supabase,
+        engine: EngineKind::Supabase,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "neon",
+        title: "Neon",
+        subtitle: "Port 5432 • PG",
+        icon: EngineIconKind::Neon,
+        engine: EngineKind::Neon,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "alloydb",
+        title: "AlloyDB",
+        subtitle: "Port 5432 • GCP",
+        icon: EngineIconKind::AlloyDb,
+        engine: EngineKind::AlloyDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "cockroachdb",
+        title: "CockroachDB",
+        subtitle: "Port 26257 • SQL",
+        icon: EngineIconKind::CockroachDb,
+        engine: EngineKind::CockroachDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "tidb",
+        title: "TiDB",
+        subtitle: "Port 4000 • SQL",
+        icon: EngineIconKind::TiDb,
+        engine: EngineKind::TiDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "yugabytedb",
+        title: "YugabyteDB",
+        subtitle: "Port 5433 • SQL",
+        icon: EngineIconKind::YugabyteDb,
+        engine: EngineKind::YugabyteDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "singlestore",
+        title: "SingleStore",
+        subtitle: "Port 3306 • SQL",
+        icon: EngineIconKind::SingleStore,
+        engine: EngineKind::SingleStore,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "greenplum",
+        title: "Greenplum",
+        subtitle: "Port 5432 • MPP",
+        icon: EngineIconKind::Greenplum,
+        engine: EngineKind::Greenplum,
+        categories: &[WizardCategory::AllEngines, WizardCategory::Sql, WizardCategory::AnalyticalCloud],
+        preset_id: None,
+    },
+    // --- Analytical & Cloud Warehouses ---
+    WizardDriverTile {
+        id: "databricks",
+        title: "Databricks",
+        subtitle: "HTTPS • SQL",
+        icon: EngineIconKind::Databricks,
+        engine: EngineKind::Databricks,
+        categories: &[WizardCategory::AllEngines, WizardCategory::AnalyticalCloud],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "redshift",
+        title: "Redshift",
+        subtitle: "Port 5439 • AWS",
+        icon: EngineIconKind::Redshift,
+        engine: EngineKind::Redshift,
+        categories: &[WizardCategory::AllEngines, WizardCategory::AnalyticalCloud],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "trino",
+        title: "Trino / Presto",
+        subtitle: "Port 8080 • SQL",
+        icon: EngineIconKind::Trino,
+        engine: EngineKind::Trino,
+        categories: &[WizardCategory::AllEngines, WizardCategory::AnalyticalCloud],
+        preset_id: None,
+    },
+    // --- Time-Series & Graph ---
+    WizardDriverTile {
+        id: "timescaledb",
+        title: "TimescaleDB",
+        subtitle: "Port 5432 • Time",
+        icon: EngineIconKind::TimescaleDb,
+        engine: EngineKind::TimescaleDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::TimeSeriesGraph],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "questdb",
+        title: "QuestDB",
+        subtitle: "Port 8812 • Time",
+        icon: EngineIconKind::QuestDb,
+        engine: EngineKind::QuestDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::TimeSeriesGraph],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "influxdb",
+        title: "InfluxDB",
+        subtitle: "Port 8086 • Time",
+        icon: EngineIconKind::InfluxDb,
+        engine: EngineKind::InfluxDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::TimeSeriesGraph],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "neo4j",
+        title: "Neo4j Graph",
+        subtitle: "Port 7474 • Cypher",
+        icon: EngineIconKind::Neo4j,
+        engine: EngineKind::Neo4j,
+        categories: &[WizardCategory::AllEngines, WizardCategory::TimeSeriesGraph],
+        preset_id: None,
+    },
+    // --- NoSQL, Document & Search ---
+    WizardDriverTile {
+        id: "documentdb",
+        title: "AWS DocumentDB",
+        subtitle: "Port 27017 • AWS",
+        icon: EngineIconKind::DocumentDb,
+        engine: EngineKind::DocumentDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::NoSqlDocument],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "elasticsearch",
+        title: "Elasticsearch",
+        subtitle: "Port 9200 • Search",
+        icon: EngineIconKind::Elasticsearch,
+        engine: EngineKind::Elasticsearch,
+        categories: &[WizardCategory::AllEngines, WizardCategory::NoSqlDocument],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "opensearch",
+        title: "OpenSearch",
+        subtitle: "Port 9200 • AWS",
+        icon: EngineIconKind::OpenSearch,
+        engine: EngineKind::OpenSearch,
+        categories: &[WizardCategory::AllEngines, WizardCategory::NoSqlDocument],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "couchdb",
+        title: "CouchDB",
+        subtitle: "Port 5984 • JSON",
+        icon: EngineIconKind::CouchDb,
+        engine: EngineKind::CouchDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::NoSqlDocument],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "cassandra",
+        title: "Cassandra",
+        subtitle: "Port 9042 • CQL",
+        icon: EngineIconKind::Cassandra,
+        engine: EngineKind::Cassandra,
+        categories: &[WizardCategory::AllEngines, WizardCategory::NoSqlDocument],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "dynamodb",
+        title: "DynamoDB",
+        subtitle: "Port 8000 • AWS",
+        icon: EngineIconKind::DynamoDb,
+        engine: EngineKind::DynamoDb,
+        categories: &[WizardCategory::AllEngines, WizardCategory::NoSqlDocument],
+        preset_id: None,
+    },
+    // --- Quick Local Docker & Sample Templates ---
     WizardDriverTile {
         id: "docker_pg",
         title: "Docker Postgres",
@@ -540,7 +711,7 @@ impl DataForgeApp {
             show_conn_modal: false,
             wizard_step: WizardStep::SavedConnections,
             wizard_saved_filter: String::new(),
-            wizard_category: WizardCategory::Engines,
+            wizard_category: WizardCategory::Popular,
             wizard_driver_filter: String::new(),
             wizard_selected_driver: "pg".into(),
             wizard_is_editing: false,
@@ -583,7 +754,7 @@ impl DataForgeApp {
     fn open_new_connection_wizard(&mut self) {
         self.show_conn_modal = true;
         self.wizard_step = WizardStep::SelectDatabase;
-        self.wizard_category = WizardCategory::Engines;
+        self.wizard_category = WizardCategory::Popular;
         self.wizard_driver_filter.clear();
         self.wizard_selected_driver = "pg".into();
         self.wizard_is_editing = false;
@@ -4795,7 +4966,7 @@ impl DataForgeApp {
                         if ui.add(new_btn).clicked() {
                             self.wizard_is_editing = false;
                             self.wizard_step = WizardStep::SelectDatabase;
-                            self.wizard_category = WizardCategory::Engines;
+                            self.wizard_category = WizardCategory::Popular;
                             self.test_result = None;
                         }
                     });
@@ -4815,7 +4986,7 @@ impl DataForgeApp {
                                 if accent_button(ui, p, "+ New Connection").clicked() {
                                     self.wizard_is_editing = false;
                                     self.wizard_step = WizardStep::SelectDatabase;
-                                    self.wizard_category = WizardCategory::Engines;
+                                    self.wizard_category = WizardCategory::Popular;
                                 }
                                 if ui.button("Load Docker DBs").clicked() {
                                     self.add_or_refresh_docker_profiles();
@@ -5034,10 +5205,13 @@ impl DataForgeApp {
                                     ui.set_min_height(330.0);
                                     ui.vertical(|ui| {
                                         let cats = [
-                                            (WizardCategory::Engines, "All Engines (18)"),
+                                            (WizardCategory::Popular, "Popular"),
+                                            (WizardCategory::AllEngines, "All Engines (36)"),
                                             (WizardCategory::Sql, "Relational SQL"),
-                                            (WizardCategory::EmbeddedNoSql, "NoSQL & Document"),
-                                            (WizardCategory::Analytical, "Analytical / Cloud"),
+                                            (WizardCategory::NoSqlDocument, "NoSQL & Document"),
+                                            (WizardCategory::AnalyticalCloud, "Analytical & Cloud"),
+                                            (WizardCategory::TimeSeriesGraph, "Time-Series & Graph"),
+                                            (WizardCategory::Embedded, "Embedded / Files"),
                                             (WizardCategory::Templates, "Quick Templates"),
                                         ];
                                         for (cat, lbl) in cats {
@@ -5078,10 +5252,18 @@ impl DataForgeApp {
                                 let filtered: Vec<&WizardDriverTile> = WIZARD_DRIVERS
                                     .iter()
                                     .filter(|d| {
-                                        let cat_ok = d.categories.contains(&self.wizard_category);
+                                        // When searching by text, search across ALL engines (except duplicate templates unless in Templates tab)
+                                        let cat_ok = if fq.is_empty() {
+                                            d.categories.contains(&self.wizard_category)
+                                        } else if self.wizard_category == WizardCategory::Templates {
+                                            d.categories.contains(&WizardCategory::Templates)
+                                        } else {
+                                            d.preset_id.is_none()
+                                        };
                                         let q_ok = fq.is_empty()
                                             || d.title.to_lowercase().contains(&fq)
-                                            || d.subtitle.to_lowercase().contains(&fq);
+                                            || d.subtitle.to_lowercase().contains(&fq)
+                                            || d.engine.label().to_lowercase().contains(&fq);
                                         cat_ok && q_ok
                                     })
                                     .collect();
@@ -5246,7 +5428,7 @@ impl DataForgeApp {
                                         ui.radio_value(
                                             &mut self.connect_by_mode,
                                             ConnectByMode::Host,
-                                            if self.editing_profile.engine == EngineKind::Sqlite {
+                                            if self.editing_profile.engine.is_file_based() {
                                                 "File Path"
                                             } else {
                                                 "Host"
@@ -5293,8 +5475,14 @@ impl DataForgeApp {
                                                 Err(e) => self.test_result = Some((false, e)),
                                             }
                                         }
-                                    } else if self.editing_profile.engine == EngineKind::Sqlite {
-                                        egui::Grid::new("wiz_sqlite_grid")
+                                    } else if self.editing_profile.engine.is_file_based() {
+                                        let is_duck = self.editing_profile.engine == EngineKind::DuckDb;
+                                        let (ext_lbl, exts, def_name): (&str, &[&str], &str) = if is_duck {
+                                            ("DuckDB File", &["duckdb", "ddb", "db"], "analytics.duckdb")
+                                        } else {
+                                            ("SQLite DB", &["sqlite", "sqlite3", "db"], "new_database.sqlite")
+                                        };
+                                        egui::Grid::new("wiz_file_grid")
                                             .num_columns(2)
                                             .spacing([14.0, 10.0])
                                             .show(ui, |ui| {
@@ -5308,10 +5496,7 @@ impl DataForgeApp {
                                                     );
                                                     if ui.button("Open...").clicked() {
                                                         if let Some(f) = rfd::FileDialog::new()
-                                                            .add_filter(
-                                                                "SQLite DB",
-                                                                &["sqlite", "sqlite3", "db"],
-                                                            )
+                                                            .add_filter(ext_lbl, exts)
                                                             .pick_file()
                                                         {
                                                             self.editing_profile.file_path =
@@ -5320,11 +5505,8 @@ impl DataForgeApp {
                                                     }
                                                     if ui.button("Create...").clicked() {
                                                         if let Some(f) = rfd::FileDialog::new()
-                                                            .set_file_name("new_database.sqlite")
-                                                            .add_filter(
-                                                                "SQLite DB",
-                                                                &["sqlite", "sqlite3", "db"],
-                                                            )
+                                                            .set_file_name(def_name)
+                                                            .add_filter(ext_lbl, exts)
                                                             .save_file()
                                                         {
                                                             self.editing_profile.file_path =
@@ -5368,6 +5550,10 @@ impl DataForgeApp {
                                                     EngineKind::Redis => "DB Index (0-15):",
                                                     EngineKind::DynamoDb => "AWS Region:",
                                                     EngineKind::Cassandra => "Keyspace:",
+                                                    EngineKind::BigQuery => "GCP Project / Dataset:",
+                                                    EngineKind::Databricks => "SQL Warehouse ID:",
+                                                    EngineKind::Trino => "Catalog / Schema:",
+                                                    EngineKind::Oracle => "Service / PDB:",
                                                     _ => "Database:",
                                                 });
                                                 ui.add(
@@ -5391,10 +5577,13 @@ impl DataForgeApp {
                                                 );
                                                 ui.end_row();
 
-                                                ui.label(if self.editing_profile.engine == EngineKind::DynamoDb {
-                                                    "Secret Key:"
-                                                } else {
-                                                    "Password:"
+                                                ui.label(match self.editing_profile.engine {
+                                                    EngineKind::DynamoDb => "Secret Key:",
+                                                    EngineKind::Snowflake
+                                                    | EngineKind::BigQuery
+                                                    | EngineKind::Databricks
+                                                    | EngineKind::InfluxDb => "Access Token / Pass:",
+                                                    _ => "Password:",
                                                 });
                                                 ui.add(
                                                     egui::TextEdit::singleline(

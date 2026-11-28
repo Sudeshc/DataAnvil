@@ -3,47 +3,88 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Supported universal SQL & NoSQL database engines (all 18 backed by native Rust drivers).
+/// Supported universal SQL, NoSQL, Analytical, Time-Series, Graph & Cloud database engines (36 total).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EngineKind {
+    // Core Relational SQL
     Postgres,
     MySql,
     MariaDb,
     MsSql,
     AzureSql,
+    Oracle,
     Sqlite,
+    DuckDb,
+    // Cloud & Distributed SQL
+    AuroraPostgres,
+    AuroraMySql,
+    Supabase,
+    Neon,
+    AlloyDb,
     CockroachDb,
     TiDb,
+    YugabyteDb,
+    SingleStore,
+    Greenplum,
+    // Analytical & Cloud Warehouses
     ClickHouse,
+    Snowflake,
+    BigQuery,
+    Databricks,
     Redshift,
+    Trino,
+    // Time-Series & Graph
     TimescaleDb,
+    QuestDb,
+    InfluxDb,
+    Neo4j,
+    // NoSQL, Document, Search & Key-Value
     MongoDb,
     DocumentDb,
     Redis,
     Elasticsearch,
+    OpenSearch,
     CouchDb,
     Cassandra,
     DynamoDb,
 }
 
 impl EngineKind {
-    pub fn all() -> [EngineKind; 18] {
+    pub fn all() -> [EngineKind; 36] {
         [
             EngineKind::Postgres,
             EngineKind::MySql,
             EngineKind::MariaDb,
             EngineKind::MsSql,
             EngineKind::AzureSql,
+            EngineKind::Oracle,
             EngineKind::Sqlite,
+            EngineKind::DuckDb,
+            EngineKind::AuroraPostgres,
+            EngineKind::AuroraMySql,
+            EngineKind::Supabase,
+            EngineKind::Neon,
+            EngineKind::AlloyDb,
             EngineKind::CockroachDb,
             EngineKind::TiDb,
+            EngineKind::YugabyteDb,
+            EngineKind::SingleStore,
+            EngineKind::Greenplum,
             EngineKind::ClickHouse,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::Databricks,
             EngineKind::Redshift,
+            EngineKind::Trino,
             EngineKind::TimescaleDb,
+            EngineKind::QuestDb,
+            EngineKind::InfluxDb,
+            EngineKind::Neo4j,
             EngineKind::MongoDb,
             EngineKind::DocumentDb,
             EngineKind::Redis,
             EngineKind::Elasticsearch,
+            EngineKind::OpenSearch,
             EngineKind::CouchDb,
             EngineKind::Cassandra,
             EngineKind::DynamoDb,
@@ -57,16 +98,34 @@ impl EngineKind {
             EngineKind::MariaDb => "MariaDB",
             EngineKind::MsSql => "SQL Server",
             EngineKind::AzureSql => "Azure SQL",
+            EngineKind::Oracle => "Oracle Database",
             EngineKind::Sqlite => "SQLite",
+            EngineKind::DuckDb => "DuckDB",
+            EngineKind::AuroraPostgres => "Aurora PostgreSQL",
+            EngineKind::AuroraMySql => "Aurora MySQL",
+            EngineKind::Supabase => "Supabase",
+            EngineKind::Neon => "Neon Postgres",
+            EngineKind::AlloyDb => "Google AlloyDB",
             EngineKind::CockroachDb => "CockroachDB",
             EngineKind::TiDb => "TiDB",
+            EngineKind::YugabyteDb => "YugabyteDB",
+            EngineKind::SingleStore => "SingleStore",
+            EngineKind::Greenplum => "Greenplum",
             EngineKind::ClickHouse => "ClickHouse",
+            EngineKind::Snowflake => "Snowflake",
+            EngineKind::BigQuery => "Google BigQuery",
+            EngineKind::Databricks => "Databricks SQL",
             EngineKind::Redshift => "Amazon Redshift",
+            EngineKind::Trino => "Trino / Presto",
             EngineKind::TimescaleDb => "TimescaleDB",
+            EngineKind::QuestDb => "QuestDB",
+            EngineKind::InfluxDb => "InfluxDB",
+            EngineKind::Neo4j => "Neo4j Graph",
             EngineKind::MongoDb => "MongoDB",
             EngineKind::DocumentDb => "AWS DocumentDB",
             EngineKind::Redis => "Redis / Valkey",
             EngineKind::Elasticsearch => "Elasticsearch",
+            EngineKind::OpenSearch => "OpenSearch",
             EngineKind::CouchDb => "CouchDB",
             EngineKind::Cassandra => "Cassandra",
             EngineKind::DynamoDb => "DynamoDB",
@@ -80,16 +139,34 @@ impl EngineKind {
             EngineKind::MariaDb => "MARIA",
             EngineKind::MsSql => "MSSQL",
             EngineKind::AzureSql => "AZURE",
+            EngineKind::Oracle => "ORCL",
             EngineKind::Sqlite => "SQLITE",
+            EngineKind::DuckDb => "DUCK",
+            EngineKind::AuroraPostgres => "AURPG",
+            EngineKind::AuroraMySql => "AURMY",
+            EngineKind::Supabase => "SUPA",
+            EngineKind::Neon => "NEON",
+            EngineKind::AlloyDb => "ALLOY",
             EngineKind::CockroachDb => "CRDB",
             EngineKind::TiDb => "TIDB",
+            EngineKind::YugabyteDb => "YUGA",
+            EngineKind::SingleStore => "S2",
+            EngineKind::Greenplum => "GPDB",
             EngineKind::ClickHouse => "CH",
+            EngineKind::Snowflake => "SNOW",
+            EngineKind::BigQuery => "BQ",
+            EngineKind::Databricks => "DBX",
             EngineKind::Redshift => "RS",
+            EngineKind::Trino => "TRINO",
             EngineKind::TimescaleDb => "TSDB",
+            EngineKind::QuestDb => "QUEST",
+            EngineKind::InfluxDb => "INFLX",
+            EngineKind::Neo4j => "NEO4J",
             EngineKind::MongoDb => "MONGO",
             EngineKind::DocumentDb => "DOCDB",
             EngineKind::Redis => "REDIS",
             EngineKind::Elasticsearch => "ES",
+            EngineKind::OpenSearch => "OS",
             EngineKind::CouchDb => "COUCH",
             EngineKind::Cassandra => "CASS",
             EngineKind::DynamoDb => "DYNAMO",
@@ -103,16 +180,34 @@ impl EngineKind {
             EngineKind::MariaDb => "Native Rust MariaDB driver (MySQL protocol + TLS)",
             EngineKind::MsSql => "Native Rust SQL Server TDS driver (tiberius + TLS)",
             EngineKind::AzureSql => "Native Rust Azure SQL TDS driver (TLS Required)",
+            EngineKind::Oracle => "Oracle ORDS REST SQL (HTTPS) & TNS TCP driver",
             EngineKind::Sqlite => "Bundled native SQLite engine (rusqlite)",
+            EngineKind::DuckDb => "Embedded DuckDB local file driver (CLI JSON bridge)",
+            EngineKind::AuroraPostgres => "Amazon Aurora PostgreSQL (PostgreSQL wire + TLS)",
+            EngineKind::AuroraMySql => "Amazon Aurora MySQL (MySQL wire + TLS)",
+            EngineKind::Supabase => "Supabase Managed PostgreSQL (PostgreSQL wire + TLS)",
+            EngineKind::Neon => "Neon Serverless PostgreSQL (PostgreSQL wire + TLS)",
+            EngineKind::AlloyDb => "Google Cloud AlloyDB (PostgreSQL wire + TLS)",
             EngineKind::CockroachDb => "Native Rust CockroachDB driver (PostgreSQL wire + TLS)",
             EngineKind::TiDb => "Native Rust TiDB driver (MySQL wire + TLS)",
+            EngineKind::YugabyteDb => "YugabyteDB Distributed SQL (PostgreSQL wire + TLS)",
+            EngineKind::SingleStore => "SingleStore Distributed SQL (MySQL wire + TLS)",
+            EngineKind::Greenplum => "Greenplum MPP Warehouse (PostgreSQL wire + TLS)",
             EngineKind::ClickHouse => "Native Rust ClickHouse HTTP/HTTPS JSONCompact driver",
+            EngineKind::Snowflake => "Snowflake SQL REST API v2 driver (HTTPS + Bearer Token)",
+            EngineKind::BigQuery => "Google BigQuery REST API v2 driver (HTTPS + OAuth Token)",
+            EngineKind::Databricks => "Databricks SQL Statement Execution API driver (HTTPS + PAT)",
             EngineKind::Redshift => "Native Rust Amazon Redshift driver (PostgreSQL wire + TLS)",
+            EngineKind::Trino => "Native Rust Trino / Presto HTTP REST SQL driver",
             EngineKind::TimescaleDb => "Native Rust TimescaleDB driver (PostgreSQL wire + TLS)",
+            EngineKind::QuestDb => "QuestDB High-Speed Time-Series (PostgreSQL wire)",
+            EngineKind::InfluxDb => "Native Rust InfluxDB HTTP API driver (InfluxQL / Flux)",
+            EngineKind::Neo4j => "Native Rust Neo4j HTTP Cypher API + SQL-to-Cypher driver",
             EngineKind::MongoDb => "Native Rust MongoDB OP_MSG/BSON driver + SQL-to-Mongo engine",
             EngineKind::DocumentDb => "Native Rust AWS DocumentDB (Mongo wire + TLS) + SQL engine",
             EngineKind::Redis => "Native Rust Redis / Valkey RESP2 driver (TCP + TLS)",
-            EngineKind::Elasticsearch => "Native Rust Elasticsearch / OpenSearch REST + SQL-to-DSL engine",
+            EngineKind::Elasticsearch => "Native Rust Elasticsearch REST + SQL-to-DSL engine",
+            EngineKind::OpenSearch => "Native Rust OpenSearch REST + SQL-to-DSL engine",
             EngineKind::CouchDb => "Native Rust CouchDB HTTP/Mango driver + SQL-to-Mango engine",
             EngineKind::Cassandra => "Native Rust Apache Cassandra / ScyllaDB CQL v4 driver",
             EngineKind::DynamoDb => "Native Rust Amazon DynamoDB JSON/SigV4 + SQL query engine",
@@ -121,37 +216,68 @@ impl EngineKind {
 
     pub fn default_port(self) -> u16 {
         match self {
-            EngineKind::Sqlite => 0,
-            EngineKind::Postgres | EngineKind::TimescaleDb => 5432,
-            EngineKind::MySql | EngineKind::MariaDb => 3306,
+            EngineKind::Sqlite | EngineKind::DuckDb => 0,
+            EngineKind::Postgres
+            | EngineKind::AuroraPostgres
+            | EngineKind::Supabase
+            | EngineKind::Neon
+            | EngineKind::AlloyDb
+            | EngineKind::Greenplum
+            | EngineKind::TimescaleDb => 5432,
+            EngineKind::YugabyteDb => 5433,
+            EngineKind::QuestDb => 8812,
+            EngineKind::MySql
+            | EngineKind::MariaDb
+            | EngineKind::AuroraMySql
+            | EngineKind::SingleStore => 3306,
             EngineKind::MsSql | EngineKind::AzureSql => 1433,
+            EngineKind::Oracle => 1521,
             EngineKind::CockroachDb => 26257,
             EngineKind::TiDb => 4000,
             EngineKind::ClickHouse => 8123,
+            EngineKind::Snowflake | EngineKind::BigQuery | EngineKind::Databricks => 443,
             EngineKind::Redshift => 5439,
+            EngineKind::Trino => 8080,
+            EngineKind::InfluxDb => 8086,
+            EngineKind::Neo4j => 7474,
             EngineKind::MongoDb | EngineKind::DocumentDb => 27017,
             EngineKind::Redis => 6379,
-            EngineKind::Elasticsearch => 9200,
+            EngineKind::Elasticsearch | EngineKind::OpenSearch => 9200,
             EngineKind::CouchDb => 5984,
             EngineKind::Cassandra => 9042,
             EngineKind::DynamoDb => 8000,
         }
     }
 
+    pub fn is_file_based(self) -> bool {
+        matches!(self, EngineKind::Sqlite | EngineKind::DuckDb)
+    }
+
     pub fn is_postgres_wire(self) -> bool {
         matches!(
             self,
             EngineKind::Postgres
+                | EngineKind::AuroraPostgres
+                | EngineKind::Supabase
+                | EngineKind::Neon
+                | EngineKind::AlloyDb
                 | EngineKind::CockroachDb
+                | EngineKind::YugabyteDb
+                | EngineKind::Greenplum
                 | EngineKind::Redshift
                 | EngineKind::TimescaleDb
+                | EngineKind::QuestDb
         )
     }
 
     pub fn is_mysql_wire(self) -> bool {
         matches!(
             self,
-            EngineKind::MySql | EngineKind::MariaDb | EngineKind::TiDb
+            EngineKind::MySql
+                | EngineKind::MariaDb
+                | EngineKind::AuroraMySql
+                | EngineKind::TiDb
+                | EngineKind::SingleStore
         )
     }
 
@@ -163,19 +289,29 @@ impl EngineKind {
         matches!(self, EngineKind::MongoDb | EngineKind::DocumentDb)
     }
 
+    pub fn is_elastic_wire(self) -> bool {
+        matches!(self, EngineKind::Elasticsearch | EngineKind::OpenSearch)
+    }
+
     pub fn is_document_store(self) -> bool {
         matches!(
             self,
             EngineKind::MongoDb
                 | EngineKind::DocumentDb
                 | EngineKind::Elasticsearch
+                | EngineKind::OpenSearch
                 | EngineKind::CouchDb
                 | EngineKind::DynamoDb
         )
     }
 
     pub fn quote_ident(self, ident: &str) -> String {
-        if self.is_mysql_wire() || self == EngineKind::ClickHouse {
+        if self.is_mysql_wire()
+            || matches!(
+                self,
+                EngineKind::ClickHouse | EngineKind::BigQuery | EngineKind::Databricks
+            )
+        {
             format!("`{}`", ident.replace('`', "``"))
         } else if self.is_tds_wire() {
             format!("[{}]", ident.replace(']', "]]"))
@@ -301,40 +437,72 @@ impl ConnectionProfile {
             environment: EnvironmentTag::Development,
             read_only: false,
             file_path: String::new(),
-            host: "127.0.0.1".to_string(),
+            host: match engine {
+                EngineKind::BigQuery => "bigquery.googleapis.com".to_string(),
+                _ => "127.0.0.1".to_string(),
+            },
             port: engine.default_port(),
             database: match engine {
-                EngineKind::Postgres | EngineKind::TimescaleDb => "postgres".to_string(),
+                EngineKind::Postgres
+                | EngineKind::AuroraPostgres
+                | EngineKind::Supabase
+                | EngineKind::Neon
+                | EngineKind::AlloyDb
+                | EngineKind::Greenplum
+                | EngineKind::TimescaleDb => "postgres".to_string(),
+                EngineKind::YugabyteDb => "yugabyte".to_string(),
+                EngineKind::QuestDb => "qdb".to_string(),
                 EngineKind::CockroachDb | EngineKind::ClickHouse => "default".to_string(),
                 EngineKind::Redshift => "dev".to_string(),
                 EngineKind::MsSql | EngineKind::AzureSql => "master".to_string(),
+                EngineKind::Oracle => "FREEPDB1".to_string(),
+                EngineKind::Trino => "memory/default".to_string(),
+                EngineKind::Neo4j => "neo4j".to_string(),
                 EngineKind::MongoDb | EngineKind::DocumentDb => "dataforge_demo".to_string(),
                 EngineKind::Redis => "0".to_string(),
                 EngineKind::DynamoDb => "us-east-1".to_string(),
                 _ => String::new(),
             },
             username: match engine {
-                EngineKind::Postgres | EngineKind::TimescaleDb => "postgres".to_string(),
-                EngineKind::MySql | EngineKind::MariaDb | EngineKind::TiDb | EngineKind::CockroachDb => {
-                    "root".to_string()
-                }
+                EngineKind::Postgres
+                | EngineKind::AuroraPostgres
+                | EngineKind::Supabase
+                | EngineKind::Neon
+                | EngineKind::AlloyDb
+                | EngineKind::Greenplum
+                | EngineKind::TimescaleDb => "postgres".to_string(),
+                EngineKind::YugabyteDb => "yugabyte".to_string(),
+                EngineKind::QuestDb | EngineKind::CouchDb => "admin".to_string(),
+                EngineKind::MySql
+                | EngineKind::MariaDb
+                | EngineKind::AuroraMySql
+                | EngineKind::TiDb
+                | EngineKind::SingleStore
+                | EngineKind::CockroachDb => "root".to_string(),
                 EngineKind::MsSql | EngineKind::AzureSql => "sa".to_string(),
+                EngineKind::Oracle => "system".to_string(),
                 EngineKind::ClickHouse => "default".to_string(),
                 EngineKind::Redshift => "awsuser".to_string(),
+                EngineKind::Trino => "trino".to_string(),
+                EngineKind::Neo4j => "neo4j".to_string(),
                 EngineKind::Cassandra => "cassandra".to_string(),
-                EngineKind::CouchDb => "admin".to_string(),
-                EngineKind::Sqlite
-                | EngineKind::Redis
-                | EngineKind::MongoDb
-                | EngineKind::DocumentDb
-                | EngineKind::Elasticsearch
-                | EngineKind::DynamoDb => String::new(),
+                _ => String::new(),
             },
             password: String::new(),
             save_password: true,
             ssl_mode: if matches!(
                 engine,
-                EngineKind::AzureSql | EngineKind::Redshift | EngineKind::DocumentDb
+                EngineKind::AzureSql
+                    | EngineKind::AuroraPostgres
+                    | EngineKind::AuroraMySql
+                    | EngineKind::Supabase
+                    | EngineKind::Neon
+                    | EngineKind::AlloyDb
+                    | EngineKind::Redshift
+                    | EngineKind::DocumentDb
+                    | EngineKind::Snowflake
+                    | EngineKind::BigQuery
+                    | EngineKind::Databricks
             ) {
                 SslMode::Require
             } else {
@@ -346,26 +514,23 @@ impl ConnectionProfile {
     }
 
     pub fn summary_endpoint(&self) -> String {
-        match self.engine {
-            EngineKind::Sqlite => {
-                if self.file_path.is_empty() {
-                    ":memory:".to_string()
-                } else {
-                    std::path::Path::new(&self.file_path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&self.file_path)
-                        .to_string()
-                }
+        if self.engine.is_file_based() {
+            if self.file_path.is_empty() {
+                ":memory:".to_string()
+            } else {
+                std::path::Path::new(&self.file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&self.file_path)
+                    .to_string()
             }
-            _ => {
-                let db = if self.database.is_empty() {
-                    String::new()
-                } else {
-                    format!("/{}", self.database)
-                };
-                format!("{}:{}{}", self.host, self.port, db)
-            }
+        } else {
+            let db = if self.database.is_empty() {
+                String::new()
+            } else {
+                format!("/{}", self.database)
+            };
+            format!("{}:{}{}", self.host, self.port, db)
         }
     }
 }

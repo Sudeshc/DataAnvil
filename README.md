@@ -2,18 +2,12 @@
 
 A blazing-fast, native **Universal Database GUI Studio** built in **Rust** (`egui` / `eframe`) for Windows 11 — designed as a lightweight, visually enhanced alternative to DBeaver with zero JVM overhead.
 
-## Supported Database Engines (18 Native Rust Drivers)
+## Supported Database Engines (36 Popular Engines — DBeaver & DataGrip Coverage)
 
-- **Relational SQL**: **PostgreSQL**, **MySQL**, **MariaDB**, **SQL Server (MSSQL)**, **Azure SQL**, **CockroachDB**, and **TiDB** — native Rust drivers with Windows Schannel TLS/SSL
-- **NoSQL, Document & Search (with SQL-to-NoSQL Querying & Interactive Document Tree)**:
-  - **MongoDB** & **AWS DocumentDB** — native `OP_MSG` / BSON / SCRAM-SHA-256 / TLS driver with **SQL `SELECT` translation**, native `db.col.find()` / `aggregate()` / `countDocuments()`, schema sampling, real `listIndexes`, and `EXPLAIN`
-  - **Elasticsearch / OpenSearch** — native REST + **SQL-to-DSL** & native JSON `_search`
-  - **Apache CouchDB** — native HTTP/Mango + **SQL-to-Mango `_find`**
-  - **Apache Cassandra / ScyllaDB** — native CQL Binary Protocol v4 driver
-  - **Amazon DynamoDB** — native AWS SigV4 JSON + **SQL / PartiQL** querying + GSI introspection
-  - **Redis / Valkey** — native RESP2 TCP/TLS keyspace browser + CLI command execution
-- **Analytical & Cloud Warehouses**: **ClickHouse** (native HTTP/HTTPS `JSONCompact` driver), **Amazon Redshift**, and **TimescaleDB**
-- **Embedded**: **SQLite** (bundled zero-setup `rusqlite` + automatic first-run **Sample E-Commerce Analytics Database**)
+- **Relational & Distributed SQL**: **PostgreSQL**, **MySQL**, **MariaDB**, **SQL Server (MSSQL)**, **Azure SQL**, **Oracle Database** (ORDS REST SQL / TNS), **Amazon Aurora PostgreSQL**, **Amazon Aurora MySQL**, **Supabase**, **Neon Postgres**, **Google AlloyDB**, **CockroachDB**, **TiDB**, **YugabyteDB**, **SingleStore**, and **Greenplum**
+- **NoSQL, Document & Search (with SQL-to-NoSQL Querying & Interactive Document Tree)**: **MongoDB**, **AWS DocumentDB**, **Elasticsearch**, **OpenSearch**, **Apache CouchDB**, **Apache Cassandra / ScyllaDB**, **Amazon DynamoDB**, and **Redis / Valkey**
+- **Analytical & Cloud Warehouses**: **ClickHouse**, **Snowflake** (SQL REST API v2), **Google BigQuery** (REST API v2), **Databricks SQL** (Statement Execution API), **Amazon Redshift**, **Trino / Presto**, and **DuckDB**
+- **Time-Series, Graph & Embedded**: **TimescaleDB**, **QuestDB**, **InfluxDB**, **Neo4j Graph** (Cypher + SQL-to-Cypher), and **SQLite** (bundled zero-setup `rusqlite` + automatic **Sample E-Commerce Analytics Database**)
 
 ## Key Features & Visual Enhancements
 

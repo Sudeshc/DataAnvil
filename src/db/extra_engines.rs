@@ -1,0 +1,956 @@
+// Copyright (c) 2026 Sudesh
+// SPDX-License-Identifier: MIT
+
+use crate::db::elasticsearch::parse_http_json_response;
+use crate::db::sql_to_nosql::{documents_to_query_result, json_to_cell, parse_sql_select};
+use crate::models::{
+    CellValue, ColumnMeta, ConnectionProfile, EngineKind, QueryResult, SchemaGraph, SslMode,
+    TableMeta,
+};
+use base64::Engine as _;
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Unified native client covering Trino/Presto, Neo4j (Cypher+SQL), InfluxDB,
+/// Snowflake REST v2, Google BigQuery REST, Databricks SQL REST, DuckDB CLI JSON,
+/// and Oracle ORDS REST / TNS TCP.
+pub struct ExtraEngineClient {
+    pub engine: EngineKind,
+    host: String,
+    port: u16,
+    database: String,
+    username: String,
+    password: String,
+    file_path: String,
+    use_tls: bool,
+    trust_server_cert: bool,
+}
+
+impl ExtraEngineClient {
+    pub fn connect(
+        profile: &ConnectionProfile,
+        host_override: Option<&str>,
+        port_override: Option<u16>,
+    ) -> Result<Self, String> {
+        let host = host_override.unwrap_or(&profile.host).trim().to_string();
+        let port = port_override.unwrap_or(profile.port);
+        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
+            || port == 443
+            || port == 8443;
+
+        let client = Self {
+            engine: profile.engine,
+            host,
+            port,
+            database: profile.database.trim().to_string(),
+            username: profile.username.trim().to_string(),
+            password: profile.password.clone(),
+            file_path: profile.file_path.trim().to_string(),
+            use_tls,
+            trust_server_cert: profile.trust_server_cert,
+        };
+
+        // Verify connectivity immediately
+        match client.engine {
+            EngineKind::DuckDb => {
+                let _ = client.run_duckdb_query("SELECT version() AS duckdb_version")?;
+            }
+            EngineKind::Trino => {
+                let _ = client.run_trino_query("SELECT 1 AS ok")?;
+            }
+            EngineKind::Neo4j => {
+                let _ = client.run_neo4j_query("RETURN 1 AS ok")?;
+            }
+            EngineKind::InfluxDb => {
+                let _ = client.http_raw("GET", "/ping", &[], None)?;
+            }
+            EngineKind::Snowflake => {
+                let _ = client.run_snowflake_query("SELECT CURRENT_VERSION() AS version")?;
+            }
+            EngineKind::BigQuery => {
+                let _ = client.run_bigquery_query("SELECT 1 AS ok")?;
+            }
+            EngineKind::Databricks => {
+                let _ = client.run_databricks_query("SELECT 1 AS ok")?;
+            }
+            EngineKind::Oracle => {
+                if client.port == 1521 {
+                    client.tcp_probe("Oracle TNS")?;
+                    return Err("Oracle TCP port 1521 is reachable! For native zero-client SQL execution in DataForge, connect via Oracle ORDS REST-Enabled SQL (HTTPS port 443 / 8443 / 8080) or enable ORDS on your Oracle instance.".into());
+                } else {
+                    let _ = client.run_oracle_ords_query("SELECT 1 FROM DUAL")?;
+                }
+            }
+            _ => return Err(format!("Unsupported extra engine {:?}", client.engine)),
+        }
+
+        Ok(client)
+    }
+
+    pub fn introspect(&self) -> Result<SchemaGraph, String> {
+        match self.engine {
+            EngineKind::DuckDb => self.introspect_duckdb(),
+            EngineKind::Trino => self.introspect_trino(),
+            EngineKind::Neo4j => self.introspect_neo4j(),
+            EngineKind::InfluxDb => self.introspect_influxdb(),
+            EngineKind::Snowflake => self.introspect_sql_show_tables("Snowflake", "SHOW TABLES"),
+            EngineKind::BigQuery => self.introspect_bigquery(),
+            EngineKind::Databricks => self.introspect_sql_show_tables("Databricks SQL", "SHOW TABLES"),
+            EngineKind::Oracle => self.introspect_oracle_ords(),
+            _ => Ok(SchemaGraph::default()),
+        }
+    }
+
+    pub fn execute_query(&self, sql: &str) -> Result<QueryResult, String> {
+        match self.engine {
+            EngineKind::DuckDb => self.run_duckdb_query(sql),
+            EngineKind::Trino => self.run_trino_query(sql),
+            EngineKind::Neo4j => self.run_neo4j_query(sql),
+            EngineKind::InfluxDb => self.run_influxdb_query(sql),
+            EngineKind::Snowflake => self.run_snowflake_query(sql),
+            EngineKind::BigQuery => self.run_bigquery_query(sql),
+            EngineKind::Databricks => self.run_databricks_query(sql),
+            EngineKind::Oracle => self.run_oracle_ords_query(sql),
+            _ => Err("Unsupported engine".into()),
+        }
+    }
+
+    // ==================== SHARED HTTP/TLS TRANSPORT ====================
+
+    fn tcp_probe(&self, name: &str) -> Result<(), String> {
+        let addr = format!("{}:{}", self.host, self.port);
+        let sock = addr
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS error ({}): {}", addr, e))?
+            .next()
+            .ok_or_else(|| format!("Could not resolve {}", addr))?;
+        TcpStream::connect_timeout(&sock, Duration::from_secs(6))
+            .map_err(|e| format!("{} connect failed ({}): {}", name, addr, e))?;
+        Ok(())
+    }
+
+    fn http_raw(
+        &self,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, String)],
+        body: Option<&str>,
+    ) -> Result<(u16, String), String> {
+        let addr = format!("{}:{}", self.host, self.port);
+        let sock = addr
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS error ({}): {}", addr, e))?
+            .next()
+            .ok_or_else(|| format!("Could not resolve {}", addr))?;
+        let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
+            .map_err(|e| format!("{} connect failed ({}): {}", self.engine.label(), addr, e))?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let body_s = body.unwrap_or("");
+        let host_hdr = if (self.use_tls && self.port == 443) || (!self.use_tls && self.port == 80) {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
+
+        let mut req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nUser-Agent: DataForge/0.1\r\n",
+            method, path, host_hdr
+        );
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        if !body_s.is_empty() {
+            req.push_str(&format!("Content-Length: {}\r\n", body_s.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(body_s);
+
+        let mut raw = Vec::new();
+        if self.use_tls {
+            let mut builder = native_tls::TlsConnector::builder();
+            if self.trust_server_cert {
+                builder.danger_accept_invalid_certs(true);
+            }
+            let connector = builder
+                .build()
+                .map_err(|e| format!("TLS init error: {}", e))?;
+            let mut tls = connector
+                .connect(&self.host, tcp)
+                .map_err(|e| format!("TLS handshake failed ({}): {}", self.host, e))?;
+            tls.write_all(req.as_bytes())
+                .map_err(|e| format!("TLS write error: {}", e))?;
+            tls.read_to_end(&mut raw)
+                .map_err(|e| format!("TLS read error: {}", e))?;
+        } else {
+            let mut stream = tcp;
+            stream
+                .write_all(req.as_bytes())
+                .map_err(|e| format!("HTTP write error: {}", e))?;
+            stream
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("HTTP read error: {}", e))?;
+        }
+
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| format!("Malformed {} HTTP response.", self.engine.label()))?;
+        let header = String::from_utf8_lossy(&raw[..sep]);
+        let status: u16 = header
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(500);
+        let text = String::from_utf8_lossy(&raw[sep + 4..]).to_string();
+        if !(200..300).contains(&status) {
+            return Err(format!("{} HTTP {}: {}", self.engine.label(), status, text.trim()));
+        }
+        Ok((status, text))
+    }
+
+    fn http_json(
+        &self,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, String)],
+        body: Option<&str>,
+    ) -> Result<Value, String> {
+        let addr = format!("{}:{}", self.host, self.port);
+        let sock = addr
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS error ({}): {}", addr, e))?
+            .next()
+            .ok_or_else(|| format!("Could not resolve {}", addr))?;
+        let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
+            .map_err(|e| format!("{} connect failed ({}): {}", self.engine.label(), addr, e))?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let body_s = body.unwrap_or("");
+        let host_hdr = if (self.use_tls && self.port == 443) || (!self.use_tls && self.port == 80) {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
+
+        let mut req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nUser-Agent: DataForge/0.1\r\n",
+            method, path, host_hdr
+        );
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        if !body_s.is_empty() {
+            req.push_str(&format!("Content-Length: {}\r\n", body_s.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(body_s);
+
+        let mut raw = Vec::new();
+        if self.use_tls {
+            let mut builder = native_tls::TlsConnector::builder();
+            if self.trust_server_cert {
+                builder.danger_accept_invalid_certs(true);
+            }
+            let connector = builder
+                .build()
+                .map_err(|e| format!("TLS init error: {}", e))?;
+            let mut tls = connector
+                .connect(&self.host, tcp)
+                .map_err(|e| format!("TLS handshake failed ({}): {}", self.host, e))?;
+            tls.write_all(req.as_bytes())
+                .map_err(|e| format!("TLS write error: {}", e))?;
+            tls.read_to_end(&mut raw)
+                .map_err(|e| format!("TLS read error: {}", e))?;
+        } else {
+            let mut stream = tcp;
+            stream
+                .write_all(req.as_bytes())
+                .map_err(|e| format!("HTTP write error: {}", e))?;
+            stream
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("HTTP read error: {}", e))?;
+        }
+
+        parse_http_json_response(&raw, self.engine.label())
+    }
+
+    fn basic_auth_header(&self) -> Option<(&'static str, String)> {
+        if self.username.is_empty() && self.password.is_empty() {
+            None
+        } else {
+            let b64 = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", self.username, self.password).as_bytes());
+            Some(("Authorization", format!("Basic {}", b64)))
+        }
+    }
+
+    // ==================== 1. DUCKDB (EMBEDDED CLI JSON BRIDGE) ====================
+
+    fn run_duckdb_query(&self, sql: &str) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let target = if self.file_path.is_empty() {
+            ":memory:"
+        } else {
+            self.file_path.as_str()
+        };
+        let mut cmd = Command::new("duckdb");
+        cmd.args([target, "-json", "-c", sql]);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().map_err(|_| {
+            "DuckDB CLI (`duckdb`) was not found in PATH. Install via `winget install DuckDB.cli` to query local `.duckdb` files directly in DataForge.".to_string()
+        })?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let docs: Vec<Value> = if stdout.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(stdout.trim()).unwrap_or_default()
+        };
+        Ok(documents_to_query_result(
+            &docs,
+            &[],
+            elapsed_ms,
+            sql.to_string(),
+            Some("main".into()),
+            None,
+            None,
+        ))
+    }
+
+    fn introspect_duckdb(&self) -> Result<SchemaGraph, String> {
+        let ver = self
+            .run_duckdb_query("SELECT version() AS v")
+            .ok()
+            .and_then(|r| r.rows.first().and_then(|row| row.first()).map(|c| c.display_text()))
+            .unwrap_or_else(|| "DuckDB".into());
+        let tbls = self
+            .run_duckdb_query("SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_name")
+            .ok();
+        let mut tables = Vec::new();
+        if let Some(tr) = tbls {
+            for r in tr.rows {
+                if r.len() >= 3 {
+                    let schema = r[0].display_text();
+                    let name = r[1].display_text();
+                    let is_view = r[2].display_text().to_uppercase().contains("VIEW");
+                    let cols = self
+                        .run_duckdb_query(&format!(
+                            "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = '{}'",
+                            name.replace('\'', "''")
+                        ))
+                        .ok()
+                        .map(|cr| {
+                            cr.rows
+                                .into_iter()
+                                .filter(|c| c.len() >= 3)
+                                .map(|c| ColumnMeta {
+                                    name: c[0].display_text(),
+                                    data_type: c[1].display_text(),
+                                    nullable: c[2].display_text().eq_ignore_ascii_case("YES"),
+                                    is_primary_key: false,
+                                    is_foreign_key: false,
+                                    default_value: None,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    tables.push(TableMeta {
+                        schema,
+                        name,
+                        is_view,
+                        row_count_estimate: None,
+                        columns: cols,
+                        ddl: None,
+                    });
+                }
+            }
+        }
+        Ok(SchemaGraph {
+            database_name: if self.file_path.is_empty() {
+                ":memory:".into()
+            } else {
+                self.file_path.clone()
+            },
+            server_version: format!("DuckDB {}", ver),
+            tables,
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        })
+    }
+
+    // ==================== 2. TRINO / PRESTO HTTP REST SQL ====================
+
+    fn run_trino_query(&self, sql: &str) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let mut headers = vec![
+            (
+                "X-Trino-User",
+                if self.username.is_empty() {
+                    "trino".into()
+                } else {
+                    self.username.clone()
+                },
+            ),
+            ("Content-Type", "text/plain".into()),
+        ];
+        if let Some((cat, sch)) = self.database.split_once('/') {
+            if !cat.is_empty() {
+                headers.push(("X-Trino-Catalog", cat.to_string()));
+            }
+            if !sch.is_empty() {
+                headers.push(("X-Trino-Schema", sch.to_string()));
+            }
+        } else if !self.database.is_empty() {
+            headers.push(("X-Trino-Catalog", self.database.clone()));
+        }
+        if let Some(auth) = self.basic_auth_header() {
+            headers.push(auth);
+        }
+
+        let mut resp = self.http_json(
+            "POST",
+            "/v1/statement",
+            &headers,
+            Some(sql.trim().trim_end_matches(';')),
+        )?;
+        let mut columns: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<CellValue>> = Vec::new();
+
+        for _ in 0..25 {
+            if let Some(err) = resp.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Trino query failed");
+                return Err(format!("Trino error: {}", msg));
+            }
+            if columns.is_empty() {
+                if let Some(cols) = resp.get("columns").and_then(|v| v.as_array()) {
+                    columns = cols
+                        .iter()
+                        .filter_map(|c| c.get("name").and_then(|v| v.as_str()).map(String::from))
+                        .collect();
+                }
+            }
+            if let Some(data) = resp.get("data").and_then(|v| v.as_array()) {
+                for r in data {
+                    if let Some(arr) = r.as_array() {
+                        rows.push(arr.iter().map(json_to_cell).collect());
+                    }
+                }
+            }
+            let Some(next_uri) = resp.get("nextUri").and_then(|v| v.as_str()) else {
+                break;
+            };
+            let next_path = url::Url::parse(next_uri)
+                .map(|u| match u.query() {
+                    Some(q) => format!("{}?{}", u.path(), q),
+                    None => u.path().to_string(),
+                })
+                .unwrap_or_else(|_| next_uri.to_string());
+            std::thread::sleep(Duration::from_millis(60));
+            resp = self.http_json("GET", &next_path, &headers, None)?;
+        }
+
+        let message = format!("{} row(s) returned", rows.len());
+        Ok(QueryResult {
+            columns,
+            rows,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message,
+            sql: sql.to_string(),
+            source_schema: None,
+            source_table: None,
+        })
+    }
+
+    fn introspect_trino(&self) -> Result<SchemaGraph, String> {
+        let res = self.run_trino_query("SHOW TABLES").ok();
+        let mut tables = Vec::new();
+        if let Some(r) = res {
+            for row in r.rows {
+                if let Some(first) = row.first() {
+                    tables.push(TableMeta {
+                        schema: self.database.clone(),
+                        name: first.display_text(),
+                        is_view: false,
+                        row_count_estimate: None,
+                        columns: Vec::new(),
+                        ddl: None,
+                    });
+                }
+            }
+        }
+        Ok(SchemaGraph {
+            database_name: self.database.clone(),
+            server_version: "Trino / Presto SQL".into(),
+            tables,
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        })
+    }
+
+    // ==================== 3. NEO4J GRAPH DB (HTTP CYPHER + SQL-TO-CYPHER) ====================
+
+    fn run_neo4j_query(&self, raw: &str) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let trimmed = raw.trim().trim_end_matches(';').trim();
+        let cypher = if trimmed.to_uppercase().starts_with("SELECT ") {
+            if let Ok(sel) = parse_sql_select(trimmed) {
+                let lim = sel.limit.unwrap_or(100);
+                format!("MATCH (n:`{}`) RETURN n LIMIT {}", sel.collection, lim)
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+
+        let db = if self.database.is_empty() {
+            "neo4j"
+        } else {
+            &self.database
+        };
+        let path = format!("/db/{}/tx/commit", db);
+        let mut headers = vec![("Content-Type", "application/json".into())];
+        if let Some(auth) = self.basic_auth_header() {
+            headers.push(auth);
+        }
+        let body = serde_json::json!({
+            "statements": [{ "statement": cypher }]
+        })
+        .to_string();
+
+        let reply = self.http_json("POST", &path, &headers, Some(&body))?;
+        if let Some(errs) = reply.get("errors").and_then(|v| v.as_array()) {
+            if let Some(first) = errs.first() {
+                let msg = first
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Neo4j Cypher error");
+                return Err(format!("Neo4j error: {}", msg));
+            }
+        }
+
+        let res0 = reply
+            .pointer("/results/0")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let columns: Vec<String> = res0
+            .get("columns")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rows: Vec<Vec<CellValue>> = res0
+            .get("data")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|d| d.get("row").and_then(|v| v.as_array()))
+                    .map(|r| r.iter().map(json_to_cell).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let message = format!("{} record(s) · Cypher", rows.len());
+        Ok(QueryResult {
+            columns,
+            rows,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message,
+            sql: raw.to_string(),
+            source_schema: Some(db.to_string()),
+            source_table: None,
+        })
+    }
+
+    fn introspect_neo4j(&self) -> Result<SchemaGraph, String> {
+        let labels = self.run_neo4j_query("CALL db.labels()").ok();
+        let mut tables = Vec::new();
+        if let Some(lr) = labels {
+            for r in lr.rows {
+                if let Some(lbl) = r.first() {
+                    tables.push(TableMeta {
+                        schema: self.database.clone(),
+                        name: lbl.display_text(),
+                        is_view: false,
+                        row_count_estimate: None,
+                        columns: vec![ColumnMeta {
+                            name: "n".into(),
+                            data_type: "Node".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: None,
+                        }],
+                        ddl: Some(format!(
+                            "// Neo4j Node Label `{}`\nMATCH (n:`{}`) RETURN n LIMIT 50;",
+                            lbl.display_text(),
+                            lbl.display_text()
+                        )),
+                    });
+                }
+            }
+        }
+        Ok(SchemaGraph {
+            database_name: self.database.clone(),
+            server_version: "Neo4j Graph DB".into(),
+            tables,
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        })
+    }
+
+    // ==================== 4. INFLUXDB (HTTP INFLUXQL / FLUX) ====================
+
+    fn run_influxdb_query(&self, raw: &str) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let mut headers = Vec::new();
+        if !self.password.is_empty() && self.username.is_empty() {
+            headers.push(("Authorization", format!("Token {}", self.password)));
+        } else if let Some(auth) = self.basic_auth_header() {
+            headers.push(auth);
+        }
+        let q = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("db", &self.database)
+            .append_pair("q", raw.trim().trim_end_matches(';'))
+            .finish();
+        let path = format!("/query?{}", q);
+        let reply = self.http_json("GET", &path, &headers, None)?;
+        let series = reply
+            .pointer("/results/0/series/0")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let columns: Vec<String> = series
+            .get("columns")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let rows: Vec<Vec<CellValue>> = series
+            .get("values")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| r.as_array())
+                    .map(|r| r.iter().map(json_to_cell).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let message = format!("{} point(s) returned", rows.len());
+        Ok(QueryResult {
+            columns,
+            rows,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message,
+            sql: raw.to_string(),
+            source_schema: Some(self.database.clone()),
+            source_table: None,
+        })
+    }
+
+    fn introspect_influxdb(&self) -> Result<SchemaGraph, String> {
+        let res = self.run_influxdb_query("SHOW MEASUREMENTS").ok();
+        let mut tables = Vec::new();
+        if let Some(r) = res {
+            for row in r.rows {
+                if let Some(m) = row.first() {
+                    tables.push(TableMeta {
+                        schema: self.database.clone(),
+                        name: m.display_text(),
+                        is_view: false,
+                        row_count_estimate: None,
+                        columns: Vec::new(),
+                        ddl: None,
+                    });
+                }
+            }
+        }
+        Ok(SchemaGraph {
+            database_name: self.database.clone(),
+            server_version: "InfluxDB".into(),
+            tables,
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        })
+    }
+
+    // ==================== 5. SNOWFLAKE SQL REST API V2 ====================
+
+    fn run_snowflake_query(&self, sql: &str) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let headers = vec![
+            ("Content-Type", "application/json".into()),
+            ("Authorization", format!("Bearer {}", self.password)),
+            ("X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT".into()),
+        ];
+        let body = serde_json::json!({
+            "statement": sql.trim().trim_end_matches(';'),
+            "database": self.database,
+            "timeout": 30
+        })
+        .to_string();
+        let reply = self.http_json("POST", "/api/v2/statements", &headers, Some(&body))?;
+        let columns: Vec<String> = reply
+            .pointer("/resultSetMetaData/rowType")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c.get("name").and_then(|v| v.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rows: Vec<Vec<CellValue>> = reply
+            .get("data")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| r.as_array())
+                    .map(|r| r.iter().map(json_to_cell).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let message = format!("{} row(s) returned", rows.len());
+        Ok(QueryResult {
+            columns,
+            rows,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message,
+            sql: sql.to_string(),
+            source_schema: Some(self.database.clone()),
+            source_table: None,
+        })
+    }
+
+    // ==================== 6. GOOGLE BIGQUERY REST API V2 ====================
+
+    fn run_bigquery_query(&self, sql: &str) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let project = self.database.split('/').next().unwrap_or(&self.database);
+        if project.is_empty() {
+            return Err("Enter your GCP Project ID (or `project/dataset`) in the Project / Dataset field.".into());
+        }
+        let headers = vec![
+            ("Content-Type", "application/json".into()),
+            ("Authorization", format!("Bearer {}", self.password)),
+        ];
+        let path = format!("/bigquery/v2/projects/{}/queries", project);
+        let body = serde_json::json!({
+            "query": sql,
+            "useLegacySql": false
+        })
+        .to_string();
+        let reply = self.http_json("POST", &path, &headers, Some(&body))?;
+        let columns: Vec<String> = reply
+            .pointer("/schema/fields")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|f| f.get("name").and_then(|v| v.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rows: Vec<Vec<CellValue>> = reply
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| r.get("f").and_then(|v| v.as_array()))
+                    .map(|cells| {
+                        cells
+                            .iter()
+                            .map(|c| c.get("v").map(json_to_cell).unwrap_or(CellValue::Null))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let message = format!("{} row(s) returned", rows.len());
+        Ok(QueryResult {
+            columns,
+            rows,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message,
+            sql: sql.to_string(),
+            source_schema: Some(project.to_string()),
+            source_table: None,
+        })
+    }
+
+    fn introspect_bigquery(&self) -> Result<SchemaGraph, String> {
+        Ok(SchemaGraph {
+            database_name: self.database.clone(),
+            server_version: "Google BigQuery API v2".into(),
+            tables: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        })
+    }
+
+    // ==================== 7. DATABRICKS SQL STATEMENT EXECUTION API ====================
+
+    fn run_databricks_query(&self, sql: &str) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let headers = vec![
+            ("Content-Type", "application/json".into()),
+            ("Authorization", format!("Bearer {}", self.password)),
+        ];
+        let body = serde_json::json!({
+            "warehouse_id": self.database,
+            "statement": sql.trim().trim_end_matches(';'),
+            "wait_timeout": "25s"
+        })
+        .to_string();
+        let reply = self.http_json("POST", "/api/2.0/sql/statements", &headers, Some(&body))?;
+        let columns: Vec<String> = reply
+            .pointer("/manifest/schema/columns")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c.get("name").and_then(|v| v.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rows: Vec<Vec<CellValue>> = reply
+            .pointer("/result/data_array")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| r.as_array())
+                    .map(|r| r.iter().map(json_to_cell).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let message = format!("{} row(s) returned", rows.len());
+        Ok(QueryResult {
+            columns,
+            rows,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message,
+            sql: sql.to_string(),
+            source_schema: Some(self.database.clone()),
+            source_table: None,
+        })
+    }
+
+    // ==================== 8. ORACLE ORDS REST-ENABLED SQL ====================
+
+    fn run_oracle_ords_query(&self, sql: &str) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let schema = if self.username.is_empty() {
+            "hr".to_string()
+        } else {
+            self.username.to_lowercase()
+        };
+        let path = format!("/ords/{}/_/sql", schema);
+        let mut headers = vec![("Content-Type", "application/sql".into())];
+        if let Some(auth) = self.basic_auth_header() {
+            headers.push(auth);
+        }
+        let reply = self.http_json("POST", &path, &headers, Some(sql))?;
+        let item0 = reply.pointer("/items/0").cloned().unwrap_or(Value::Null);
+        let rs0 = item0
+            .pointer("/resultSet")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let docs: Vec<Value> = rs0
+            .get("items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(documents_to_query_result(
+            &docs,
+            &[],
+            started.elapsed().as_millis() as u64,
+            sql.to_string(),
+            Some(schema),
+            None,
+            Some("Oracle ORDS REST SQL".into()),
+        ))
+    }
+
+    fn introspect_oracle_ords(&self) -> Result<SchemaGraph, String> {
+        let res = self
+            .run_oracle_ords_query("SELECT table_name FROM user_tables ORDER BY table_name")
+            .ok();
+        let mut tables = Vec::new();
+        if let Some(r) = res {
+            for row in r.rows {
+                if let Some(t) = row.first() {
+                    tables.push(TableMeta {
+                        schema: self.username.to_uppercase(),
+                        name: t.display_text(),
+                        is_view: false,
+                        row_count_estimate: None,
+                        columns: Vec::new(),
+                        ddl: None,
+                    });
+                }
+            }
+        }
+        Ok(SchemaGraph {
+            database_name: self.database.clone(),
+            server_version: "Oracle Database (ORDS)".into(),
+            tables,
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        })
+    }
+
+    fn introspect_sql_show_tables(&self, version: &str, show_sql: &str) -> Result<SchemaGraph, String> {
+        let res = self.execute_query(show_sql).ok();
+        let mut tables = Vec::new();
+        if let Some(r) = res {
+            for row in r.rows {
+                if let Some(name) = row.get(1).or_else(|| row.first()) {
+                    tables.push(TableMeta {
+                        schema: self.database.clone(),
+                        name: name.display_text(),
+                        is_view: false,
+                        row_count_estimate: None,
+                        columns: Vec::new(),
+                        ddl: None,
+                    });
+                }
+            }
+        }
+        Ok(SchemaGraph {
+            database_name: self.database.clone(),
+            server_version: version.into(),
+            tables,
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        })
+    }
+}
