@@ -292,45 +292,26 @@ pub fn paint_engine_icon(
     }
 }
 
-/// DBeaver-style warm amber folder icon for tree groups (Tables, Views, Indexes, Triggers).
-pub fn ui_folder_icon(ui: &mut Ui, size: f32, tint: Color32) {
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    let tab = Rect::from_min_max(pt(r, 0.08, 0.18), pt(r, 0.46, 0.36));
-    let body = Rect::from_min_max(pt(r, 0.08, 0.30), pt(r, 0.92, 0.84));
-    p.rect_filled(tab, CornerRadius::same(2), tint.gamma_multiply(0.85));
-    p.rect_filled(body, CornerRadius::same(2), tint);
-    p.line_segment(
-        [pt(r, 0.14, 0.42), pt(r, 0.86, 0.42)],
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
-    );
-}
+/// Crisp, high-contrast drill-down chevron painted directly inside `rect`
+/// (rotates smoothly from `>` at openness 0.0 to `v` at openness 1.0).
+pub fn paint_chevron(painter: &egui::Painter, rect: Rect, openness: f32, color: Color32) {
+    let center = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.28).clamp(3.2, 5.2);
+    let angle = openness * std::f32::consts::FRAC_PI_2;
+    let (sin_a, cos_a) = angle.sin_cos();
 
-/// DBeaver-style steel-blue table grid icon.
-pub fn ui_table_icon(ui: &mut Ui, size: f32, tint: Color32) {
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    let box_r = Rect::from_min_max(pt(r, 0.10, 0.14), pt(r, 0.90, 0.86));
-    let hdr_r = Rect::from_min_max(pt(r, 0.10, 0.14), pt(r, 0.90, 0.36));
-    p.rect_filled(box_r, CornerRadius::same(2), tint.gamma_multiply(0.18));
-    p.rect_filled(hdr_r, CornerRadius::same(2), tint);
-    p.rect_stroke(
-        box_r,
-        CornerRadius::same(2),
-        Stroke::new(1.1_f32, tint),
-        egui::StrokeKind::Inside,
-    );
-    p.line_segment([pt(r, 0.48, 0.36), pt(r, 0.48, 0.86)], Stroke::new(1.0_f32, tint));
-    p.line_segment([pt(r, 0.10, 0.61), pt(r, 0.90, 0.61)], Stroke::new(1.0_f32, tint));
-}
+    let rot = |dx: f32, dy: f32| -> Pos2 {
+        pos2(
+            center.x + dx * cos_a - dy * sin_a,
+            center.y + dx * sin_a + dy * cos_a,
+        )
+    };
 
-/// DBeaver-style purple view (eye/lens) icon.
-pub fn ui_view_icon(ui: &mut Ui, size: f32, tint: Color32) {
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    let top = vec![pt(r, 0.10, 0.50), pt(r, 0.50, 0.22), pt(r, 0.90, 0.50)];
-    let bot = vec![pt(r, 0.10, 0.50), pt(r, 0.50, 0.78), pt(r, 0.90, 0.50)];
-    p.add(Shape::line(top, Stroke::new(1.3_f32, tint)));
-    p.add(Shape::line(bot, Stroke::new(1.3_f32, tint)));
-    p.circle_filled(r.center(), (size * 0.16).max(2.0), tint);
+    // Crisp `>` chevron centered at origin
+    let pts = vec![
+        rot(-r * 0.45, -r * 0.95),
+        rot(r * 0.55, 0.0),
+        rot(-r * 0.45, r * 0.95),
+    ];
+    painter.add(Shape::line(pts, Stroke::new(1.8_f32, color)));
 }
