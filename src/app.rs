@@ -11,6 +11,7 @@ use crate::db::{spawn_db_worker, DbCommand, DbEvent};
 use crate::er_diagram::{ErDiagramAction, ErDiagramState};
 use crate::export::{to_csv, to_json, to_markdown, to_sql_inserts};
 use crate::filter_bar::{build_visual_where_sql, FilterOp, VisualFilterRule};
+use crate::icons::{ui_engine_icon, ui_folder_icon, ui_table_icon, ui_view_icon, EngineIconKind};
 use crate::models::{
     CellValue, ConnectionProfile, EngineKind, EnvironmentTag, MainScreenMode, QueryHistoryEntry,
     QueryResult, ResultViewTab, RightDrawerTab, SchemaGraph, SqlSnippet, SslMode,
@@ -71,11 +72,10 @@ enum WizardStep {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WizardCategory {
-    All,
-    Popular,
+    Engines,
     Sql,
     Embedded,
-    Docker,
+    Templates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +88,7 @@ struct WizardDriverTile {
     id: &'static str,
     title: &'static str,
     subtitle: &'static str,
-    abbr: &'static str,
+    icon: EngineIconKind,
     engine: EngineKind,
     categories: &'static [WizardCategory],
     preset_id: Option<&'static str>,
@@ -98,82 +98,82 @@ const WIZARD_DRIVERS: &[WizardDriverTile] = &[
     WizardDriverTile {
         id: "pg",
         title: "PostgreSQL",
-        subtitle: "Native TLS • Port 5432",
-        abbr: "Pg",
+        subtitle: "Port 5432 • TLS",
+        icon: EngineIconKind::Postgres,
         engine: EngineKind::Postgres,
-        categories: &[WizardCategory::All, WizardCategory::Popular, WizardCategory::Sql],
+        categories: &[WizardCategory::Engines, WizardCategory::Sql],
         preset_id: None,
     },
     WizardDriverTile {
         id: "mysql",
         title: "MySQL",
-        subtitle: "Native TLS • Port 3306",
-        abbr: "My",
+        subtitle: "Port 3306 • TLS",
+        icon: EngineIconKind::MySql,
         engine: EngineKind::MySql,
-        categories: &[WizardCategory::All, WizardCategory::Popular, WizardCategory::Sql],
+        categories: &[WizardCategory::Engines, WizardCategory::Sql],
         preset_id: None,
     },
     WizardDriverTile {
         id: "mariadb",
         title: "MariaDB",
-        subtitle: "MySQL Protocol • Port 3306",
-        abbr: "Ma",
+        subtitle: "Port 3306 • TLS",
+        icon: EngineIconKind::MariaDb,
         engine: EngineKind::MySql,
-        categories: &[WizardCategory::All, WizardCategory::Sql],
+        categories: &[WizardCategory::Engines, WizardCategory::Sql],
         preset_id: None,
     },
     WizardDriverTile {
         id: "mssql",
         title: "SQL Server",
-        subtitle: "TDS / TLS • Port 1433",
-        abbr: "Ms",
+        subtitle: "Port 1433 • TDS",
+        icon: EngineIconKind::MsSql,
         engine: EngineKind::MsSql,
-        categories: &[WizardCategory::All, WizardCategory::Popular, WizardCategory::Sql],
+        categories: &[WizardCategory::Engines, WizardCategory::Sql],
         preset_id: None,
     },
     WizardDriverTile {
         id: "sqlite",
         title: "SQLite",
-        subtitle: "Embedded Local File",
-        abbr: "Sl",
+        subtitle: "Local DB File",
+        icon: EngineIconKind::Sqlite,
         engine: EngineKind::Sqlite,
-        categories: &[WizardCategory::All, WizardCategory::Popular, WizardCategory::Embedded],
+        categories: &[WizardCategory::Engines, WizardCategory::Embedded],
         preset_id: None,
     },
     WizardDriverTile {
         id: "docker_pg",
-        title: "Docker PostgreSQL",
-        subtitle: "127.0.0.1:5439 • Demo DB",
-        abbr: "Pg",
+        title: "Docker Postgres",
+        subtitle: "127.0.0.1:5439",
+        icon: EngineIconKind::Postgres,
         engine: EngineKind::Postgres,
-        categories: &[WizardCategory::All, WizardCategory::Docker],
+        categories: &[WizardCategory::Templates],
         preset_id: Some("docker_postgres_demo"),
     },
     WizardDriverTile {
         id: "docker_mysql",
         title: "Docker MySQL 8.4",
-        subtitle: "127.0.0.1:3309 • Demo DB",
-        abbr: "My",
+        subtitle: "127.0.0.1:3309",
+        icon: EngineIconKind::MySql,
         engine: EngineKind::MySql,
-        categories: &[WizardCategory::All, WizardCategory::Docker],
+        categories: &[WizardCategory::Templates],
         preset_id: Some("docker_mysql_demo"),
     },
     WizardDriverTile {
         id: "docker_mssql",
         title: "Docker SQL Server",
-        subtitle: "127.0.0.1:1439 • Demo DB",
-        abbr: "Ms",
+        subtitle: "127.0.0.1:1439",
+        icon: EngineIconKind::MsSql,
         engine: EngineKind::MsSql,
-        categories: &[WizardCategory::All, WizardCategory::Docker],
+        categories: &[WizardCategory::Templates],
         preset_id: Some("docker_mssql_demo"),
     },
     WizardDriverTile {
         id: "sample_sqlite",
         title: "Sample E-Commerce",
-        subtitle: "Bundled Demo SQLite",
-        abbr: "Sl",
+        subtitle: "Bundled SQLite",
+        icon: EngineIconKind::Sqlite,
         engine: EngineKind::Sqlite,
-        categories: &[WizardCategory::All, WizardCategory::Embedded, WizardCategory::Docker],
+        categories: &[WizardCategory::Templates],
         preset_id: Some("sample_ecommerce_sqlite"),
     },
 ];
@@ -407,7 +407,7 @@ impl DataForgeApp {
             hub_env_filter: None,
             show_conn_modal: false,
             wizard_step: WizardStep::SelectDatabase,
-            wizard_category: WizardCategory::All,
+            wizard_category: WizardCategory::Engines,
             wizard_driver_filter: String::new(),
             wizard_selected_driver: "pg".into(),
             wizard_is_editing: false,
@@ -441,7 +441,7 @@ impl DataForgeApp {
     fn open_new_connection_wizard(&mut self) {
         self.show_conn_modal = true;
         self.wizard_step = WizardStep::SelectDatabase;
-        self.wizard_category = WizardCategory::All;
+        self.wizard_category = WizardCategory::Engines;
         self.wizard_driver_filter.clear();
         self.wizard_selected_driver = "pg".into();
         self.wizard_is_editing = false;
@@ -1098,40 +1098,53 @@ impl DataForgeApp {
                         egui::Frame::NONE
                             .fill(env_banner_bg)
                             .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(12, 4))
+                            .inner_margin(Margin::symmetric(10, 4))
                             .show(ui, |ui| {
-                                ui.menu_button(
-                                    RichText::new(banner_txt)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Active Connections ({})",
-                                                self.connected.len()
-                                            ))
-                                            .size(11.0)
-                                            .color(p.text_muted),
-                                        );
-                                        ui.separator();
-                                        for (cid, s) in &self.connected {
-                                            let cur = self.focused_conn_id.as_deref()
-                                                == Some(cid.as_str());
-                                            let lbl = format!(
-                                                "{} [{}] {} ({} ms)",
-                                                if cur { "●" } else { "○" },
-                                                s.profile.engine.short_badge(),
-                                                s.profile.name,
-                                                s.latency_ms
+                                ui.horizontal(|ui| {
+                                    ui_engine_icon(
+                                        ui,
+                                        EngineIconKind::from(sess.profile.engine),
+                                        16.0,
+                                        false,
+                                    );
+                                    ui.menu_button(
+                                        RichText::new(banner_txt)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Active Connections ({})",
+                                                    self.connected.len()
+                                                ))
+                                                .size(11.0)
+                                                .color(p.text_muted),
                                             );
-                                            if ui.selectable_label(cur, lbl).clicked() {
-                                                focus_conn = Some(cid.clone());
-                                                ui.close_menu();
+                                            ui.separator();
+                                            for (cid, s) in &self.connected {
+                                                let cur = self.focused_conn_id.as_deref()
+                                                    == Some(cid.as_str());
+                                                ui.horizontal(|ui| {
+                                                    ui_engine_icon(
+                                                        ui,
+                                                        EngineIconKind::from(s.profile.engine),
+                                                        16.0,
+                                                        true,
+                                                    );
+                                                    let lbl = format!(
+                                                        "{} ({} ms)",
+                                                        s.profile.name, s.latency_ms
+                                                    );
+                                                    if ui.selectable_label(cur, lbl).clicked() {
+                                                        focus_conn = Some(cid.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                });
                                             }
-                                        }
-                                    },
-                                );
+                                        },
+                                    );
+                                });
                             });
                     } else {
                         pill_badge(ui, "No Active Connection", p.subtle_bg, p.text_muted);
@@ -1452,38 +1465,12 @@ impl DataForgeApp {
                                             }
                                         }
 
-                                        // Status dot (green when live, muted when offline)
-                                        let (dot_r, _) = ui.allocate_exact_size(
-                                            Vec2::splat(8.0),
-                                            Sense::hover(),
-                                        );
-                                        if is_connected {
-                                            ui.painter().circle_filled(
-                                                dot_r.center(),
-                                                3.5,
-                                                p.success,
-                                            );
-                                        } else {
-                                            ui.painter().circle_stroke(
-                                                dot_r.center(),
-                                                3.0,
-                                                Stroke::new(1.2_f32, p.text_muted),
-                                            );
-                                        }
-
-                                        // Mini engine tag (Pg / My / Ms / Sl)
-                                        let eng_abbr = match prof.engine {
-                                            EngineKind::Postgres => "Pg",
-                                            EngineKind::MySql => "My",
-                                            EngineKind::MsSql => "Ms",
-                                            EngineKind::Sqlite => "Sl",
-                                        };
-                                        ui.label(
-                                            RichText::new(eng_abbr)
-                                                .monospace()
-                                                .size(10.5)
-                                                .strong()
-                                                .color(ec),
+                                        // Real Database Engine Icon with DBeaver-style green checkmark badge when connected
+                                        ui_engine_icon(
+                                            ui,
+                                            EngineIconKind::from(prof.engine),
+                                            18.0,
+                                            is_connected,
                                         );
 
                                         // Connection name (truncated cleanly)
@@ -1612,7 +1599,9 @@ impl DataForgeApp {
                                             .filter(|t| t.is_view)
                                             .collect();
 
-                                        // Tables
+                                        // Tables (with DBeaver amber folder icon)
+                                        let folder_col = Color32::from_rgb(232, 165, 62);
+                                        let tbl_icon_col = Color32::from_rgb(76, 158, 224);
                                         egui::CollapsingHeader::new(
                                             RichText::new(format!(
                                                 "Tables ({})",
@@ -1622,6 +1611,10 @@ impl DataForgeApp {
                                             .size(11.5)
                                             .color(p.text_secondary),
                                         )
+                                        .icon(move |ui, _openness, response| {
+                                            let _ = response;
+                                            ui_folder_icon(ui, 13.0, folder_col);
+                                        })
                                         .id_salt(("dg_tbls", cid))
                                         .default_open(true)
                                         .show(ui, |ui| {
@@ -1700,6 +1693,9 @@ impl DataForgeApp {
                                                             p.text_primary
                                                         }),
                                                     )
+                                                    .icon(move |ui, _openness, _resp| {
+                                                        ui_table_icon(ui, 13.0, tbl_icon_col);
+                                                    })
                                                     .id_salt(("trow", cid, tbl.qualified_key()))
                                                     .default_open(false)
                                                     .show(ui, |ui| {
@@ -1916,6 +1912,9 @@ impl DataForgeApp {
                                                 .size(11.5)
                                                 .color(p.purple),
                                             )
+                                            .icon(move |ui, _openness, _resp| {
+                                                ui_folder_icon(ui, 13.0, folder_col);
+                                            })
                                             .id_salt(("dg_views", cid))
                                             .default_open(false)
                                             .show(ui, |ui| {
@@ -1926,25 +1925,28 @@ impl DataForgeApp {
                                                     {
                                                         continue;
                                                     }
-                                                    if ui
-                                                        .add(
-                                                            egui::Label::new(
-                                                                RichText::new(&vw.name)
-                                                                    .size(11.5)
-                                                                    .color(p.purple),
+                                                    ui.horizontal(|ui| {
+                                                        ui_view_icon(ui, 13.0, p.purple);
+                                                        if ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&vw.name)
+                                                                        .size(11.5)
+                                                                        .color(p.purple),
+                                                                )
+                                                                .truncate()
+                                                                .sense(Sense::click()),
                                                             )
-                                                            .truncate()
-                                                            .sense(Sense::click()),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        open_table = Some((
-                                                            cid.clone(),
-                                                            vw.schema.clone(),
-                                                            vw.name.clone(),
-                                                            TableBrowserSubTab::Data,
-                                                        ));
-                                                    }
+                                                            .clicked()
+                                                        {
+                                                            open_table = Some((
+                                                                cid.clone(),
+                                                                vw.schema.clone(),
+                                                                vw.name.clone(),
+                                                                TableBrowserSubTab::Data,
+                                                            ));
+                                                        }
+                                                    });
                                                 }
                                             });
                                         }
@@ -1960,6 +1962,9 @@ impl DataForgeApp {
                                                 .size(11.5)
                                                 .color(p.warning),
                                             )
+                                            .icon(move |ui, _openness, _resp| {
+                                                ui_folder_icon(ui, 13.0, folder_col);
+                                            })
                                             .id_salt(("dg_all_idx", cid))
                                             .default_open(false)
                                             .show(ui, |ui| {
@@ -2012,6 +2017,9 @@ impl DataForgeApp {
                                                 .size(11.5)
                                                 .color(p.purple),
                                             )
+                                            .icon(move |ui, _openness, _resp| {
+                                                ui_folder_icon(ui, 13.0, folder_col);
+                                            })
                                             .id_salt(("dg_all_trig", cid))
                                             .default_open(false)
                                             .show(ui, |ui| {
@@ -2084,7 +2092,7 @@ impl DataForgeApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Connections ({} active / {} saved)",
+                        "Saved Connections ({} active · {} total)",
                         self.connected.len(),
                         self.profiles.len()
                     ))
@@ -2181,10 +2189,10 @@ impl DataForgeApp {
                     .selected_text(
                         self.hub_engine_filter
                             .map(|e| e.label())
-                            .unwrap_or("All Engines"),
+                            .unwrap_or("Any Engine"),
                     )
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.hub_engine_filter, None, "All Engines");
+                        ui.selectable_value(&mut self.hub_engine_filter, None, "Any Engine");
                         for eng in [
                             EngineKind::Postgres,
                             EngineKind::MySql,
@@ -2203,10 +2211,10 @@ impl DataForgeApp {
                     .selected_text(
                         self.hub_env_filter
                             .map(|e| e.label())
-                            .unwrap_or("All Environments"),
+                            .unwrap_or("Any Env"),
                     )
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.hub_env_filter, None, "All Environments");
+                        ui.selectable_value(&mut self.hub_env_filter, None, "Any Env");
                         for env in EnvironmentTag::all() {
                             ui.selectable_value(
                                 &mut self.hub_env_filter,
@@ -2304,9 +2312,8 @@ impl DataForgeApp {
                     for prof in &rows {
                         let is_conn = self.connected.contains_key(&prof.id);
                         let is_connecting = self.connecting_ids.contains(&prof.id);
-                        let ec = p.engine_color(prof.engine);
 
-                        body.row(30.0, |mut row| {
+                        body.row(26.0, |mut row| {
                             row.col(|ui| {
                                 if is_connecting {
                                     ui.spinner();
@@ -2327,25 +2334,16 @@ impl DataForgeApp {
                                 }
                             });
                             row.col(|ui| {
-                                let (cr, _) =
-                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                ui.painter().circle_filled(cr.center(), 9.5, ec);
-                                ui.painter().text(
-                                    cr.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    match prof.engine {
-                                        EngineKind::Postgres => "Pg",
-                                        EngineKind::MySql => "My",
-                                        EngineKind::MsSql => "Ms",
-                                        EngineKind::Sqlite => "Sl",
-                                    },
-                                    egui::FontId::proportional(9.5),
-                                    Color32::WHITE,
+                                ui_engine_icon(
+                                    ui,
+                                    EngineIconKind::from(prof.engine),
+                                    18.0,
+                                    is_conn,
                                 );
                                 let lbl = ui.add(
                                     egui::Label::new(
                                         RichText::new(&prof.name)
-                                            .size(12.5)
+                                            .size(12.0)
                                             .strong()
                                             .color(p.text_primary),
                                     )
@@ -2483,17 +2481,17 @@ impl DataForgeApp {
         ui.horizontal_wrapped(|ui| {
             for (idx, tab) in self.tabs.iter().enumerate() {
                 let selected = idx == self.active_tab_idx;
-                let (eng_badge, badge_col) = self
+                let (eng_opt, badge_col) = self
                     .connected
                     .get(&tab.conn_id)
-                    .map(|s| (s.profile.engine.short_badge(), p.engine_color(s.profile.engine)))
+                    .map(|s| (Some(s.profile.engine), p.engine_color(s.profile.engine)))
                     .or_else(|| {
                         self.profiles
                             .iter()
                             .find(|pr| pr.id == tab.conn_id)
-                            .map(|pr| (pr.engine.short_badge(), p.engine_color(pr.engine)))
+                            .map(|pr| (Some(pr.engine), p.engine_color(pr.engine)))
                     })
-                    .unwrap_or(("SQL", p.accent));
+                    .unwrap_or((None, p.accent));
 
                 egui::Frame::NONE
                     .fill(if selected { p.card_bg } else { p.subtle_bg })
@@ -2507,9 +2505,11 @@ impl DataForgeApp {
                         ui.horizontal(|ui| {
                             if tab.running {
                                 ui.spinner();
+                            } else if let Some(eng) = eng_opt {
+                                ui_engine_icon(ui, EngineIconKind::from(eng), 15.0, false);
                             } else {
                                 ui.label(
-                                    RichText::new(eng_badge)
+                                    RichText::new("SQL")
                                         .monospace()
                                         .size(10.0)
                                         .strong()
@@ -4544,16 +4544,15 @@ impl DataForgeApp {
                                     ui.set_min_height(330.0);
                                     ui.vertical(|ui| {
                                         let cats = [
-                                            (WizardCategory::All, "All"),
-                                            (WizardCategory::Popular, "Popular"),
-                                            (WizardCategory::Sql, "SQL"),
-                                            (WizardCategory::Embedded, "Embedded"),
-                                            (WizardCategory::Docker, "Docker Presets"),
+                                            (WizardCategory::Engines, "Database Engines"),
+                                            (WizardCategory::Sql, "Relational SQL"),
+                                            (WizardCategory::Embedded, "Embedded / File"),
+                                            (WizardCategory::Templates, "Quick Templates"),
                                         ];
                                         for (cat, lbl) in cats {
                                             let active = self.wizard_category == cat;
                                             let btn = egui::Button::new(
-                                                RichText::new(lbl).size(12.5).color(if active {
+                                                RichText::new(lbl).size(12.0).color(if active {
                                                     Color32::WHITE
                                                 } else {
                                                     p.text_primary
@@ -4566,7 +4565,7 @@ impl DataForgeApp {
                                             })
                                             .stroke(Stroke::NONE)
                                             .corner_radius(CornerRadius::same(4));
-                                            if ui.add_sized([125.0, 26.0], btn).clicked() {
+                                            if ui.add_sized([128.0, 26.0], btn).clicked() {
                                                 self.wizard_category = cat;
                                             }
                                         }
@@ -4575,7 +4574,7 @@ impl DataForgeApp {
 
                             ui.add_space(10.0);
 
-                            // Right side: Filter box + Engine Tile Grid
+                            // Right side: Filter box + Compact 4-column Engine Icon Grid
                             ui.vertical(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.wizard_driver_filter)
@@ -4601,12 +4600,11 @@ impl DataForgeApp {
                                     .id_salt("wizard_driver_grid")
                                     .max_height(290.0)
                                     .show(ui, |ui| {
-                                        for chunk in filtered.chunks(3) {
-                                            ui.columns(3, |cols| {
+                                        for chunk in filtered.chunks(4) {
+                                            ui.columns(4, |cols| {
                                                 for (idx, tile) in chunk.iter().enumerate() {
                                                     let selected =
                                                         self.wizard_selected_driver == tile.id;
-                                                    let ec = p.engine_color(tile.engine);
                                                     let resp = egui::Frame::NONE
                                                         .fill(if selected {
                                                             p.accent_solid
@@ -4621,39 +4619,20 @@ impl DataForgeApp {
                                                                 p.card_border
                                                             },
                                                         ))
-                                                        .corner_radius(CornerRadius::same(8))
-                                                        .inner_margin(Margin::symmetric(10, 12))
+                                                        .corner_radius(CornerRadius::same(7))
+                                                        .inner_margin(Margin::symmetric(6, 10))
                                                         .show(&mut cols[idx], |ui| {
                                                             ui.vertical_centered(|ui| {
-                                                                let (cr, _) =
-                                                                    ui.allocate_exact_size(
-                                                                        Vec2::splat(38.0),
-                                                                        Sense::hover(),
-                                                                    );
-                                                                ui.painter().rect_filled(
-                                                                    cr,
-                                                                    CornerRadius::same(9),
-                                                                    if selected {
-                                                                        Color32::from_rgba_unmultiplied(
-                                                                            255, 255, 255, 42,
-                                                                        )
-                                                                    } else {
-                                                                        ec
-                                                                    },
+                                                                ui_engine_icon(
+                                                                    ui,
+                                                                    tile.icon,
+                                                                    36.0,
+                                                                    false,
                                                                 );
-                                                                ui.painter().text(
-                                                                    cr.center(),
-                                                                    egui::Align2::CENTER_CENTER,
-                                                                    tile.abbr,
-                                                                    egui::FontId::proportional(
-                                                                        16.0,
-                                                                    ),
-                                                                    Color32::WHITE,
-                                                                );
-                                                                ui.add_space(6.0);
+                                                                ui.add_space(5.0);
                                                                 ui.label(
                                                                     RichText::new(tile.title)
-                                                                        .size(13.0)
+                                                                        .size(12.0)
                                                                         .strong()
                                                                         .color(if selected {
                                                                             Color32::WHITE
@@ -4663,7 +4642,7 @@ impl DataForgeApp {
                                                                 );
                                                                 ui.label(
                                                                     RichText::new(tile.subtitle)
-                                                                        .size(10.5)
+                                                                        .size(10.0)
                                                                         .color(if selected {
                                                                             Color32::from_rgb(
                                                                                 225, 240, 255,
@@ -4687,7 +4666,7 @@ impl DataForgeApp {
                                                     }
                                                 }
                                             });
-                                            ui.add_space(8.0);
+                                            ui.add_space(6.0);
                                         }
                                     });
 
@@ -4718,14 +4697,7 @@ impl DataForgeApp {
                     }
 
                     WizardStep::ConfigureConnection => {
-                        // Step 2 Header (matching DBeaver Screenshot 2!)
-                        let ec = p.engine_color(self.editing_profile.engine);
-                        let eng_abbr = match self.editing_profile.engine {
-                            EngineKind::Postgres => "Pg",
-                            EngineKind::MySql => "My",
-                            EngineKind::MsSql => "Ms",
-                            EngineKind::Sqlite => "Sl",
-                        };
+                        // Step 2 Header (matching DBeaver Screenshot 2 with crisp vector engine icon!)
                         let driver_sub = match self.editing_profile.engine {
                             EngineKind::Postgres => "Native Rust PostgreSQL driver (tokio-postgres + TLS)",
                             EngineKind::MySql => "Native Rust MySQL / MariaDB driver (TLS)",
@@ -4745,15 +4717,11 @@ impl DataForgeApp {
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (cr, _) =
-                                    ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                                ui.painter().rect_filled(cr, CornerRadius::same(8), ec);
-                                ui.painter().text(
-                                    cr.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    eng_abbr,
-                                    egui::FontId::proportional(15.0),
-                                    Color32::WHITE,
+                                ui_engine_icon(
+                                    ui,
+                                    EngineIconKind::from(self.editing_profile.engine),
+                                    38.0,
+                                    false,
                                 );
                             });
                         });

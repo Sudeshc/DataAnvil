@@ -10,6 +10,7 @@ mod db;
 mod er_diagram;
 mod export;
 mod filter_bar;
+mod icons;
 mod models;
 mod sql_editor;
 mod theme;
