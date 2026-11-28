@@ -31,6 +31,11 @@ A blazing-fast, native **Universal Database GUI Studio** built in **Rust** (`egu
 - **Multi-Tab SQL Workbench & Export Power Tools**
   - SQL Editor with **line-number gutter**, custom SQL syntax highlighting, context-aware schema autocomplete, SQL Formatter (`Ctrl+Shift+F`), Query Execution Plan (`EXPLAIN`), Query History, and Saved Snippets
   - Export any result set to **CSV**, **JSON**, **SQL `INSERT`s**, and **Markdown**
+- **Data Transfer / Copy / Sync, Table Maintenance & User Management**
+  - **DB-to-DB Data Copy & Sync (`COPY`)**: Copy single or multiple tables/collections within the same database (with custom prefix/suffix), within a connection, or **cross-engine between connections** (e.g. PostgreSQL ↔ MySQL ↔ SQL Server ↔ SQLite ↔ MongoDB), with or without indexes, and **Append**, **Clear & Replace**, or **Drop & Recreate** modes
+  - **CSV / JSON File Import & Replace**: Import local `.csv` or `.json` files directly into any SQL table or MongoDB collection
+  - **Safe Table Maintenance (`Tools ▾` & Right-Click Menu)**: **Clear Data (`DELETE ALL`)**, **Truncate**, **Reset Data & Auto-Increment/Sequence**, and **Drop Table / Collection** — always with an SQL preview confirmation dialog and Read-Only Guard
+  - **Database Users & Roles Manager (`USR`)**: Inspect, create, grant/revoke privileges (`Read-Only`, `Read/Write`, `DB Admin`, `Superuser`), change passwords, and drop users across PostgreSQL, MySQL/MariaDB, SQL Server, and MongoDB
 
 ## Local Docker Test Databases
 

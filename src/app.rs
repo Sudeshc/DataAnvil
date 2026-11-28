@@ -7,6 +7,7 @@ use crate::connections::{
     load_history, parse_connection_uri, sample_db_path, save_connections, save_history,
 };
 use crate::db::sqlite::create_sample_database;
+use crate::db::transfer::build_maintenance_sql;
 use crate::db::{spawn_db_worker, DbCommand, DbEvent};
 use crate::doc_viewer::{render_document_explorer, DocViewerState};
 use crate::er_diagram::{ErDiagramAction, ErDiagramState};
@@ -14,8 +15,10 @@ use crate::export::{to_csv, to_json, to_markdown, to_sql_inserts};
 use crate::filter_bar::{build_visual_where_sql, FilterOp, VisualFilterRule};
 use crate::icons::{paint_chevron, ui_engine_icon, EngineIconKind};
 use crate::models::{
-    CellValue, ConnectionProfile, EngineKind, EnvironmentTag, MainScreenMode, QueryHistoryEntry,
-    QueryResult, ResultViewTab, RightDrawerTab, SchemaGraph, SqlSnippet, SslMode,
+    CellValue, ConnectionProfile, DataTransferSpec, DbUserInfo, EngineKind, EnvironmentTag,
+    FileImportSpec, MainScreenMode, QueryHistoryEntry, QueryResult, ResultViewTab, RightDrawerTab,
+    SchemaGraph, SqlSnippet, SslMode, TableMaintenanceOp, TransferReport, TransferWriteMode,
+    UserManageOp, UserPrivilegePreset,
 };
 use crate::sql_editor::{
     autocomplete_suggestions, default_snippets, format_sql, highlight_sql,
@@ -628,6 +631,42 @@ pub struct DataForgeApp {
 
     // Staged Grid Commit Preview
     pending_sql_preview: Option<(String, u64, Vec<String>)>,
+
+    // Data Transfer / Copy / Sync & File Import State
+    transfer_tab_import: bool,
+    transfer_src_conn: String,
+    transfer_dst_conn: String,
+    transfer_selected_tables: HashSet<(String, String)>,
+    transfer_filter: String,
+    transfer_target_schema: String,
+    transfer_prefix: String,
+    transfer_suffix: String,
+    transfer_create_missing: bool,
+    transfer_include_indexes: bool,
+    transfer_write_mode: TransferWriteMode,
+    transfer_row_limit: usize,
+    transfer_running: bool,
+    transfer_report: Option<TransferReport>,
+    import_file_path: String,
+    import_target_conn: String,
+    import_target_schema: String,
+    import_target_table: String,
+    import_replace: bool,
+    import_create_missing: bool,
+
+    // Table Maintenance Confirmation Modal (Clear / Truncate / Reset / Drop)
+    pending_maintenance: Option<(String, String, String, TableMaintenanceOp)>,
+
+    // Database User & Role Management State
+    user_mgmt_conn: String,
+    users_list: Vec<DbUserInfo>,
+    users_loading: bool,
+    users_error: Option<String>,
+    new_user_name: String,
+    new_user_host: String,
+    new_user_pass: String,
+    new_user_preset: UserPrivilegePreset,
+    pwd_change_target: Option<(String, String, String)>,
 }
 
 impl DataForgeApp {
@@ -722,6 +761,36 @@ impl DataForgeApp {
             testing_conn: false,
             test_result: None,
             pending_sql_preview: None,
+            transfer_tab_import: false,
+            transfer_src_conn: String::new(),
+            transfer_dst_conn: String::new(),
+            transfer_selected_tables: HashSet::new(),
+            transfer_filter: String::new(),
+            transfer_target_schema: String::new(),
+            transfer_prefix: String::new(),
+            transfer_suffix: String::new(),
+            transfer_create_missing: true,
+            transfer_include_indexes: true,
+            transfer_write_mode: TransferWriteMode::Append,
+            transfer_row_limit: 0,
+            transfer_running: false,
+            transfer_report: None,
+            import_file_path: String::new(),
+            import_target_conn: String::new(),
+            import_target_schema: String::new(),
+            import_target_table: String::new(),
+            import_replace: false,
+            import_create_missing: true,
+            pending_maintenance: None,
+            user_mgmt_conn: String::new(),
+            users_list: Vec::new(),
+            users_loading: false,
+            users_error: None,
+            new_user_name: String::new(),
+            new_user_host: "%".into(),
+            new_user_pass: String::new(),
+            new_user_preset: UserPrivilegePreset::ReadOnly,
+            pwd_change_target: None,
         };
 
         if let Some(p) = initial_conn {
@@ -1326,6 +1395,51 @@ impl DataForgeApp {
                         }
                     }
                 }
+                DbEvent::TransferFinished { report } => {
+                    self.transfer_running = false;
+                    let ok = report.errors.is_empty();
+                    self.status_toast = Some((
+                        if ok {
+                            format!(
+                                "Transfer complete: {} table(s), {} row(s), {} index(es) in {} ms.",
+                                report.tables_copied,
+                                report.rows_copied,
+                                report.indexes_created,
+                                report.elapsed_ms
+                            )
+                        } else {
+                            format!(
+                                "Transfer finished with {} error(s) ({} table(s) copied).",
+                                report.errors.len(),
+                                report.tables_copied
+                            )
+                        },
+                        !ok,
+                    ));
+                    self.transfer_report = Some(report);
+                }
+                DbEvent::MaintenanceFinished { ok, message } => {
+                    self.status_toast = Some((message, !ok));
+                }
+                DbEvent::UsersLoaded { conn_id, result } => {
+                    if self.user_mgmt_conn == conn_id || self.user_mgmt_conn.is_empty() {
+                        self.user_mgmt_conn = conn_id;
+                        self.users_loading = false;
+                        match result {
+                            Ok(list) => {
+                                self.users_list = list;
+                                self.users_error = None;
+                            }
+                            Err(e) => {
+                                self.users_list.clear();
+                                self.users_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                DbEvent::UserManaged { ok, message } => {
+                    self.status_toast = Some((message, !ok));
+                }
             }
         }
     }
@@ -1528,28 +1642,53 @@ impl DataForgeApp {
                         (MainScreenMode::ConnectionsHub, "DB", "Connections Hub"),
                         (MainScreenMode::Workbench, "SQL", "Workbench (Tables & SQL)"),
                         (MainScreenMode::ErDiagram, "ER", "Visual ER Diagram"),
+                        (
+                            MainScreenMode::DataTransfer,
+                            "COPY",
+                            "Data Copy / Sync & File Import",
+                        ),
+                        (
+                            MainScreenMode::UserManagement,
+                            "USR",
+                            "Database Users & Roles",
+                        ),
                     ];
                     for (mode, badge, tip) in nav_items {
                         let active = self.screen_mode == mode;
                         let btn = egui::Button::new(
                             RichText::new(badge)
                                 .monospace()
-                                .size(12.0)
+                                .size(11.0)
                                 .strong()
-                                .color(if active { Color32::WHITE } else { p.text_secondary }),
+                                .color(if active { Color32::WHITE } else { p.text_primary }),
                         )
-                        .fill(if active { p.accent_solid } else { p.card_bg })
+                        .fill(if active { p.accent_solid } else { p.btn_bg })
                         .stroke(Stroke::new(
-                            if active { 1.6_f32 } else { 1.0_f32 },
-                            if active { p.accent } else { p.card_border },
+                            if active { 1.6_f32 } else { 1.2_f32 },
+                            if active { p.accent } else { p.btn_border },
                         ))
                         .corner_radius(CornerRadius::same(8));
                         if ui
-                            .add_sized([42.0, 38.0], btn)
+                            .add_sized([44.0, 38.0], btn)
                             .on_hover_text(tip)
                             .clicked()
                         {
                             self.screen_mode = mode;
+                            if mode == MainScreenMode::UserManagement {
+                                let target_cid = self
+                                    .focused_conn_id
+                                    .clone()
+                                    .or_else(|| self.connected.keys().next().cloned())
+                                    .unwrap_or_default();
+                                if !target_cid.is_empty() {
+                                    self.user_mgmt_conn = target_cid.clone();
+                                    self.users_loading = true;
+                                    self.users_error = None;
+                                    let _ = self.cmd_tx.send(DbCommand::ListUsers {
+                                        conn_id: target_cid,
+                                    });
+                                }
+                            }
                         }
                         ui.add_space(6.0);
                     }
@@ -1627,6 +1766,8 @@ impl DataForgeApp {
         let mut open_new_sql_for: Option<String> = None;
         let mut open_table: Option<(String, String, String, TableBrowserSubTab)> = None;
         let mut open_er_for: Option<String> = None;
+        let mut copy_table_req: Option<(String, String, String)> = None;
+        let mut maint_req: Option<(String, String, String, TableMaintenanceOp)> = None;
         let mut open_new_conn = false;
 
         let active_table_key: Option<(String, String)> =
@@ -2256,6 +2397,58 @@ impl DataForgeApp {
                                                             ));
                                                             ui.close_menu();
                                                         }
+                                                        ui.separator();
+                                                        if ui.button("Copy / Transfer Table...").clicked() {
+                                                            copy_table_req = Some((
+                                                                cid.clone(),
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
+                                                        ui.separator();
+                                                        if ui.button("Clear Data (DELETE ALL)").clicked() {
+                                                            maint_req = Some((
+                                                                cid.clone(),
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
+                                                                TableMaintenanceOp::ClearData,
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui.button("Truncate Table").clicked() {
+                                                            maint_req = Some((
+                                                                cid.clone(),
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
+                                                                TableMaintenanceOp::Truncate,
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui.button("Reset Data & Auto-Increment").clicked() {
+                                                            maint_req = Some((
+                                                                cid.clone(),
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
+                                                                TableMaintenanceOp::ResetIdentity,
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui
+                                                            .button(
+                                                                RichText::new("Drop Table / Collection")
+                                                                    .color(p.danger),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            maint_req = Some((
+                                                                cid.clone(),
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
+                                                                TableMaintenanceOp::DropTable,
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
                                                     });
                                                 });
                                             }
@@ -2458,6 +2651,19 @@ impl DataForgeApp {
         if let Some(cid) = open_er_for {
             self.focused_conn_id = Some(cid);
             self.screen_mode = MainScreenMode::ErDiagram;
+        }
+        if let Some((cid, schema, table)) = copy_table_req {
+            self.transfer_tab_import = false;
+            self.transfer_src_conn = cid.clone();
+            if self.transfer_dst_conn.is_empty() {
+                self.transfer_dst_conn = cid;
+            }
+            self.transfer_selected_tables.clear();
+            self.transfer_selected_tables.insert((schema, table));
+            self.screen_mode = MainScreenMode::DataTransfer;
+        }
+        if let Some(req) = maint_req {
+            self.pending_maintenance = Some(req);
         }
     }
 
@@ -3075,6 +3281,61 @@ impl DataForgeApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.menu_button("Tools ▾", |ui| {
+                            if ui.button("Copy / Transfer Table...").clicked() {
+                                self.transfer_tab_import = false;
+                                self.transfer_src_conn = conn_id.clone();
+                                if self.transfer_dst_conn.is_empty() {
+                                    self.transfer_dst_conn = conn_id.clone();
+                                }
+                                self.transfer_selected_tables.clear();
+                                self.transfer_selected_tables
+                                    .insert((schema_name.clone(), table_name.clone()));
+                                self.screen_mode = MainScreenMode::DataTransfer;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Clear Data (DELETE ALL)").clicked() {
+                                self.pending_maintenance = Some((
+                                    conn_id.clone(),
+                                    schema_name.clone(),
+                                    table_name.clone(),
+                                    TableMaintenanceOp::ClearData,
+                                ));
+                                ui.close_menu();
+                            }
+                            if ui.button("Truncate Table").clicked() {
+                                self.pending_maintenance = Some((
+                                    conn_id.clone(),
+                                    schema_name.clone(),
+                                    table_name.clone(),
+                                    TableMaintenanceOp::Truncate,
+                                ));
+                                ui.close_menu();
+                            }
+                            if ui.button("Reset Data & Auto-Increment").clicked() {
+                                self.pending_maintenance = Some((
+                                    conn_id.clone(),
+                                    schema_name.clone(),
+                                    table_name.clone(),
+                                    TableMaintenanceOp::ResetIdentity,
+                                ));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(RichText::new("Drop Table / Collection").color(p.danger))
+                                .clicked()
+                            {
+                                self.pending_maintenance = Some((
+                                    conn_id.clone(),
+                                    schema_name.clone(),
+                                    table_name.clone(),
+                                    TableMaintenanceOp::DropTable,
+                                ));
+                                ui.close_menu();
+                            }
+                        });
                         if ui.button("Open SQL").clicked() {
                             open_in_sql = Some((
                                 format!("{}.sql", table_name),
@@ -5895,6 +6156,921 @@ impl DataForgeApp {
                 self.pending_sql_preview = None;
             }
         }
+
+        // 3. Table Maintenance Confirmation Modal (Clear Data / Truncate / Reset / Drop)
+        if let Some((cid, schema, table, op)) = self.pending_maintenance.clone() {
+            let mut confirm = false;
+            let mut cancel = false;
+            let engine = self
+                .connected
+                .get(&cid)
+                .map(|s| s.profile.engine)
+                .unwrap_or(EngineKind::Sqlite);
+            let conn_name = self
+                .connected
+                .get(&cid)
+                .map(|s| s.profile.name.clone())
+                .unwrap_or_else(|| cid.clone());
+            let preview_cmds = if engine.is_mongo_wire() {
+                match op {
+                    TableMaintenanceOp::DropTable => vec![format!("db.{}.drop()", table)],
+                    _ => vec![format!("db.{}.deleteMany({{}})", table)],
+                }
+            } else {
+                build_maintenance_sql(engine, &schema, &table, op)
+            };
+
+            egui::Window::new(format!("Confirm: {}", op.label()))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(500.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Target: {}  ->  {}",
+                            conn_name,
+                            if schema.is_empty() {
+                                table.clone()
+                            } else {
+                                format!("{}.{}", schema, table)
+                            }
+                        ))
+                        .strong()
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("The following statement(s) will execute immediately:")
+                            .size(12.0)
+                            .color(p.warning),
+                    );
+                    ui.add_space(6.0);
+                    card_frame(p).show(ui, |ui| {
+                        for stmt in &preview_cmds {
+                            ui.label(
+                                RichText::new(stmt)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(p.danger),
+                            );
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Execute").strong().color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(198, 40, 40))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+
+            if confirm {
+                let _ = self.cmd_tx.send(DbCommand::TableMaintenance {
+                    conn_id: cid,
+                    schema,
+                    table,
+                    op,
+                });
+                self.pending_maintenance = None;
+            } else if cancel {
+                self.pending_maintenance = None;
+            }
+        }
+
+        // 4. Change User Password Modal
+        if let Some((uname, host, mut new_pwd)) = self.pwd_change_target.clone() {
+            let mut apply = false;
+            let mut cancel = false;
+            egui::Window::new(format!("Change Password — {}", uname))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(380.0)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new("New Password:").color(p.text_secondary));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut new_pwd)
+                            .password(true)
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if accent_button(ui, p, "Update Password").clicked()
+                                && !new_pwd.is_empty()
+                            {
+                                apply = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+
+            if apply {
+                let _ = self.cmd_tx.send(DbCommand::ManageUser {
+                    conn_id: self.user_mgmt_conn.clone(),
+                    op: UserManageOp::ChangePassword {
+                        username: uname,
+                        host,
+                        new_password: new_pwd,
+                    },
+                });
+                self.pwd_change_target = None;
+            } else if cancel {
+                self.pwd_change_target = None;
+            } else {
+                self.pwd_change_target = Some((uname, host, new_pwd));
+            }
+        }
+    }
+
+    // ==================== 9. DATA TRANSFER / COPY / IMPORT SCREEN ====================
+
+    fn render_data_transfer_screen(&mut self, ui: &mut Ui, p: &StudioPalette) {
+        let active_conns: Vec<(String, EngineKind, String, String)> = self
+            .connected
+            .iter()
+            .map(|(cid, s)| {
+                (
+                    cid.clone(),
+                    s.profile.engine,
+                    s.profile.name.clone(),
+                    s.schema.database_name.clone(),
+                )
+            })
+            .collect();
+
+        if active_conns.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    ui.label(
+                        RichText::new("Connect to at least one database in the left panel to copy data or import files.")
+                            .size(14.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(36.0);
+                });
+            });
+            return;
+        }
+
+        if self.transfer_src_conn.is_empty() || !self.connected.contains_key(&self.transfer_src_conn) {
+            self.transfer_src_conn = active_conns[0].0.clone();
+        }
+        if self.transfer_dst_conn.is_empty() || !self.connected.contains_key(&self.transfer_dst_conn) {
+            self.transfer_dst_conn = active_conns
+                .get(1)
+                .map(|c| c.0.clone())
+                .unwrap_or_else(|| active_conns[0].0.clone());
+        }
+        if self.import_target_conn.is_empty() || !self.connected.contains_key(&self.import_target_conn) {
+            self.import_target_conn = active_conns[0].0.clone();
+        }
+
+        ScrollArea::vertical().show(ui, |ui| {
+            // Header + Mode Switcher
+            card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Data Transfer, Copy & Import Studio")
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.separator();
+                    let db_btn = egui::Button::new(
+                        RichText::new("DB-to-DB Copy / Sync")
+                            .strong()
+                            .color(if !self.transfer_tab_import {
+                                Color32::WHITE
+                            } else {
+                                p.text_primary
+                            }),
+                    )
+                    .fill(if !self.transfer_tab_import {
+                        p.accent_solid
+                    } else {
+                        p.btn_bg
+                    })
+                    .stroke(Stroke::new(1.2_f32, p.btn_border))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add(db_btn).clicked() {
+                        self.transfer_tab_import = false;
+                    }
+
+                    let imp_btn = egui::Button::new(
+                        RichText::new("Import CSV / JSON File")
+                            .strong()
+                            .color(if self.transfer_tab_import {
+                                Color32::WHITE
+                            } else {
+                                p.text_primary
+                            }),
+                    )
+                    .fill(if self.transfer_tab_import {
+                        p.accent_solid
+                    } else {
+                        p.btn_bg
+                    })
+                    .stroke(Stroke::new(1.2_f32, p.btn_border))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add(imp_btn).clicked() {
+                        self.transfer_tab_import = true;
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            if !self.transfer_tab_import {
+                // Two-column TablePlus Sync + DBeaver Data Transfer Layout
+                ui.columns(2, |cols| {
+                    // LEFT: SOURCE CONNECTION & TABLE/COLLECTION CHECKLIST
+                    card_frame(p).show(&mut cols[0], |ui| {
+                        ui.label(
+                            RichText::new("From (Source Database)")
+                                .size(13.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(6.0);
+
+                        let src_label = active_conns
+                            .iter()
+                            .find(|(id, _, _, _)| id == &self.transfer_src_conn)
+                            .map(|(_, e, n, db)| format!("[{}] {} ({})", e.short_badge(), n, db))
+                            .unwrap_or_default();
+                        let prev_src = self.transfer_src_conn.clone();
+                        egui::ComboBox::from_id_salt("xfer_src_conn")
+                            .width(ui.available_width())
+                            .selected_text(src_label)
+                            .show_ui(ui, |ui| {
+                                for (cid, eng, name, db) in &active_conns {
+                                    ui.selectable_value(
+                                        &mut self.transfer_src_conn,
+                                        cid.clone(),
+                                        format!("[{}] {} ({})", eng.short_badge(), name, db),
+                                    );
+                                }
+                            });
+                        if self.transfer_src_conn != prev_src {
+                            self.transfer_selected_tables.clear();
+                        }
+
+                        ui.add_space(8.0);
+                        let src_tables: Vec<(String, String, Option<i64>, usize)> = self
+                            .connected
+                            .get(&self.transfer_src_conn)
+                            .map(|s| {
+                                s.schema
+                                    .tables
+                                    .iter()
+                                    .map(|t| {
+                                        let ix_n = s
+                                            .schema
+                                            .indexes
+                                            .iter()
+                                            .filter(|ix| ix.table_name.eq_ignore_ascii_case(&t.name))
+                                            .count();
+                                        (t.schema.clone(), t.name.clone(), t.row_count_estimate, ix_n)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.transfer_filter)
+                                    .hint_text("Filter tables / collections...")
+                                    .desired_width(175.0),
+                            );
+                            if ui.small_button("Select All").clicked() {
+                                for (sch, tbl, _, _) in &src_tables {
+                                    self.transfer_selected_tables
+                                        .insert((sch.clone(), tbl.clone()));
+                                }
+                            }
+                            if ui.small_button("None").clicked() {
+                                self.transfer_selected_tables.clear();
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        let fq = self.transfer_filter.trim().to_lowercase();
+                        ScrollArea::vertical()
+                            .id_salt("xfer_src_tbl_list")
+                            .max_height(275.0)
+                            .show(ui, |ui| {
+                                for (sch, tbl, rows_est, ix_n) in &src_tables {
+                                    if !fq.is_empty() && !tbl.to_lowercase().contains(&fq) {
+                                        continue;
+                                    }
+                                    let key = (sch.clone(), tbl.clone());
+                                    let mut checked = self.transfer_selected_tables.contains(&key);
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut checked, tbl).changed() {
+                                            if checked {
+                                                self.transfer_selected_tables.insert(key);
+                                            } else {
+                                                self.transfer_selected_tables.remove(&key);
+                                            }
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} rows · {} idx",
+                                                    rows_est.unwrap_or(0),
+                                                    ix_n
+                                                ))
+                                                .size(10.5)
+                                                .color(p.text_muted),
+                                            );
+                                        });
+                                    });
+                                }
+                            });
+                    });
+
+                    // RIGHT: TARGET CONNECTION & COPY OPTIONS
+                    card_frame(p).show(&mut cols[1], |ui| {
+                        ui.label(
+                            RichText::new("To (Target Database — Same or Different Connection)")
+                                .size(13.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(6.0);
+
+                        let dst_label = active_conns
+                            .iter()
+                            .find(|(id, _, _, _)| id == &self.transfer_dst_conn)
+                            .map(|(_, e, n, db)| format!("[{}] {} ({})", e.short_badge(), n, db))
+                            .unwrap_or_default();
+                        egui::ComboBox::from_id_salt("xfer_dst_conn")
+                            .width(ui.available_width())
+                            .selected_text(dst_label)
+                            .show_ui(ui, |ui| {
+                                for (cid, eng, name, db) in &active_conns {
+                                    ui.selectable_value(
+                                        &mut self.transfer_dst_conn,
+                                        cid.clone(),
+                                        format!("[{}] {} ({})", eng.short_badge(), name, db),
+                                    );
+                                }
+                            });
+
+                        let same_conn = self.transfer_src_conn == self.transfer_dst_conn;
+                        if same_conn {
+                            ui.add_space(4.0);
+                            pill_badge(
+                                ui,
+                                "Intra-DB Clone Mode: Add a prefix/suffix (e.g. _copy) to clone within same DB",
+                                p.accent_soft,
+                                p.accent,
+                            );
+                        }
+
+                        ui.add_space(8.0);
+                        egui::Grid::new("xfer_opts_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 7.0])
+                            .show(ui, |ui| {
+                                ui.label("Target Schema (optional):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.transfer_target_schema)
+                                        .hint_text("e.g. public, dbo, or leave blank")
+                                        .desired_width(210.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("Target Name Prefix / Suffix:");
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.transfer_prefix)
+                                            .hint_text("prefix_")
+                                            .desired_width(95.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.transfer_suffix)
+                                            .hint_text("_copy")
+                                            .desired_width(95.0),
+                                    );
+                                });
+                                ui.end_row();
+
+                                ui.label("Write Mode:");
+                                egui::ComboBox::from_id_salt("xfer_write_mode")
+                                    .width(235.0)
+                                    .selected_text(self.transfer_write_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for m in [
+                                            TransferWriteMode::Append,
+                                            TransferWriteMode::TruncateAndReplace,
+                                            TransferWriteMode::DropAndRecreate,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.transfer_write_mode,
+                                                m,
+                                                m.label(),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Row Limit / Table:");
+                                egui::ComboBox::from_id_salt("xfer_limit")
+                                    .width(120.0)
+                                    .selected_text(if self.transfer_row_limit == 0 {
+                                        "All Rows".into()
+                                    } else {
+                                        format!("{} rows", self.transfer_row_limit)
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for n in [0usize, 100, 1000, 10000] {
+                                            ui.selectable_value(
+                                                &mut self.transfer_row_limit,
+                                                n,
+                                                if n == 0 {
+                                                    "All Rows".into()
+                                                } else {
+                                                    format!("{} rows", n)
+                                                },
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                            });
+
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.transfer_create_missing,
+                            "Create target table automatically if missing",
+                        );
+                        ui.checkbox(
+                            &mut self.transfer_include_indexes,
+                            "Copy indexes (include secondary & unique indexes)",
+                        );
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let sel_n = self.transfer_selected_tables.len();
+                            if self.transfer_running {
+                                ui.spinner();
+                                ui.label(RichText::new("Transferring data...").color(p.accent));
+                            } else if accent_button(
+                                ui,
+                                p,
+                                &format!("Start Copy ({} table(s))", sel_n),
+                            )
+                            .clicked()
+                                && sel_n > 0
+                            {
+                                let tables: Vec<(String, String)> =
+                                    self.transfer_selected_tables.iter().cloned().collect();
+                                self.transfer_running = true;
+                                self.transfer_report = None;
+                                let _ = self.cmd_tx.send(DbCommand::TransferData {
+                                    spec: DataTransferSpec {
+                                        source_conn_id: self.transfer_src_conn.clone(),
+                                        target_conn_id: self.transfer_dst_conn.clone(),
+                                        tables,
+                                        target_schema: self.transfer_target_schema.clone(),
+                                        target_prefix: self.transfer_prefix.clone(),
+                                        target_suffix: self.transfer_suffix.clone(),
+                                        create_if_missing: self.transfer_create_missing,
+                                        include_indexes: self.transfer_include_indexes,
+                                        write_mode: self.transfer_write_mode,
+                                        row_limit_per_table: self.transfer_row_limit,
+                                    },
+                                });
+                            }
+                        });
+                    });
+                });
+            } else {
+                // CSV / JSON FILE IMPORT & IMPORT-AND-REPLACE
+                card_frame(p).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Import CSV or JSON File into Any Database Table / Collection")
+                            .size(14.0)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
+                    egui::Grid::new("file_import_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Source File (CSV / JSON):");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.import_file_path)
+                                        .desired_width(360.0),
+                                );
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(f) = rfd::FileDialog::new()
+                                        .add_filter("CSV or JSON", &["csv", "json", "ndjson"])
+                                        .pick_file()
+                                    {
+                                        if self.import_target_table.is_empty() {
+                                            if let Some(stem) = f.file_stem().and_then(|s| s.to_str())
+                                            {
+                                                self.import_target_table = stem.to_string();
+                                            }
+                                        }
+                                        self.import_file_path = f.to_string_lossy().to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Target Connection:");
+                            let tlbl = active_conns
+                                .iter()
+                                .find(|(id, _, _, _)| id == &self.import_target_conn)
+                                .map(|(_, e, n, db)| format!("[{}] {} ({})", e.short_badge(), n, db))
+                                .unwrap_or_default();
+                            egui::ComboBox::from_id_salt("imp_target_conn")
+                                .width(360.0)
+                                .selected_text(tlbl)
+                                .show_ui(ui, |ui| {
+                                    for (cid, eng, name, db) in &active_conns {
+                                        ui.selectable_value(
+                                            &mut self.import_target_conn,
+                                            cid.clone(),
+                                            format!("[{}] {} ({})", eng.short_badge(), name, db),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Target Schema (optional):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.import_target_schema)
+                                    .hint_text("e.g. public or leave blank")
+                                    .desired_width(240.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Target Table / Collection:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.import_target_table)
+                                    .hint_text("imported_data")
+                                    .desired_width(240.0),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut self.import_create_missing,
+                        "Create target table if it does not exist",
+                    );
+                    ui.checkbox(
+                        &mut self.import_replace,
+                        "Import & Replace (clear/delete existing target rows before importing)",
+                    );
+                    ui.add_space(10.0);
+
+                    if self.transfer_running {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Importing file...");
+                        });
+                    } else if accent_button(ui, p, "Start File Import").clicked()
+                        && !self.import_file_path.trim().is_empty()
+                        && !self.import_target_table.trim().is_empty()
+                    {
+                        let is_json = self.import_file_path.to_lowercase().ends_with(".json")
+                            || self.import_file_path.to_lowercase().ends_with(".ndjson");
+                        self.transfer_running = true;
+                        self.transfer_report = None;
+                        let _ = self.cmd_tx.send(DbCommand::ImportFile {
+                            spec: FileImportSpec {
+                                target_conn_id: self.import_target_conn.clone(),
+                                target_schema: self.import_target_schema.clone(),
+                                target_table: self.import_target_table.trim().to_string(),
+                                file_path: self.import_file_path.trim().to_string(),
+                                is_json,
+                                replace_existing: self.import_replace,
+                                create_if_missing: self.import_create_missing,
+                            },
+                        });
+                    }
+                });
+            }
+
+            // Transfer Result Log
+            if let Some(rep) = &self.transfer_report {
+                ui.add_space(10.0);
+                card_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Transfer Report — {} table(s) · {} row(s) · {} index(es) · {} ms",
+                                rep.tables_copied,
+                                rep.rows_copied,
+                                rep.indexes_created,
+                                rep.elapsed_ms
+                            ))
+                            .strong()
+                            .color(if rep.errors.is_empty() {
+                                p.success
+                            } else {
+                                p.warning
+                            }),
+                        );
+                    });
+                    ui.separator();
+                    for line in &rep.logs {
+                        ui.label(
+                            RichText::new(format!("✓ {}", line))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.success),
+                        );
+                    }
+                    for err in &rep.errors {
+                        ui.label(
+                            RichText::new(format!("✗ {}", err))
+                                .monospace()
+                                .size(11.5)
+                                .color(p.danger),
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    // ==================== 10. DATABASE USER & ROLE MANAGEMENT SCREEN ====================
+
+    fn render_user_management_screen(&mut self, ui: &mut Ui, p: &StudioPalette) {
+        let active_conns: Vec<(String, EngineKind, String)> = self
+            .connected
+            .iter()
+            .map(|(cid, s)| (cid.clone(), s.profile.engine, s.profile.name.clone()))
+            .collect();
+
+        if active_conns.is_empty() {
+            card_frame(p).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    ui.label(
+                        RichText::new("Connect to PostgreSQL, MySQL/MariaDB, SQL Server, or MongoDB to manage users & roles.")
+                            .size(14.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(36.0);
+                });
+            });
+            return;
+        }
+
+        if self.user_mgmt_conn.is_empty() || !self.connected.contains_key(&self.user_mgmt_conn) {
+            self.user_mgmt_conn = active_conns[0].0.clone();
+            self.users_loading = true;
+            let _ = self.cmd_tx.send(DbCommand::ListUsers {
+                conn_id: self.user_mgmt_conn.clone(),
+            });
+        }
+
+        let cur_engine = self
+            .connected
+            .get(&self.user_mgmt_conn)
+            .map(|s| s.profile.engine)
+            .unwrap_or(EngineKind::Postgres);
+
+        ScrollArea::vertical().show(ui, |ui| {
+            // Header & Connection Picker
+            card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui_engine_icon(ui, EngineIconKind::from(cur_engine), 20.0, true);
+                    ui.label(
+                        RichText::new("Database Users & Roles Manager")
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.separator();
+                    let prev_cid = self.user_mgmt_conn.clone();
+                    let cur_lbl = active_conns
+                        .iter()
+                        .find(|(id, _, _)| id == &self.user_mgmt_conn)
+                        .map(|(_, e, n)| format!("[{}] {}", e.short_badge(), n))
+                        .unwrap_or_default();
+                    egui::ComboBox::from_id_salt("usr_mgmt_conn")
+                        .width(240.0)
+                        .selected_text(cur_lbl)
+                        .show_ui(ui, |ui| {
+                            for (cid, eng, name) in &active_conns {
+                                ui.selectable_value(
+                                    &mut self.user_mgmt_conn,
+                                    cid.clone(),
+                                    format!("[{}] {}", eng.short_badge(), name),
+                                );
+                            }
+                        });
+                    if self.user_mgmt_conn != prev_cid || ui.button("↻ Refresh Users").clicked() {
+                        self.users_loading = true;
+                        self.users_error = None;
+                        let _ = self.cmd_tx.send(DbCommand::ListUsers {
+                            conn_id: self.user_mgmt_conn.clone(),
+                        });
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Create New User / Role Card
+            card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.label(
+                    RichText::new("+ Create New User / Role")
+                        .size(13.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("User:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_user_name)
+                            .hint_text("analyst_ro")
+                            .desired_width(130.0),
+                    );
+                    if cur_engine.is_mysql_wire() {
+                        ui.label("Host:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_user_host)
+                                .hint_text("%")
+                                .desired_width(75.0),
+                        );
+                    }
+                    ui.label("Password:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_user_pass)
+                            .password(true)
+                            .hint_text("StrongPass123!")
+                            .desired_width(140.0),
+                    );
+                    ui.label("Role:");
+                    egui::ComboBox::from_id_salt("new_usr_preset")
+                        .width(210.0)
+                        .selected_text(self.new_user_preset.label())
+                        .show_ui(ui, |ui| {
+                            for pr in UserPrivilegePreset::all() {
+                                ui.selectable_value(&mut self.new_user_preset, pr, pr.label());
+                            }
+                        });
+                    if accent_button(ui, p, "Create User").clicked()
+                        && !self.new_user_name.trim().is_empty()
+                        && !self.new_user_pass.is_empty()
+                    {
+                        let _ = self.cmd_tx.send(DbCommand::ManageUser {
+                            conn_id: self.user_mgmt_conn.clone(),
+                            op: UserManageOp::CreateUser {
+                                username: self.new_user_name.trim().to_string(),
+                                host: self.new_user_host.trim().to_string(),
+                                password: self.new_user_pass.clone(),
+                                preset: self.new_user_preset,
+                            },
+                        });
+                        self.new_user_name.clear();
+                        self.new_user_pass.clear();
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Users Table
+            card_frame(p).inner_margin(Margin::same(8)).show(ui, |ui| {
+                if self.users_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading users & roles...");
+                    });
+                    return;
+                }
+                if let Some(err) = &self.users_error {
+                    ui.label(RichText::new(err).color(p.danger));
+                    return;
+                }
+                if self.users_list.is_empty() {
+                    ui.label(RichText::new("No database users returned.").color(p.text_muted));
+                    return;
+                }
+
+                let mut manage_op: Option<UserManageOp> = None;
+                let mut open_pwd: Option<(String, String)> = None;
+
+                egui::Grid::new("db_users_grid")
+                    .striped(true)
+                    .spacing([14.0, 7.0])
+                    .show(ui, |ui| {
+                        for h in ["Username", "Host / Scope", "Status", "Privileges / Roles", "Auth", "Actions"] {
+                            ui.label(RichText::new(h).strong().size(11.5).color(p.text_muted));
+                        }
+                        ui.end_row();
+
+                        for u in &self.users_list {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&u.username)
+                                        .monospace()
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                if u.is_superuser {
+                                    pill_badge(ui, "ADMIN", p.warning_soft, p.gold);
+                                }
+                            });
+                            ui.label(
+                                RichText::new(&u.host)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                            );
+                            if u.locked || !u.can_login {
+                                pill_badge(ui, "NO LOGIN", p.danger_soft, p.danger);
+                            } else {
+                                pill_badge(ui, "ACTIVE", p.success_soft, p.success);
+                            }
+                            ui.label(
+                                RichText::new(&u.roles)
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            );
+                            ui.label(
+                                RichText::new(&u.auth_plugin)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.menu_button("Grant ▾", |ui| {
+                                    for pr in UserPrivilegePreset::all() {
+                                        if ui.button(pr.label()).clicked() {
+                                            manage_op = Some(UserManageOp::GrantPreset {
+                                                username: u.username.clone(),
+                                                host: u.host.clone(),
+                                                preset: pr,
+                                            });
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                if ui.small_button("Password").clicked() {
+                                    open_pwd = Some((u.username.clone(), u.host.clone()));
+                                }
+                                if ui.small_button("Revoke").clicked() {
+                                    manage_op = Some(UserManageOp::RevokeAll {
+                                        username: u.username.clone(),
+                                        host: u.host.clone(),
+                                    });
+                                }
+                                if ui
+                                    .small_button(RichText::new("Drop").color(p.danger))
+                                    .clicked()
+                                {
+                                    manage_op = Some(UserManageOp::DropUser {
+                                        username: u.username.clone(),
+                                        host: u.host.clone(),
+                                    });
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+
+                if let Some(op) = manage_op {
+                    let _ = self.cmd_tx.send(DbCommand::ManageUser {
+                        conn_id: self.user_mgmt_conn.clone(),
+                        op,
+                    });
+                }
+                if let Some((uname, host)) = open_pwd {
+                    self.pwd_change_target = Some((uname, host, String::new()));
+                }
+            });
+        });
     }
 
     fn upsert_editing_profile(&mut self) {
@@ -5977,6 +7153,12 @@ impl eframe::App for DataForgeApp {
                             });
                         });
                     }
+                }
+                MainScreenMode::DataTransfer => {
+                    self.render_data_transfer_screen(ui, &palette);
+                }
+                MainScreenMode::UserManagement => {
+                    self.render_user_management_screen(ui, &palette);
                 }
             });
 

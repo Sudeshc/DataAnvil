@@ -808,6 +808,142 @@ pub enum MainScreenMode {
     ConnectionsHub,
     Workbench,
     ErDiagram,
+    DataTransfer,
+    UserManagement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferWriteMode {
+    Append,
+    TruncateAndReplace,
+    DropAndRecreate,
+}
+
+impl TransferWriteMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Append => "Append rows (keep existing)",
+            Self::TruncateAndReplace => "Clear / Truncate target first (Replace data)",
+            Self::DropAndRecreate => "Drop & Recreate target table",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DataTransferSpec {
+    pub source_conn_id: String,
+    pub target_conn_id: String,
+    /// List of `(source_schema, source_table)` items to copy.
+    pub tables: Vec<(String, String)>,
+    pub target_schema: String,
+    pub target_prefix: String,
+    pub target_suffix: String,
+    pub create_if_missing: bool,
+    pub include_indexes: bool,
+    pub write_mode: TransferWriteMode,
+    pub row_limit_per_table: usize, // 0 = all rows
+}
+
+#[derive(Debug, Clone)]
+pub struct FileImportSpec {
+    pub target_conn_id: String,
+    pub target_schema: String,
+    pub target_table: String,
+    pub file_path: String,
+    pub is_json: bool,
+    pub replace_existing: bool,
+    pub create_if_missing: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TransferReport {
+    pub tables_copied: usize,
+    pub rows_copied: usize,
+    pub indexes_created: usize,
+    pub elapsed_ms: u64,
+    pub logs: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableMaintenanceOp {
+    ClearData,
+    Truncate,
+    ResetIdentity,
+    DropTable,
+}
+
+impl TableMaintenanceOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClearData => "Clear Data (DELETE ALL)",
+            Self::Truncate => "Truncate Table",
+            Self::ResetIdentity => "Reset Data & Auto-Increment / Sequence",
+            Self::DropTable => "Drop Table / Collection",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DbUserInfo {
+    pub username: String,
+    pub host: String,
+    pub is_superuser: bool,
+    pub can_login: bool,
+    pub locked: bool,
+    pub roles: String,
+    pub auth_plugin: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserPrivilegePreset {
+    ReadOnly,
+    ReadWrite,
+    DbAdmin,
+    Superuser,
+}
+
+impl UserPrivilegePreset {
+    pub fn all() -> [Self; 4] {
+        [Self::ReadOnly, Self::ReadWrite, Self::DbAdmin, Self::Superuser]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read-Only (SELECT)",
+            Self::ReadWrite => "Read / Write (SELECT, INSERT, UPDATE, DELETE)",
+            Self::DbAdmin => "Database Admin (ALL on DB)",
+            Self::Superuser => "Superuser / Full Server Admin",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum UserManageOp {
+    CreateUser {
+        username: String,
+        host: String,
+        password: String,
+        preset: UserPrivilegePreset,
+    },
+    ChangePassword {
+        username: String,
+        host: String,
+        new_password: String,
+    },
+    GrantPreset {
+        username: String,
+        host: String,
+        preset: UserPrivilegePreset,
+    },
+    RevokeAll {
+        username: String,
+        host: String,
+    },
+    DropUser {
+        username: String,
+        host: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

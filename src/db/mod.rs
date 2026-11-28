@@ -14,9 +14,15 @@ pub mod postgres;
 pub mod redis;
 pub mod sql_to_nosql;
 pub mod sqlite;
+pub mod transfer;
+pub mod users;
 
 use crate::connections::{open_ssh_tunnel, ActiveSshTunnel};
-use crate::models::{ConnectionProfile, EngineKind, QueryResult, SchemaGraph};
+use crate::models::{
+    CellValue, ColumnMeta, ConnectionProfile, DataTransferSpec, DbUserInfo, EngineKind,
+    FileImportSpec, QueryResult, SchemaGraph, TableMaintenanceOp, TransferReport,
+    TransferWriteMode, UserManageOp, UserPrivilegePreset,
+};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -58,6 +64,25 @@ pub enum DbCommand {
         statements: Vec<String>,
         refresh_sql: Option<String>,
     },
+    TransferData {
+        spec: DataTransferSpec,
+    },
+    ImportFile {
+        spec: FileImportSpec,
+    },
+    TableMaintenance {
+        conn_id: String,
+        schema: String,
+        table: String,
+        op: TableMaintenanceOp,
+    },
+    ListUsers {
+        conn_id: String,
+    },
+    ManageUser {
+        conn_id: String,
+        op: UserManageOp,
+    },
 }
 
 /// Events emitted from the multi-connection database worker back to the UI thread.
@@ -96,6 +121,21 @@ pub enum DbEvent {
         tab_id: u64,
         count: usize,
         error: Option<String>,
+    },
+    TransferFinished {
+        report: TransferReport,
+    },
+    MaintenanceFinished {
+        ok: bool,
+        message: String,
+    },
+    UsersLoaded {
+        conn_id: String,
+        result: Result<Vec<DbUserInfo>, String>,
+    },
+    UserManaged {
+        ok: bool,
+        message: String,
     },
 }
 
@@ -377,11 +417,695 @@ pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEve
                     });
                     ctx.request_repaint();
                 }
+
+                DbCommand::TransferData { spec } => {
+                    let target_id = spec.target_conn_id.clone();
+                    let report = rt.block_on(execute_data_transfer(&mut sessions, &spec));
+                    if let Some(target_sess) = sessions.get_mut(&target_id) {
+                        if let Ok(schema) = rt.block_on(introspect_session(target_sess)) {
+                            let _ = evt_tx.send(DbEvent::SchemaRefreshed {
+                                conn_id: target_id.clone(),
+                                schema,
+                            });
+                        }
+                    }
+                    let _ = evt_tx.send(DbEvent::TransferFinished { report });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::ImportFile { spec } => {
+                    let target_id = spec.target_conn_id.clone();
+                    let report = rt.block_on(execute_file_import(&mut sessions, &spec));
+                    if let Some(target_sess) = sessions.get_mut(&target_id) {
+                        if let Ok(schema) = rt.block_on(introspect_session(target_sess)) {
+                            let _ = evt_tx.send(DbEvent::SchemaRefreshed {
+                                conn_id: target_id.clone(),
+                                schema,
+                            });
+                        }
+                    }
+                    let _ = evt_tx.send(DbEvent::TransferFinished { report });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::TableMaintenance {
+                    conn_id,
+                    schema,
+                    table,
+                    op,
+                } => {
+                    let res = match sessions.get_mut(&conn_id) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(execute_table_maintenance(sess, &schema, &table, op)),
+                    };
+                    if res.is_ok() {
+                        if let Some(sess) = sessions.get_mut(&conn_id) {
+                            if let Ok(new_schema) = rt.block_on(introspect_session(sess)) {
+                                let _ = evt_tx.send(DbEvent::SchemaRefreshed {
+                                    conn_id: conn_id.clone(),
+                                    schema: new_schema,
+                                });
+                            }
+                        }
+                    }
+                    let (ok, message) = match res {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    };
+                    let _ = evt_tx.send(DbEvent::MaintenanceFinished { ok, message });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::ListUsers { conn_id } => {
+                    let result = match sessions.get_mut(&conn_id) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(list_users_on_session(sess)),
+                    };
+                    let _ = evt_tx.send(DbEvent::UsersLoaded { conn_id, result });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::ManageUser { conn_id, op } => {
+                    let res = match sessions.get_mut(&conn_id) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(manage_user_on_session(sess, &op)),
+                    };
+                    let (ok, message) = match res {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    };
+                    let _ = evt_tx.send(DbEvent::UserManaged { ok, message });
+                    if ok {
+                        if let Some(sess) = sessions.get_mut(&conn_id) {
+                            let refreshed = rt.block_on(list_users_on_session(sess));
+                            let _ = evt_tx.send(DbEvent::UsersLoaded {
+                                conn_id,
+                                result: refreshed,
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
             }
         }
     });
 
     (cmd_tx, evt_rx)
+}
+
+async fn execute_table_maintenance(
+    sess: &mut LiveSession,
+    schema: &str,
+    table: &str,
+    op: TableMaintenanceOp,
+) -> Result<String, String> {
+    if sess.profile.read_only {
+        return Err("Blocked by Read-Only Guard: disable Read-Only mode first.".into());
+    }
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let db = sess.profile.database.clone();
+        match op {
+            TableMaintenanceOp::ClearData
+            | TableMaintenanceOp::Truncate
+            | TableMaintenanceOp::ResetIdentity => {
+                let _ = client.run_command(
+                    &db,
+                    serde_json::json!({
+                        "delete": table,
+                        "deletes": [{ "q": {}, "limit": 0 }]
+                    }),
+                )?;
+                return Ok(format!("Cleared all documents from `{}.{}`.", db, table));
+            }
+            TableMaintenanceOp::DropTable => {
+                let _ = client.run_command(&db, serde_json::json!({ "drop": table }))?;
+                return Ok(format!("Dropped MongoDB collection `{}.{}`.", db, table));
+            }
+        }
+    }
+    let stmts = transfer::build_maintenance_sql(sess.profile.engine, schema, table, op);
+    for stmt in &stmts {
+        run_query_on_session(sess, stmt).await?;
+    }
+    Ok(format!("Completed `{}` on `{}`.", op.label(), table))
+}
+
+async fn execute_data_transfer(
+    sessions: &mut HashMap<String, LiveSession>,
+    spec: &DataTransferSpec,
+) -> TransferReport {
+    let started = Instant::now();
+    let mut report = TransferReport::default();
+
+    if !sessions.contains_key(&spec.source_conn_id) {
+        report.errors.push("Source connection is not active.".into());
+        return report;
+    }
+    if !sessions.contains_key(&spec.target_conn_id) {
+        report.errors.push("Target connection is not active.".into());
+        return report;
+    }
+    if sessions
+        .get(&spec.target_conn_id)
+        .is_some_and(|s| s.profile.read_only)
+    {
+        report
+            .errors
+            .push("Blocked by Read-Only Guard on target connection.".into());
+        return report;
+    }
+
+    // 1. Introspect source schema & read all selected tables first (supports same-connection copies cleanly!)
+    let (src_engine, src_schema) = {
+        let src = sessions.get_mut(&spec.source_conn_id).unwrap();
+        let eng = src.profile.engine;
+        let sch = match introspect_session(src).await {
+            Ok(s) => s,
+            Err(e) => {
+                report.errors.push(format!("Source introspect failed: {}", e));
+                return report;
+            }
+        };
+        (eng, sch)
+    };
+
+    struct StagedTable {
+        src_table: String,
+        target_table: String,
+        columns: Vec<ColumnMeta>,
+        indexes: Vec<crate::models::IndexMeta>,
+        col_names: Vec<String>,
+        rows: Vec<Vec<CellValue>>,
+    }
+
+    let mut staged = Vec::new();
+    for (s_schema, s_table) in &spec.tables {
+        let qual = transfer::qualify_table(src_engine, s_schema, s_table);
+        let select_sql = if spec.row_limit_per_table == 0 {
+            format!("SELECT * FROM {};", qual)
+        } else if src_engine.is_tds_wire() {
+            format!("SELECT TOP {} * FROM {};", spec.row_limit_per_table, qual)
+        } else {
+            format!("SELECT * FROM {} LIMIT {};", qual, spec.row_limit_per_table)
+        };
+
+        let qres = {
+            let src = sessions.get_mut(&spec.source_conn_id).unwrap();
+            run_query_on_session(src, &select_sql).await
+        };
+        match qres {
+            Ok(res) => {
+                let meta_cols = src_schema
+                    .tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(s_table))
+                    .map(|t| t.columns.clone())
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| {
+                        res.columns
+                            .iter()
+                            .map(|cn| ColumnMeta {
+                                name: cn.clone(),
+                                data_type: "TEXT".into(),
+                                nullable: true,
+                                is_primary_key: false,
+                                is_foreign_key: false,
+                                default_value: None,
+                            })
+                            .collect()
+                    });
+                let idxs: Vec<_> = src_schema
+                    .indexes
+                    .iter()
+                    .filter(|ix| ix.table_name.eq_ignore_ascii_case(s_table))
+                    .cloned()
+                    .collect();
+                let target_table = format!(
+                    "{}{}{}",
+                    spec.target_prefix.trim(),
+                    s_table,
+                    spec.target_suffix.trim()
+                );
+                staged.push(StagedTable {
+                    src_table: s_table.clone(),
+                    target_table,
+                    columns: meta_cols,
+                    indexes: idxs,
+                    col_names: res.columns,
+                    rows: res.rows,
+                });
+            }
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("Failed reading `{}`: {}", s_table, e));
+            }
+        }
+    }
+
+    // 2. Write each staged table into target session
+    let target = sessions.get_mut(&spec.target_conn_id).unwrap();
+    let target_engine = target.profile.engine;
+    let target_schema = spec.target_schema.trim().to_string();
+
+    for tbl in staged {
+        let mut t_err: Option<String> = None;
+
+        // Target is MongoDB / DocumentDB
+        if let ActiveBackend::Mongo(client) = &mut target.backend {
+            let db = target.profile.database.clone();
+            if matches!(
+                spec.write_mode,
+                TransferWriteMode::DropAndRecreate | TransferWriteMode::TruncateAndReplace
+            ) {
+                let _ = client.run_command(
+                    &db,
+                    serde_json::json!({
+                        "delete": tbl.target_table,
+                        "deletes": [{ "q": {}, "limit": 0 }]
+                    }),
+                );
+            }
+            if !tbl.rows.is_empty() {
+                let docs: Vec<serde_json::Value> = tbl
+                    .rows
+                    .iter()
+                    .map(|r| crate::doc_viewer::row_to_json_document(&tbl.col_names, r))
+                    .collect();
+                for chunk in docs.chunks(100) {
+                    if let Err(e) = client.run_command(
+                        &db,
+                        serde_json::json!({
+                            "insert": tbl.target_table,
+                            "documents": chunk
+                        }),
+                    ) {
+                        t_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if spec.include_indexes && t_err.is_none() {
+                for ix in &tbl.indexes {
+                    if ix.is_primary || ix.columns.is_empty() {
+                        continue;
+                    }
+                    let mut key_map = serde_json::Map::new();
+                    for c in &ix.columns {
+                        key_map.insert(c.clone(), serde_json::Value::Number(1.into()));
+                    }
+                    if client
+                        .run_command(
+                            &db,
+                            serde_json::json!({
+                                "createIndexes": tbl.target_table,
+                                "indexes": [{
+                                    "key": serde_json::Value::Object(key_map),
+                                    "name": ix.name,
+                                    "unique": ix.is_unique
+                                }]
+                            }),
+                        )
+                        .is_ok()
+                    {
+                        report.indexes_created += 1;
+                    }
+                }
+            }
+        } else {
+            // SQL Target Engine (PostgreSQL, MySQL, MariaDB, MSSQL, SQLite, ClickHouse, etc.)
+            if spec.write_mode == TransferWriteMode::DropAndRecreate {
+                for stmt in transfer::build_maintenance_sql(
+                    target_engine,
+                    &target_schema,
+                    &tbl.target_table,
+                    TableMaintenanceOp::DropTable,
+                ) {
+                    let _ = run_query_on_session(target, &stmt).await;
+                }
+            }
+
+            if spec.create_if_missing || spec.write_mode == TransferWriteMode::DropAndRecreate {
+                let ddl = transfer::build_create_table_sql(
+                    target_engine,
+                    &target_schema,
+                    &tbl.target_table,
+                    &tbl.columns,
+                );
+                if let Err(e) = run_query_on_session(target, &ddl).await {
+                    t_err = Some(format!("Create table failed: {}", e));
+                }
+            }
+
+            if t_err.is_none() && spec.write_mode == TransferWriteMode::TruncateAndReplace {
+                for stmt in transfer::build_maintenance_sql(
+                    target_engine,
+                    &target_schema,
+                    &tbl.target_table,
+                    TableMaintenanceOp::ClearData,
+                ) {
+                    if let Err(e) = run_query_on_session(target, &stmt).await {
+                        t_err = Some(format!("Clear target failed: {}", e));
+                        break;
+                    }
+                }
+            }
+
+            if t_err.is_none() && !tbl.rows.is_empty() && !tbl.col_names.is_empty() {
+                let qual = transfer::qualify_table(target_engine, &target_schema, &tbl.target_table);
+                let col_list = tbl
+                    .col_names
+                    .iter()
+                    .map(|c| target_engine.quote_ident(c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                for chunk in tbl.rows.chunks(50) {
+                    let tuples: Vec<String> = chunk
+                        .iter()
+                        .map(|row| {
+                            let vals = row
+                                .iter()
+                                .map(|c| transfer::format_cell_sql_literal(c, target_engine))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("({})", vals)
+                        })
+                        .collect();
+                    let insert_sql = format!(
+                        "INSERT INTO {} ({}) VALUES {};",
+                        qual,
+                        col_list,
+                        tuples.join(", ")
+                    );
+                    if let Err(e) = run_query_on_session(target, &insert_sql).await {
+                        t_err = Some(format!("Insert failed: {}", e));
+                        break;
+                    }
+                }
+            }
+
+            if t_err.is_none() && spec.include_indexes {
+                for ix in &tbl.indexes {
+                    if let Some(ix_sql) = transfer::build_create_index_sql(
+                        target_engine,
+                        &target_schema,
+                        &tbl.target_table,
+                        ix,
+                    ) {
+                        if run_query_on_session(target, &ix_sql).await.is_ok() {
+                            report.indexes_created += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = t_err {
+            report
+                .errors
+                .push(format!("`{}` -> `{}`: {}", tbl.src_table, tbl.target_table, err));
+        } else {
+            report.tables_copied += 1;
+            report.rows_copied += tbl.rows.len();
+            report.logs.push(format!(
+                "Copied `{}` -> `{}` ({} row(s))",
+                tbl.src_table,
+                tbl.target_table,
+                tbl.rows.len()
+            ));
+        }
+    }
+
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report
+}
+
+async fn execute_file_import(
+    sessions: &mut HashMap<String, LiveSession>,
+    spec: &FileImportSpec,
+) -> TransferReport {
+    let started = Instant::now();
+    let mut report = TransferReport::default();
+
+    let content = match std::fs::read_to_string(&spec.file_path) {
+        Ok(c) => c,
+        Err(e) => {
+            report.errors.push(format!("Could not read file: {}", e));
+            return report;
+        }
+    };
+
+    let (cols, rows) = match if spec.is_json {
+        transfer::parse_json_content(&content)
+    } else {
+        transfer::parse_csv_content(&content)
+    } {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            report.errors.push(e);
+            return report;
+        }
+    };
+
+    let Some(target) = sessions.get_mut(&spec.target_conn_id) else {
+        report.errors.push("Target connection is not active.".into());
+        return report;
+    };
+    if target.profile.read_only {
+        report
+            .errors
+            .push("Blocked by Read-Only Guard on target connection.".into());
+        return report;
+    }
+
+    let target_engine = target.profile.engine;
+    if let ActiveBackend::Mongo(client) = &mut target.backend {
+        let db = target.profile.database.clone();
+        if spec.replace_existing {
+            let _ = client.run_command(
+                &db,
+                serde_json::json!({
+                    "delete": spec.target_table,
+                    "deletes": [{ "q": {}, "limit": 0 }]
+                }),
+            );
+        }
+        let docs: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| crate::doc_viewer::row_to_json_document(&cols, r))
+            .collect();
+        for chunk in docs.chunks(100) {
+            if let Err(e) = client.run_command(
+                &db,
+                serde_json::json!({
+                    "insert": spec.target_table,
+                    "documents": chunk
+                }),
+            ) {
+                report.errors.push(e);
+                return report;
+            }
+        }
+    } else {
+        if spec.create_if_missing {
+            let col_metas: Vec<ColumnMeta> = cols
+                .iter()
+                .map(|c| ColumnMeta {
+                    name: c.clone(),
+                    data_type: "TEXT".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                    is_foreign_key: false,
+                    default_value: None,
+                })
+                .collect();
+            let ddl = transfer::build_create_table_sql(
+                target_engine,
+                &spec.target_schema,
+                &spec.target_table,
+                &col_metas,
+            );
+            if let Err(e) = run_query_on_session(target, &ddl).await {
+                report.errors.push(format!("Create table failed: {}", e));
+                return report;
+            }
+        }
+        if spec.replace_existing {
+            for stmt in transfer::build_maintenance_sql(
+                target_engine,
+                &spec.target_schema,
+                &spec.target_table,
+                TableMaintenanceOp::ClearData,
+            ) {
+                if let Err(e) = run_query_on_session(target, &stmt).await {
+                    report.errors.push(format!("Clear before replace failed: {}", e));
+                    return report;
+                }
+            }
+        }
+        let qual = transfer::qualify_table(target_engine, &spec.target_schema, &spec.target_table);
+        let col_list = cols
+            .iter()
+            .map(|c| target_engine.quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for chunk in rows.chunks(50) {
+            let tuples: Vec<String> = chunk
+                .iter()
+                .map(|row| {
+                    let vals = row
+                        .iter()
+                        .map(|c| transfer::format_cell_sql_literal(c, target_engine))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("({})", vals)
+                })
+                .collect();
+            let insert_sql = format!(
+                "INSERT INTO {} ({}) VALUES {};",
+                qual,
+                col_list,
+                tuples.join(", ")
+            );
+            if let Err(e) = run_query_on_session(target, &insert_sql).await {
+                report.errors.push(format!("Import insert failed: {}", e));
+                return report;
+            }
+        }
+    }
+
+    report.tables_copied = 1;
+    report.rows_copied = rows.len();
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report.logs.push(format!(
+        "Imported {} row(s) into `{}`",
+        rows.len(),
+        spec.target_table
+    ));
+    report
+}
+
+async fn list_users_on_session(sess: &mut LiveSession) -> Result<Vec<DbUserInfo>, String> {
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let db = sess.profile.database.clone();
+        let reply = client.run_command(&db, serde_json::json!({ "usersInfo": 1 }))?;
+        let arr = reply
+            .get("users")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for u in arr {
+            let name = u.get("user").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let roles: Vec<String> = u
+                .get("roles")
+                .and_then(|v| v.as_array())
+                .map(|ra| {
+                    ra.iter()
+                        .filter_map(|r| r.get("role").and_then(|v| v.as_str()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_super = roles.iter().any(|r| r == "root" || r == "userAdminAnyDatabase");
+            out.push(DbUserInfo {
+                username: name,
+                host: db.clone(),
+                is_superuser: is_super,
+                can_login: true,
+                locked: false,
+                roles: roles.join(", "),
+                auth_plugin: "SCRAM-SHA-256".into(),
+            });
+        }
+        return Ok(out);
+    }
+
+    let sql = users::list_users_sql(sess.profile.engine)?;
+    let res = run_query_on_session(sess, sql).await?;
+    Ok(users::parse_users_result(sess.profile.engine, &res))
+}
+
+async fn manage_user_on_session(
+    sess: &mut LiveSession,
+    op: &UserManageOp,
+) -> Result<String, String> {
+    if sess.profile.read_only {
+        return Err("Blocked by Read-Only Guard: disable Read-Only mode first.".into());
+    }
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let db = sess.profile.database.clone();
+        match op {
+            UserManageOp::CreateUser {
+                username,
+                password,
+                preset,
+                ..
+            } => {
+                let role_name = match preset {
+                    UserPrivilegePreset::ReadOnly => "read",
+                    UserPrivilegePreset::ReadWrite => "readWrite",
+                    UserPrivilegePreset::DbAdmin => "dbAdmin",
+                    UserPrivilegePreset::Superuser => "dbOwner",
+                };
+                let _ = client.run_command(
+                    &db,
+                    serde_json::json!({
+                        "createUser": username,
+                        "pwd": password,
+                        "roles": [{ "role": role_name, "db": db }]
+                    }),
+                )?;
+                return Ok(format!("Created MongoDB user `{}` with role `{}`.", username, role_name));
+            }
+            UserManageOp::ChangePassword {
+                username,
+                new_password,
+                ..
+            } => {
+                let _ = client.run_command(
+                    &db,
+                    serde_json::json!({ "updateUser": username, "pwd": new_password }),
+                )?;
+                return Ok(format!("Updated password for MongoDB user `{}`.", username));
+            }
+            UserManageOp::GrantPreset {
+                username, preset, ..
+            } => {
+                let role_name = match preset {
+                    UserPrivilegePreset::ReadOnly => "read",
+                    UserPrivilegePreset::ReadWrite => "readWrite",
+                    UserPrivilegePreset::DbAdmin => "dbAdmin",
+                    UserPrivilegePreset::Superuser => "dbOwner",
+                };
+                let _ = client.run_command(
+                    &db,
+                    serde_json::json!({
+                        "grantRolesToUser": username,
+                        "roles": [{ "role": role_name, "db": db }]
+                    }),
+                )?;
+                return Ok(format!("Granted `{}` to `{}`.", role_name, username));
+            }
+            UserManageOp::RevokeAll { username, .. } => {
+                let _ = client.run_command(
+                    &db,
+                    serde_json::json!({ "updateUser": username, "roles": [] }),
+                )?;
+                return Ok(format!("Revoked roles from `{}`.", username));
+            }
+            UserManageOp::DropUser { username, .. } => {
+                let _ = client.run_command(&db, serde_json::json!({ "dropUser": username }))?;
+                return Ok(format!("Dropped MongoDB user `{}`.", username));
+            }
+        }
+    }
+
+    let stmts = users::build_user_manage_sql(sess.profile.engine, &sess.profile.database, op)?;
+    for stmt in &stmts {
+        run_query_on_session(sess, stmt).await?;
+    }
+    Ok(format!("Executed {} user management statement(s) successfully.", stmts.len()))
 }
 
 fn is_ddl_sql(sql: &str) -> bool {
@@ -783,6 +1507,147 @@ mod tests {
             .await
             .expect("MongoDB EXPLAIN");
             assert!(!plan.rows.is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn live_docker_transfer_maintenance_and_users() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let profiles = docker_dev_profiles();
+        let pg_prof = profiles[0].clone();
+        let my_prof = profiles[1].clone();
+
+        rt.block_on(async {
+            let mut sessions = HashMap::new();
+            sessions.insert(
+                pg_prof.id.clone(),
+                open_session(&pg_prof).await.expect("connect PG"),
+            );
+            sessions.insert(
+                my_prof.id.clone(),
+                open_session(&my_prof).await.expect("connect MySQL"),
+            );
+
+            // 1. Cross-DB Copy WITH INDEXES: PostgreSQL -> MySQL (`departments` -> `pg_departments_copy`)
+            let cross_spec = DataTransferSpec {
+                source_conn_id: pg_prof.id.clone(),
+                target_conn_id: my_prof.id.clone(),
+                tables: vec![("public".into(), "departments".into())],
+                target_schema: "dataforge_demo".into(),
+                target_prefix: "pg_".into(),
+                target_suffix: "_copy".into(),
+                create_if_missing: true,
+                include_indexes: true,
+                write_mode: TransferWriteMode::DropAndRecreate,
+                row_limit_per_table: 0,
+            };
+            let rep = execute_data_transfer(&mut sessions, &cross_spec).await;
+            println!("[Cross-DB PG->MySQL] {:?} | errors={:?}", rep.logs, rep.errors);
+            assert!(rep.errors.is_empty(), "cross-DB errors: {:?}", rep.errors);
+            assert_eq!(rep.tables_copied, 1);
+            assert!(rep.rows_copied >= 3);
+
+            // Clean up copied table via TableMaintenance::DropTable on MySQL
+            let my_sess = sessions.get_mut(&my_prof.id).unwrap();
+            execute_table_maintenance(
+                my_sess,
+                "dataforge_demo",
+                "pg_departments_copy",
+                TableMaintenanceOp::DropTable,
+            )
+            .await
+            .expect("drop copied table in MySQL");
+
+            // 2. Intra-DB Copy + Clear + Truncate + Reset + Drop inside PostgreSQL
+            let intra_spec = DataTransferSpec {
+                source_conn_id: pg_prof.id.clone(),
+                target_conn_id: pg_prof.id.clone(),
+                tables: vec![("public".into(), "departments".into())],
+                target_schema: "public".into(),
+                target_prefix: String::new(),
+                target_suffix: "_tmp_clone".into(),
+                create_if_missing: true,
+                include_indexes: true,
+                write_mode: TransferWriteMode::DropAndRecreate,
+                row_limit_per_table: 0,
+            };
+            let rep2 = execute_data_transfer(&mut sessions, &intra_spec).await;
+            assert!(rep2.errors.is_empty(), "intra-DB errors: {:?}", rep2.errors);
+            let pg_sess = sessions.get_mut(&pg_prof.id).unwrap();
+            execute_table_maintenance(
+                pg_sess,
+                "public",
+                "departments_tmp_clone",
+                TableMaintenanceOp::ResetIdentity,
+            )
+            .await
+            .expect("reset cloned table");
+            execute_table_maintenance(
+                pg_sess,
+                "public",
+                "departments_tmp_clone",
+                TableMaintenanceOp::DropTable,
+            )
+            .await
+            .expect("drop cloned table");
+
+            // 3. Live User Management on PostgreSQL: List -> Create -> ChangePassword -> Drop
+            let users_list = list_users_on_session(pg_sess).await.expect("list PG users");
+            println!("[PG Users] {} role(s) found", users_list.len());
+            assert!(!users_list.is_empty());
+
+            let _ = manage_user_on_session(
+                pg_sess,
+                &UserManageOp::DropUser {
+                    username: "df_test_ro".into(),
+                    host: "%".into(),
+                },
+            )
+            .await;
+            manage_user_on_session(
+                pg_sess,
+                &UserManageOp::CreateUser {
+                    username: "df_test_ro".into(),
+                    host: "%".into(),
+                    password: "TempUser123!".into(),
+                    preset: UserPrivilegePreset::ReadOnly,
+                },
+            )
+            .await
+            .expect("create PG user");
+            manage_user_on_session(
+                pg_sess,
+                &UserManageOp::ChangePassword {
+                    username: "df_test_ro".into(),
+                    host: "%".into(),
+                    new_password: "TempUser456!".into(),
+                },
+            )
+            .await
+            .expect("change PG user password");
+            manage_user_on_session(
+                pg_sess,
+                &UserManageOp::RevokeAll {
+                    username: "df_test_ro".into(),
+                    host: "%".into(),
+                },
+            )
+            .await
+            .expect("revoke PG user");
+            manage_user_on_session(
+                pg_sess,
+                &UserManageOp::DropUser {
+                    username: "df_test_ro".into(),
+                    host: "%".into(),
+                },
+            )
+            .await
+            .expect("drop PG user");
         });
     }
 }
