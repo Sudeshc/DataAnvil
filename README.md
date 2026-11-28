@@ -11,21 +11,26 @@ A blazing-fast, native **Universal Database GUI Studio** built in **Rust** (`egu
 
 ## Key Features & Visual Enhancements
 
-- **DBeaver-Style Database Navigator & Dedicated Table Browser**
-  - Clean collapsible tree (`Connections`, `Tables`, `Views`, `Relationships`) with instant search
-  - Click any table to open a dedicated **Table Viewer Tab** with **Data** (visual `WHERE` filter + row limit), **Columns & Keys** (PK/FK badges, nullable, defaults, clickable incoming/outgoing FK navigation), **Auto-Charts**, **Profiler**, and **JSON** sub-tabs
-  - Draggable horizontal splitter between the SQL Editor and Results Grid, plus a clean bottom status bar
-- **Visual Connection Manager Wizard**
-  - Visual database engine picker cards (**PostgreSQL**, **MySQL / MariaDB**, **SQL Server**, **SQLite**) and tabbed **General** / **SSL & Safety** / **SSH Tunnel** / **Paste URI** settings
-  - **1-Click Docker Dev Stack** preset + **Environment Safety Guardrails** (`PRODUCTION`, `STAGING`, `DEV`, `LOCAL`) and **Read-Only Guard**
+- **Always-Visible Multi-Connection Database Navigator (DataGrip / DBeaver Style)**
+  - Run **2–4+ simultaneous live connections** across SQLite, PostgreSQL, MySQL, and SQL Server in one workspace
+  - Clean bordered per-connection cards with flat indented object trees (`Tables`, `Views`, `Indexes`, `Triggers`, `Relationships`), active-table accent highlight, double-click to browse data, and right-click context menus (`View Data`, `Columns`, `Indexes`, `DDL`)
+  - **`Ctrl+K` Global Quick Jump Palette** fuzzy-searching tables, views, columns, and indexes across all active connections
+- **Dedicated Table Browser & Visual Filter Builder (TablePlus / Beekeeper Style)**
+  - Visual multi-rule filter bar (`[✓] [Column ▾] [Operator ▾] [Value] [+] [-] [Apply] [Reset]`) with 1-click `<>` toggle to raw SQL `WHERE` clauses
+  - Bottom Table Mode Pill Bar: **Data**, **Structure** (Columns + PK/FK badges), **Indexes** (type, unique, columns, definition), **FKs**, **DDL**, **Charts**, **Profiler**, and **JSON**
+  - **Color-Coded Staging Grid & Clickable `→` FK Jump**: green staged inserts, amber edited cells, red staged deletes, gold active-cell focus border, and clickable `→` FK buttons that jump straight to the referenced parent row
+  - **Vertical Row Details Inspector**: inspect all columns of the selected row stacked with types, auto-formatted JSON, and 1-click Copy Value / Copy Row JSON
+- **Environment Safety Chrome & Connection Manager Wizard**
+  - TablePlus-style color-coded centered active connection pill (**LOCAL** green, **DEV** blue, **STAGING** amber, **PROD** red) + Beekeeper-style full-red Production bottom status bar with DataGrip breadcrumb (`Engine > Connection > DB > Tab`)
+  - Visual circular engine badges (`Pg`, `My`, `Ms`, `Sl`), tabbed **General** / **SSL & Safety** / **SSH Tunnel** / **Paste URI** wizard, **1-Click Docker Dev Stack** preset, and **Read-Only Guard**
 - **Interactive Visual ER Diagram**
-  - Auto-generated schema graph with draggable table/view cards, zoom & pan, curved Bezier foreign-key connectors (`PK` / `FK` badges), auto-layout, relationship highlighting, and 1-click **Query Table**
+  - Crisp solid-header table/view cards, zoom & pan, bright Bezier foreign-key connectors with `N : 1` pills, floating bottom control dock, auto-layout, relationship highlighting, and 1-click **Query Table**
 - **Instant Auto-Charts & Column Data Profiler**
   - Switch any SQL result directly into **Vertical Bar**, **Horizontal Bar**, **Line / Trend**, or **Donut Share** charts with automatic X/Y metric detection
   - Built-in **Column Data Profiler** showing completeness %, null count, distinct values, min/avg/max numeric stats, and top value frequencies
-- **Multi-Tab SQL Workbench & Data Grid Power Tools**
-  - Custom SQL syntax highlighting, context-aware schema autocomplete, SQL Formatter (`Ctrl+Shift+F`), Query Execution Plan (`EXPLAIN`), Query History, and Saved Snippets
-  - Virtualized sortable & filterable grid, inline cell editing, row insert/delete with SQL preview before commit, **Cell / JSON Inspector**, and export to **CSV**, **JSON**, **SQL `INSERT`s**, and **Markdown**
+- **Multi-Tab SQL Workbench & Export Power Tools**
+  - SQL Editor with **line-number gutter**, custom SQL syntax highlighting, context-aware schema autocomplete, SQL Formatter (`Ctrl+Shift+F`), Query Execution Plan (`EXPLAIN`), Query History, and Saved Snippets
+  - Export any result set to **CSV**, **JSON**, **SQL `INSERT`s**, and **Markdown**
 
 ## Local Docker Test Databases
 
@@ -45,6 +50,7 @@ cargo test live_docker_all_three_engines -- --ignored --nocapture
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Enter` or `F5` | Run active SQL query |
+| `Ctrl+K` | Open Global Quick Jump Palette |
 | `Ctrl+Shift+F` | Format SQL |
 | `Ctrl+Space` | Toggle schema autocomplete |
 | `Ctrl+T` | Open new SQL tab |
