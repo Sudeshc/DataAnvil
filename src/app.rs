@@ -1719,12 +1719,266 @@ impl DataForgeApp {
         }
     }
 
-    // ==================== 1. TABLEPLUS-STYLE CLEAN TOP BAR ====================
+    // ==================== 1. MODERN TOP MENU BAR & WORKSPACE NAVIGATION ====================
+
+    fn switch_screen_mode(&mut self, mode: MainScreenMode) {
+        self.screen_mode = mode;
+        if mode == MainScreenMode::UserManagement {
+            let target_cid = self
+                .focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+                .unwrap_or_default();
+            if !target_cid.is_empty() {
+                self.user_mgmt_conn = target_cid.clone();
+                self.users_loading = true;
+                self.users_error = None;
+                let _ = self.cmd_tx.send(DbCommand::ListUsers {
+                    conn_id: target_cid,
+                });
+            }
+        } else if mode == MainScreenMode::ServerMonitor {
+            let target_cid = self
+                .focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+                .unwrap_or_default();
+            if !target_cid.is_empty() {
+                self.monitor_conn_id = target_cid.clone();
+                self.monitor_loading = true;
+                self.monitor_error = None;
+                let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
+                    conn_id: target_cid,
+                });
+            }
+        }
+    }
 
     fn render_top_bar(&mut self, ctx: &Context, p: &StudioPalette) {
         let mut toggle_ro_conn: Option<(String, bool)> = None;
         let mut focus_conn: Option<String> = None;
+        let mut switch_mode: Option<MainScreenMode> = None;
+        let mut open_new_sql = false;
+        let mut open_new_table = false;
+        let mut open_qb = false;
 
+        // Tier 1: Clean Native Desktop Menu Bar (File | Database | Tools | View + Right Utilities)
+        egui::TopBottomPanel::top("studio_menu_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.sidebar_bg)
+                    .stroke(Stroke::new(1.0_f32, p.card_border))
+                    .inner_margin(Margin::symmetric(10, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // Compact Brand Mark
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(5), p.accent_solid);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "DF",
+                        egui::FontId::proportional(10.0),
+                        Color32::WHITE,
+                    );
+                    ui.label(
+                        RichText::new("DataForge")
+                            .size(13.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.separator();
+
+                    egui::menu::bar(ui, |ui| {
+                        ui.menu_button("File", |ui| {
+                            if ui.button("New Connection...").clicked() {
+                                self.open_new_connection_wizard();
+                                ui.close_menu();
+                            }
+                            if ui.button("Saved Connections...").clicked() {
+                                self.open_saved_connections_modal();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("New SQL Script (Ctrl+T)").clicked() {
+                                open_new_sql = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Import CSV / JSON...").clicked() {
+                                self.transfer_subtab = TransferSubTab::ImportFile;
+                                switch_mode = Some(MainScreenMode::DataTransfer);
+                                ui.close_menu();
+                            }
+                            if ui.button("Backup / Dump Database...").clicked() {
+                                self.transfer_subtab = TransferSubTab::BackupDump;
+                                switch_mode = Some(MainScreenMode::DataTransfer);
+                                ui.close_menu();
+                            }
+                            if ui.button("Restore SQL / JSON Script...").clicked() {
+                                self.transfer_subtab = TransferSubTab::RestoreScript;
+                                switch_mode = Some(MainScreenMode::DataTransfer);
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.menu_button("Database", |ui| {
+                            if ui.button("New Table / Collection Designer...").clicked() {
+                                open_new_table = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Visual SQL Query Builder...").clicked() {
+                                open_qb = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Visual ER Diagram").clicked() {
+                                switch_mode = Some(MainScreenMode::ErDiagram);
+                                ui.close_menu();
+                            }
+                            if ui.button("Live Server Monitor & Sessions").clicked() {
+                                switch_mode = Some(MainScreenMode::ServerMonitor);
+                                ui.close_menu();
+                            }
+                            if ui.button("Database Users & Roles").clicked() {
+                                switch_mode = Some(MainScreenMode::UserManagement);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Refresh All Active Schemas").clicked() {
+                                for cid in self.connected.keys() {
+                                    let _ = self.cmd_tx.send(DbCommand::RefreshSchema {
+                                        conn_id: cid.clone(),
+                                    });
+                                }
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.menu_button("Tools", |ui| {
+                            if ui.button("DB-to-DB Data Copy / Sync").clicked() {
+                                self.transfer_subtab = TransferSubTab::DbCopy;
+                                switch_mode = Some(MainScreenMode::DataTransfer);
+                                ui.close_menu();
+                            }
+                            if ui.button("Saved Transfer Templates").clicked() {
+                                self.transfer_subtab = TransferSubTab::SavedJobs;
+                                switch_mode = Some(MainScreenMode::DataTransfer);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Schema & Data Diff + Migration SQL").clicked() {
+                                switch_mode = Some(MainScreenMode::SchemaDiff);
+                                ui.close_menu();
+                            }
+                            if ui.button("Quick Jump Palette (Ctrl+K)").clicked() {
+                                self.show_quick_search = true;
+                                self.quick_search_query.clear();
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.menu_button("View", |ui| {
+                            if ui.button("Workbench (Tables & SQL)").clicked() {
+                                switch_mode = Some(MainScreenMode::Workbench);
+                                ui.close_menu();
+                            }
+                            if ui.button("Connections Hub").clicked() {
+                                switch_mode = Some(MainScreenMode::ConnectionsHub);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(if self.show_right_drawer {
+                                    "Hide Row Inspector & History"
+                                } else {
+                                    "Show Row Inspector & History"
+                                })
+                                .clicked()
+                            {
+                                self.show_right_drawer = !self.show_right_drawer;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if self.dark_mode {
+                                    "Switch to Light Theme"
+                                } else {
+                                    "Switch to Dark Theme"
+                                })
+                                .clicked()
+                            {
+                                self.dark_mode = !self.dark_mode;
+                                apply_studio_theme(ctx, self.dark_mode);
+                                ui.close_menu();
+                            }
+                        });
+                    });
+
+                    // Right-side utility controls on Menu Bar
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let theme_txt = if self.dark_mode { "☀ Light" } else { "☾ Dark" };
+                        if ui
+                            .small_button(theme_txt)
+                            .on_hover_text("Toggle Dark / Light Theme")
+                            .clicked()
+                        {
+                            self.dark_mode = !self.dark_mode;
+                            apply_studio_theme(ctx, self.dark_mode);
+                        }
+
+                        let insp_btn = egui::Button::new(
+                            RichText::new("Inspector")
+                                .size(11.5)
+                                .color(if self.show_right_drawer {
+                                    Color32::WHITE
+                                } else {
+                                    p.text_primary
+                                }),
+                        )
+                        .fill(if self.show_right_drawer {
+                            p.accent_solid
+                        } else {
+                            p.btn_bg
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if self.show_right_drawer {
+                                p.accent
+                            } else {
+                                p.btn_border
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(insp_btn)
+                            .on_hover_text("Toggle Row Details / Snippets / Query History panel")
+                            .clicked()
+                        {
+                            self.show_right_drawer = !self.show_right_drawer;
+                        }
+
+                        if ui
+                            .small_button("Search (Ctrl+K)")
+                            .on_hover_text("Quickly jump to any table, view, column, or index")
+                            .clicked()
+                        {
+                            self.show_quick_search = true;
+                            self.quick_search_query.clear();
+                        }
+
+                        if ui.small_button("+ SQL").clicked() {
+                            open_new_sql = true;
+                        }
+                        if ui.small_button("+ Connect").clicked() {
+                            self.open_saved_connections_modal();
+                        }
+                    });
+                });
+            });
+
+        // Tier 2: Horizontal Workspace Navigation Tabs + Active Connection Context Pill
         egui::TopBottomPanel::top("studio_top_bar")
             .frame(
                 egui::Frame::NONE
@@ -1733,123 +1987,34 @@ impl DataForgeApp {
                     .inner_margin(Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Brand
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::same(6), p.accent_solid);
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "DF",
-                        egui::FontId::proportional(11.5),
-                        Color32::WHITE,
-                    );
-                    ui.label(
-                        RichText::new("DataForge")
-                            .size(15.0)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    ui.separator();
-
-                    if accent_button(ui, p, "Connections").clicked() {
-                        self.open_saved_connections_modal();
-                    }
-                    if ui.button("+ SQL").clicked() {
-                        let cid = self
-                            .focused_conn_id
-                            .clone()
-                            .or_else(|| self.connected.keys().next().cloned())
-                            .unwrap_or_default();
-                        let n = self.next_tab_id;
-                        self.open_sql_tab(cid, format!("Query {}.sql", n), String::new(), false);
-                    }
-                    if ui
-                        .button("Search (Ctrl+K)")
-                        .on_hover_text("Quickly jump to any table, view, column, or index across all active databases")
-                        .clicked()
-                    {
-                        self.show_quick_search = true;
-                        self.quick_search_query.clear();
-                    }
-
-                    ui.separator();
-
-                    // TablePlus-style Color-Coded Active Connection Banner Pill (with switcher popup)
-                    if let Some(sess) = self.focused_session() {
-                        let env_banner_bg = match sess.profile.environment {
-                            EnvironmentTag::Local => Color32::from_rgb(16, 128, 72),
-                            EnvironmentTag::Development => Color32::from_rgb(2, 114, 178),
-                            EnvironmentTag::Staging => Color32::from_rgb(180, 96, 12),
-                            EnvironmentTag::Production => Color32::from_rgb(185, 32, 42),
-                        };
-                        let active_obj = self
-                            .tabs
-                            .get(self.active_tab_idx)
-                            .map(|t| format!(" : {}", t.title))
-                            .unwrap_or_default();
-                        let banner_txt = format!(
-                            "{}  :  {}  :  {}{}",
-                            sess.profile.engine.label(),
-                            sess.profile.name,
-                            sess.schema.database_name,
-                            active_obj
-                        );
-
-                        egui::Frame::NONE
-                            .fill(env_banner_bg)
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui_engine_icon(
-                                        ui,
-                                        EngineIconKind::from(sess.profile.engine),
-                                        16.0,
-                                        false,
-                                    );
-                                    ui.menu_button(
-                                        RichText::new(banner_txt)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Active Connections ({})",
-                                                    self.connected.len()
-                                                ))
-                                                .size(11.0)
-                                                .color(p.text_muted),
-                                            );
-                                            ui.separator();
-                                            for (cid, s) in &self.connected {
-                                                let cur = self.focused_conn_id.as_deref()
-                                                    == Some(cid.as_str());
-                                                ui.horizontal(|ui| {
-                                                    ui_engine_icon(
-                                                        ui,
-                                                        EngineIconKind::from(s.profile.engine),
-                                                        16.0,
-                                                        true,
-                                                    );
-                                                    let lbl = format!(
-                                                        "{} ({} ms)",
-                                                        s.profile.name, s.latency_ms
-                                                    );
-                                                    if ui.selectable_label(cur, lbl).clicked() {
-                                                        focus_conn = Some(cid.clone());
-                                                        ui.close_menu();
-                                                    }
-                                                });
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                    } else {
-                        pill_badge(ui, "No Active Connection", p.subtle_bg, p.text_muted);
+                ui.horizontal_wrapped(|ui| {
+                    // Full-label horizontal navigation tabs (replaces the cramped vertical text rail!)
+                    let nav_tabs = [
+                        (MainScreenMode::Workbench, "Workbench"),
+                        (MainScreenMode::ConnectionsHub, "Connections"),
+                        (MainScreenMode::ErDiagram, "ER Diagram"),
+                        (MainScreenMode::DataTransfer, "Data Transfer"),
+                        (MainScreenMode::SchemaDiff, "Schema Diff"),
+                        (MainScreenMode::ServerMonitor, "Monitor"),
+                        (MainScreenMode::UserManagement, "Users"),
+                    ];
+                    for (mode, label) in nav_tabs {
+                        let active = self.screen_mode == mode;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .strong()
+                                .color(if active { Color32::WHITE } else { p.text_primary }),
+                        )
+                        .fill(if active { p.accent_solid } else { p.btn_bg })
+                        .stroke(Stroke::new(
+                            if active { 1.4_f32 } else { 1.0_f32 },
+                            if active { p.accent } else { p.btn_border },
+                        ))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            switch_mode = Some(mode);
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1875,11 +2040,107 @@ impl DataForgeApp {
                             }
                             let (eb, ef) = p.env_colors(sess.profile.environment);
                             pill_badge(ui, sess.profile.environment.label(), eb, ef);
+
+                            // Compact Color-Coded Active Connection Pill with Switcher
+                            let env_banner_bg = match sess.profile.environment {
+                                EnvironmentTag::Local => Color32::from_rgb(16, 128, 72),
+                                EnvironmentTag::Development => Color32::from_rgb(2, 114, 178),
+                                EnvironmentTag::Staging => Color32::from_rgb(180, 96, 12),
+                                EnvironmentTag::Production => Color32::from_rgb(185, 32, 42),
+                            };
+                            let banner_txt = format!(
+                                "{} · {}",
+                                sess.profile.name, sess.schema.database_name
+                            );
+                            egui::Frame::NONE
+                                .fill(env_banner_bg)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui_engine_icon(
+                                            ui,
+                                            EngineIconKind::from(sess.profile.engine),
+                                            15.0,
+                                            false,
+                                        );
+                                        ui.menu_button(
+                                            RichText::new(banner_txt)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Active Connections ({})",
+                                                        self.connected.len()
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(p.text_muted),
+                                                );
+                                                ui.separator();
+                                                for (cid, s) in &self.connected {
+                                                    let cur = self.focused_conn_id.as_deref()
+                                                        == Some(cid.as_str());
+                                                    ui.horizontal(|ui| {
+                                                        ui_engine_icon(
+                                                            ui,
+                                                            EngineIconKind::from(s.profile.engine),
+                                                            16.0,
+                                                            true,
+                                                        );
+                                                        let lbl = format!(
+                                                            "{} ({} ms)",
+                                                            s.profile.name, s.latency_ms
+                                                        );
+                                                        if ui.selectable_label(cur, lbl).clicked() {
+                                                            focus_conn = Some(cid.clone());
+                                                            ui.close_menu();
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        } else {
+                            pill_badge(ui, "No Active Connection", p.subtle_bg, p.text_muted);
                         }
                     });
                 });
             });
 
+        if let Some(mode) = switch_mode {
+            self.switch_screen_mode(mode);
+        }
+        if open_new_sql {
+            let cid = self
+                .focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+                .unwrap_or_default();
+            let n = self.next_tab_id;
+            self.open_sql_tab(cid, format!("Query {}.sql", n), String::new(), false);
+        }
+        if open_new_table {
+            if let Some(cid) = self
+                .focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+            {
+                self.open_table_designer(&cid, None);
+            } else {
+                self.status_toast = Some(("Connect to a database first.".into(), true));
+            }
+        }
+        if open_qb {
+            self.query_builder.conn_id = self
+                .focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+                .unwrap_or_default();
+            self.show_query_builder = true;
+        }
         if let Some(cid) = focus_conn {
             self.focused_conn_id = Some(cid.clone());
             self.expanded_conns.insert(cid);
@@ -1897,160 +2158,6 @@ impl DataForgeApp {
                 read_only: new_ro,
             });
         }
-    }
-
-    // ==================== 2. FAR-LEFT ACTIVITY RAIL ====================
-
-    fn render_activity_rail(&mut self, ctx: &Context, p: &StudioPalette) {
-        egui::SidePanel::left("option_a_rail")
-            .resizable(false)
-            .exact_width(56.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.chrome_bg)
-                    .stroke(Stroke::new(1.2_f32, p.card_border))
-                    .inner_margin(Margin::symmetric(6, 10)),
-            )
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    let nav_items = [
-                        (MainScreenMode::ConnectionsHub, "DB", "Connections Hub"),
-                        (MainScreenMode::Workbench, "SQL", "Workbench (Tables & SQL)"),
-                        (MainScreenMode::ErDiagram, "ER", "Visual ER Diagram"),
-                        (
-                            MainScreenMode::DataTransfer,
-                            "COPY",
-                            "Data Copy / Import / Backup & Restore",
-                        ),
-                        (
-                            MainScreenMode::SchemaDiff,
-                            "DIFF",
-                            "Schema & Data Diff + Migration SQL",
-                        ),
-                        (
-                            MainScreenMode::ServerMonitor,
-                            "MON",
-                            "Live Server Monitor & Active Sessions",
-                        ),
-                        (
-                            MainScreenMode::UserManagement,
-                            "USR",
-                            "Database Users & Roles",
-                        ),
-                    ];
-                    for (mode, badge, tip) in nav_items {
-                        let active = self.screen_mode == mode;
-                        let btn = egui::Button::new(
-                            RichText::new(badge)
-                                .monospace()
-                                .size(11.0)
-                                .strong()
-                                .color(if active { Color32::WHITE } else { p.text_primary }),
-                        )
-                        .fill(if active { p.accent_solid } else { p.btn_bg })
-                        .stroke(Stroke::new(
-                            if active { 1.6_f32 } else { 1.2_f32 },
-                            if active { p.accent } else { p.btn_border },
-                        ))
-                        .corner_radius(CornerRadius::same(8));
-                        if ui
-                            .add_sized([44.0, 36.0], btn)
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            self.screen_mode = mode;
-                            if mode == MainScreenMode::UserManagement {
-                                let target_cid = self
-                                    .focused_conn_id
-                                    .clone()
-                                    .or_else(|| self.connected.keys().next().cloned())
-                                    .unwrap_or_default();
-                                if !target_cid.is_empty() {
-                                    self.user_mgmt_conn = target_cid.clone();
-                                    self.users_loading = true;
-                                    self.users_error = None;
-                                    let _ = self.cmd_tx.send(DbCommand::ListUsers {
-                                        conn_id: target_cid,
-                                    });
-                                }
-                            } else if mode == MainScreenMode::ServerMonitor {
-                                let target_cid = self
-                                    .focused_conn_id
-                                    .clone()
-                                    .or_else(|| self.connected.keys().next().cloned())
-                                    .unwrap_or_default();
-                                if !target_cid.is_empty() {
-                                    self.monitor_conn_id = target_cid.clone();
-                                    self.monitor_loading = true;
-                                    self.monitor_error = None;
-                                    let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
-                                        conn_id: target_cid,
-                                    });
-                                }
-                            }
-                        }
-                        ui.add_space(5.0);
-                    }
-
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    let drawer_btn = egui::Button::new(
-                        RichText::new("ROW")
-                            .monospace()
-                            .size(10.5)
-                            .strong()
-                            .color(if self.show_right_drawer {
-                                Color32::WHITE
-                            } else {
-                                p.text_secondary
-                            }),
-                    )
-                    .fill(if self.show_right_drawer {
-                        p.accent_solid
-                    } else {
-                        p.card_bg
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if self.show_right_drawer {
-                            p.accent
-                        } else {
-                            p.card_border
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui
-                        .add_sized([42.0, 36.0], drawer_btn)
-                        .on_hover_text("Toggle Row Details / Snippets / Query History")
-                        .clicked()
-                    {
-                        self.show_right_drawer = !self.show_right_drawer;
-                    }
-                });
-
-                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    let theme_lbl = if self.dark_mode { "LT" } else { "DK" };
-                    let tbtn = egui::Button::new(
-                        RichText::new(theme_lbl)
-                            .monospace()
-                            .size(11.0)
-                            .strong()
-                            .color(p.text_primary),
-                    )
-                    .fill(p.card_bg)
-                    .stroke(Stroke::new(1.0_f32, p.card_border_strong))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui
-                        .add_sized([42.0, 34.0], tbtn)
-                        .on_hover_text("Toggle Dark / Light Theme")
-                        .clicked()
-                    {
-                        self.dark_mode = !self.dark_mode;
-                        apply_studio_theme(ctx, self.dark_mode);
-                    }
-                });
-            });
     }
 
     // ==================== 3. COMPACT DBEAVER-STYLE LEFT CONNECTIONS TREE ====================
@@ -9647,7 +9754,6 @@ impl eframe::App for DataForgeApp {
 
         self.render_top_bar(ctx, &palette);
         self.render_status_bar(ctx, &palette);
-        self.render_activity_rail(ctx, &palette);
         self.render_persistent_left_panel(ctx, &palette);
         self.render_right_drawer(ctx, &palette);
 
