@@ -1,0 +1,289 @@
+// Copyright (c) 2026 Sudesh
+// SPDX-License-Identifier: MIT
+
+use crate::models::{ConnectionProfile, EngineKind, EnvironmentTag, QueryHistoryEntry, SslMode};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
+use url::Url;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Returns the persistent DataForge config directory (`%APPDATA%\DataForge` on Windows).
+pub fn config_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let dir = PathBuf::from(appdata).join("DataForge");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    let fallback = std::env::temp_dir().join("DataForge");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+pub fn connections_file_path() -> PathBuf {
+    config_dir().join("connections.json")
+}
+
+pub fn history_file_path() -> PathBuf {
+    config_dir().join("history.json")
+}
+
+pub fn sample_db_path() -> PathBuf {
+    config_dir().join("dataforge_sample_ecommerce.sqlite")
+}
+
+pub fn load_connections() -> Vec<ConnectionProfile> {
+    let path = connections_file_path();
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&content).unwrap_or_default()
+}
+
+pub fn save_connections(profiles: &[ConnectionProfile]) -> Result<(), String> {
+    let sanitized: Vec<ConnectionProfile> = profiles
+        .iter()
+        .map(|p| {
+            let mut copy = p.clone();
+            if !copy.save_password {
+                copy.password.clear();
+            }
+            copy
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&sanitized)
+        .map_err(|e| format!("Failed to serialize connections: {}", e))?;
+    std::fs::write(connections_file_path(), json)
+        .map_err(|e| format!("Failed to save connections: {}", e))
+}
+
+pub fn export_connections_to(path: &Path, profiles: &[ConnectionProfile]) -> Result<(), String> {
+    // Strip passwords on export for security
+    let safe: Vec<ConnectionProfile> = profiles
+        .iter()
+        .map(|p| {
+            let mut c = p.clone();
+            c.password.clear();
+            c
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&safe)
+        .map_err(|e| format!("Failed to serialize connections: {}", e))?;
+    std::fs::write(path, json).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+}
+
+pub fn import_connections_from(path: &Path) -> Result<Vec<ConnectionProfile>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    serde_json::from_str::<Vec<ConnectionProfile>>(&content)
+        .map_err(|e| format!("Invalid connections JSON: {}", e))
+}
+
+pub fn load_history() -> Vec<QueryHistoryEntry> {
+    let Ok(content) = std::fs::read_to_string(history_file_path()) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&content).unwrap_or_default()
+}
+
+pub fn save_history(history: &[QueryHistoryEntry]) {
+    let trimmed: Vec<_> = history.iter().take(200).cloned().collect();
+    if let Ok(json) = serde_json::to_string_pretty(&trimmed) {
+        let _ = std::fs::write(history_file_path(), json);
+    }
+}
+
+/// Parses a database URI (`postgres://`, `mysql://`, `mssql://`, `sqlite://`) into a `ConnectionProfile`.
+pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err("Connection URI is empty.".into());
+    }
+
+    // Handle direct SQLite file paths or sqlite:// URIs
+    if let Some(rest) = trimmed
+        .strip_prefix("sqlite:///")
+        .or_else(|| trimmed.strip_prefix("sqlite://"))
+    {
+        let mut p = ConnectionProfile::new_default(EngineKind::Sqlite);
+        p.file_path = rest.to_string();
+        p.name = Path::new(rest)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("SQLite DB")
+            .to_string();
+        p.environment = EnvironmentTag::Local;
+        return Ok(p);
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid connection URI: {}", e))?;
+    let engine = match parsed.scheme().to_lowercase().as_str() {
+        "postgres" | "postgresql" => EngineKind::Postgres,
+        "mysql" | "mariadb" => EngineKind::MySql,
+        "mssql" | "sqlserver" => EngineKind::MsSql,
+        "sqlite" => EngineKind::Sqlite,
+        other => {
+            return Err(format!(
+                "Unsupported URI scheme '{}'. Expected postgres://, mysql://, mssql://, or sqlite://",
+                other
+            ));
+        }
+    };
+
+    let mut profile = ConnectionProfile::new_default(engine);
+    if let Some(host) = parsed.host_str() {
+        profile.host = host.to_string();
+    }
+    if let Some(port) = parsed.port() {
+        profile.port = port;
+    }
+    if !parsed.username().is_empty() {
+        profile.username = parsed.username().to_string();
+    }
+    if let Some(pass) = parsed.password() {
+        profile.password = pass.to_string();
+    }
+    let db = parsed.path().trim_start_matches('/');
+    if !db.is_empty() {
+        profile.database = db.to_string();
+    }
+
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("sslmode") || k.eq_ignore_ascii_case("ssl-mode") {
+            profile.ssl_mode = match v.to_lowercase().as_str() {
+                "disable" | "disabled" => SslMode::Disable,
+                "require" | "required" => SslMode::Require,
+                "verify-ca" | "verify-full" | "verify_ca" => SslMode::VerifyCa,
+                _ => SslMode::Prefer,
+            };
+        } else if k.eq_ignore_ascii_case("trustservercertificate") {
+            profile.trust_server_cert = v.eq_ignore_ascii_case("true") || v == "1";
+        }
+    }
+
+    profile.name = if profile.database.is_empty() {
+        format!("{} ({})", engine.label(), profile.host)
+    } else {
+        format!("{} — {}", profile.database, profile.host)
+    };
+
+    Ok(profile)
+}
+
+/// Active local SSH tunnel handle; terminates `ssh` cleanly when dropped.
+pub struct ActiveSshTunnel {
+    child: Child,
+    pub local_port: u16,
+}
+
+impl Drop for ActiveSshTunnel {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Opens a local SSH port-forwarding tunnel (`ssh -N -L 127.0.0.1:<local_port>:<db_host>:<db_port> ...`)
+/// using Windows 11's built-in OpenSSH client.
+pub fn open_ssh_tunnel(profile: &ConnectionProfile) -> Result<ActiveSshTunnel, String> {
+    let cfg = &profile.ssh_tunnel;
+    if cfg.ssh_host.trim().is_empty() || cfg.ssh_user.trim().is_empty() {
+        return Err("SSH tunnel requires both SSH Host and SSH Username.".into());
+    }
+
+    let forward = format!(
+        "127.0.0.1:{}:{}:{}",
+        cfg.local_port, profile.host, profile.port
+    );
+    let target = format!("{}@{}", cfg.ssh_user.trim(), cfg.ssh_host.trim());
+
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-N",
+        "-L",
+        &forward,
+        "-p",
+        &cfg.ssh_port.to_string(),
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+    ]);
+    if !cfg.identity_file.trim().is_empty() {
+        cmd.args(["-i", cfg.identity_file.trim()]);
+    }
+    cmd.arg(&target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start OpenSSH tunnel (`ssh`): {}", e))?;
+
+    // Wait briefly to verify tunnel didn't fail immediately
+    thread::sleep(Duration::from_millis(600));
+    if let Ok(Some(status)) = child.try_wait() {
+        let mut stderr_msg = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut stderr_msg);
+        }
+        return Err(format!(
+            "SSH tunnel exited early ({:?}): {}",
+            status.code(),
+            stderr_msg.trim()
+        ));
+    }
+
+    Ok(ActiveSshTunnel {
+        child,
+        local_port: cfg.local_port,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_postgres_mysql_mssql_and_sqlite_uris() {
+        let pg = parse_connection_uri("postgres://admin:secret@db.prod.local:5433/analytics?sslmode=require")
+            .expect("pg uri");
+        assert_eq!(pg.engine, EngineKind::Postgres);
+        assert_eq!(pg.host, "db.prod.local");
+        assert_eq!(pg.port, 5433);
+        assert_eq!(pg.username, "admin");
+        assert_eq!(pg.password, "secret");
+        assert_eq!(pg.database, "analytics");
+        assert_eq!(pg.ssl_mode, SslMode::Require);
+
+        let my = parse_connection_uri("mysql://root:pass@127.0.0.1:3306/shop").expect("mysql uri");
+        assert_eq!(my.engine, EngineKind::MySql);
+        assert_eq!(my.database, "shop");
+
+        let ms = parse_connection_uri("mssql://sa:Pass123@sql.local:1433/Sales?TrustServerCertificate=true")
+            .expect("mssql uri");
+        assert_eq!(ms.engine, EngineKind::MsSql);
+        assert_eq!(ms.database, "Sales");
+        assert!(ms.trust_server_cert);
+
+        let sq = parse_connection_uri("sqlite:///C:/data/app.sqlite").expect("sqlite uri");
+        assert_eq!(sq.engine, EngineKind::Sqlite);
+        assert_eq!(sq.file_path, "C:/data/app.sqlite");
+    }
+}

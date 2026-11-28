@@ -1,0 +1,37 @@
+[package]
+name = "data_forge"
+version = "0.1.0"
+edition = "2021"
+authors = ["Sudesh"]
+license = "MIT"
+repository = "https://github.com/Sudeshc/DataForge"
+description = "Modern, ultra-fast universal database GUI client in Rust for SQLite, PostgreSQL, MySQL/MariaDB, and SQL Server with visual ER diagrams, instant charts, data profiling, and pro connection management"
+keywords = ["database", "sql", "gui", "sqlite", "postgres", "mysql", "mssql", "dbeaver"]
+categories = ["database", "gui"]
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+egui_extras = "0.31"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+
+# Async runtime & native OS TLS (Windows Schannel — zero OpenSSL needed)
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+native-tls = "0.2"
+
+# Database Drivers (all 4 SQL engines)
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
+postgres-native-tls = "0.5"
+mysql = { version = "25", default-features = false, features = ["minimal", "native-tls"] }
+tiberius = { version = "0.12", default-features = false, features = ["native-tls", "tds73", "chrono"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

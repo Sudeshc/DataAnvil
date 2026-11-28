@@ -1,0 +1,308 @@
+// Copyright (c) 2026 Sudesh
+// SPDX-License-Identifier: MIT
+
+use crate::models::{
+    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, QueryResult, SchemaGraph, SslMode,
+    TableMeta,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::time::Instant;
+use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel};
+use tokio::net::TcpStream;
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+pub type MssqlClient = Client<Compat<TcpStream>>;
+
+pub async fn connect_mssql(
+    profile: &ConnectionProfile,
+    host_override: Option<&str>,
+    port_override: Option<u16>,
+) -> Result<MssqlClient, String> {
+    let mut config = Config::new();
+    config.host(host_override.unwrap_or(&profile.host));
+    config.port(port_override.unwrap_or(profile.port));
+    if !profile.database.is_empty() {
+        config.database(&profile.database);
+    }
+    config.authentication(AuthMethod::sql_server(
+        profile.username.as_str(),
+        profile.password.as_str(),
+    ));
+
+    match profile.ssl_mode {
+        SslMode::Disable => {
+            config.encryption(EncryptionLevel::NotSupported);
+        }
+        SslMode::Prefer => {
+            config.encryption(EncryptionLevel::On);
+            if profile.trust_server_cert {
+                config.trust_cert();
+            }
+        }
+        SslMode::Require => {
+            config.encryption(EncryptionLevel::Required);
+            if profile.trust_server_cert {
+                config.trust_cert();
+            }
+        }
+        SslMode::VerifyCa => {
+            config.encryption(EncryptionLevel::Required);
+        }
+    }
+
+    let addr = config.get_addr();
+    let tcp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        TcpStream::connect(addr),
+    )
+    .await
+    .map_err(|_| "MSSQL connection timed out after 10s".to_string())?
+    .map_err(|e| format!("MSSQL TCP connect error: {}", e))?;
+    tcp.set_nodelay(true).ok();
+
+    Client::connect(config, tcp.compat_write())
+        .await
+        .map_err(|e| format!("MSSQL login error: {}", e))
+}
+
+pub async fn introspect_mssql(
+    client: &mut MssqlClient,
+    db_name: &str,
+) -> Result<SchemaGraph, String> {
+    let version = if let Ok(stream) = client
+        .simple_query("SELECT CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(128))")
+        .await
+    {
+        stream
+            .into_row()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.get::<&str, _>(0).map(|v| format!("SQL Server {}", v)))
+            .unwrap_or_else(|| "SQL Server".into())
+    } else {
+        "SQL Server".into()
+    };
+
+    // Foreign keys
+    let mut foreign_keys = Vec::new();
+    let mut fk_set: HashSet<(String, String, String)> = HashSet::new();
+    if let Ok(stream) = client
+        .simple_query(
+            "SELECT
+                fk.name,
+                ps.name AS from_schema,
+                pt.name AS from_table,
+                pc.name AS from_column,
+                rs.name AS to_schema,
+                rt.name AS to_table,
+                rc.name AS to_column
+             FROM sys.foreign_keys fk
+             JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
+             JOIN sys.tables pt ON fkc.parent_object_id = pt.object_id
+             JOIN sys.schemas ps ON pt.schema_id = ps.schema_id
+             JOIN sys.columns pc ON fkc.parent_object_id = pc.object_id AND fkc.parent_column_id = pc.column_id
+             JOIN sys.tables rt ON fkc.referenced_object_id = rt.object_id
+             JOIN sys.schemas rs ON rt.schema_id = rs.schema_id
+             JOIN sys.columns rc ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id",
+        )
+        .await
+    {
+        if let Ok(rows) = stream.into_first_result().await {
+            for r in rows {
+                let name = r.get::<&str, _>(0).unwrap_or_default().to_string();
+                let fs = r.get::<&str, _>(1).unwrap_or_default().to_string();
+                let ft = r.get::<&str, _>(2).unwrap_or_default().to_string();
+                let fc = r.get::<&str, _>(3).unwrap_or_default().to_string();
+                let ts = r.get::<&str, _>(4).unwrap_or_default().to_string();
+                let tt = r.get::<&str, _>(5).unwrap_or_default().to_string();
+                let tc = r.get::<&str, _>(6).unwrap_or_default().to_string();
+                fk_set.insert((fs.clone(), ft.clone(), fc.clone()));
+                foreign_keys.push(ForeignKeyMeta {
+                    name,
+                    from_schema: fs,
+                    from_table: ft,
+                    from_column: fc,
+                    to_schema: ts,
+                    to_table: tt,
+                    to_column: tc,
+                });
+            }
+        }
+    }
+
+    // Primary keys
+    let mut pk_set: HashSet<(String, String, String)> = HashSet::new();
+    if let Ok(stream) = client
+        .simple_query(
+            "SELECT ku.TABLE_SCHEMA, ku.TABLE_NAME, ku.COLUMN_NAME
+             FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+             JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
+               ON tc.CONSTRAINT_NAME = ku.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = ku.TABLE_SCHEMA
+             WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'",
+        )
+        .await
+    {
+        if let Ok(rows) = stream.into_first_result().await {
+            for r in rows {
+                pk_set.insert((
+                    r.get::<&str, _>(0).unwrap_or_default().to_string(),
+                    r.get::<&str, _>(1).unwrap_or_default().to_string(),
+                    r.get::<&str, _>(2).unwrap_or_default().to_string(),
+                ));
+            }
+        }
+    }
+
+    // Tables & Views
+    let tbl_stream = client
+        .simple_query(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE
+             FROM INFORMATION_SCHEMA.TABLES
+             ORDER BY TABLE_SCHEMA, TABLE_NAME",
+        )
+        .await
+        .map_err(|e| format!("MSSQL table introspection error: {}", e))?;
+    let tbl_rows = tbl_stream
+        .into_first_result()
+        .await
+        .map_err(|e| format!("MSSQL table read error: {}", e))?;
+
+    let mut table_map: BTreeMap<(String, String), TableMeta> = BTreeMap::new();
+    for r in tbl_rows {
+        let schema = r.get::<&str, _>(0).unwrap_or("dbo").to_string();
+        let name = r.get::<&str, _>(1).unwrap_or_default().to_string();
+        let ttype = r.get::<&str, _>(2).unwrap_or_default();
+        table_map.insert(
+            (schema.clone(), name.clone()),
+            TableMeta {
+                schema,
+                name,
+                is_view: ttype.to_uppercase().contains("VIEW"),
+                row_count_estimate: None,
+                columns: Vec::new(),
+            },
+        );
+    }
+
+    // Columns
+    if let Ok(col_stream) = client
+        .simple_query(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+             FROM INFORMATION_SCHEMA.COLUMNS
+             ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+        )
+        .await
+    {
+        if let Ok(col_rows) = col_stream.into_first_result().await {
+            for r in col_rows {
+                let schema = r.get::<&str, _>(0).unwrap_or("dbo").to_string();
+                let table = r.get::<&str, _>(1).unwrap_or_default().to_string();
+                let col_name = r.get::<&str, _>(2).unwrap_or_default().to_string();
+                let data_type = r.get::<&str, _>(3).unwrap_or_default().to_string();
+                let is_null = r.get::<&str, _>(4).unwrap_or("YES");
+                let default_val = r.get::<&str, _>(5).map(String::from);
+
+                if let Some(tbl) = table_map.get_mut(&(schema.clone(), table.clone())) {
+                    let key = (schema, table, col_name.clone());
+                    tbl.columns.push(ColumnMeta {
+                        name: col_name,
+                        data_type,
+                        nullable: is_null.eq_ignore_ascii_case("YES"),
+                        is_primary_key: pk_set.contains(&key),
+                        is_foreign_key: fk_set.contains(&key),
+                        default_value: default_val,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(SchemaGraph {
+        database_name: db_name.to_string(),
+        server_version: version,
+        tables: table_map.into_values().collect(),
+        foreign_keys,
+    })
+}
+
+pub async fn execute_mssql_query(
+    client: &mut MssqlClient,
+    sql: &str,
+    source_schema: Option<String>,
+    source_table: Option<String>,
+) -> Result<QueryResult, String> {
+    let started = Instant::now();
+    let stream = client
+        .simple_query(sql.trim())
+        .await
+        .map_err(|e| format!("MSSQL query error: {}", e))?;
+
+    let results = stream
+        .into_results()
+        .await
+        .map_err(|e| format!("MSSQL result error: {}", e))?;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if results.is_empty() || results[0].is_empty() {
+        return Ok(QueryResult {
+            columns: vec!["Result".into()],
+            rows: vec![vec![CellValue::Text("Command completed successfully".into())]],
+            elapsed_ms,
+            message: format!("Completed in {} ms", elapsed_ms),
+            source_schema: None,
+            source_table: None,
+            sql: sql.to_string(),
+        });
+    }
+
+    let first_set = &results[0];
+    let columns: Vec<String> = first_set[0]
+        .columns()
+        .iter()
+        .map(|c| c.name().to_string())
+        .collect();
+
+    let mut rows = Vec::with_capacity(first_set.len());
+    for row in first_set {
+        let mut cells = Vec::with_capacity(columns.len());
+        for col_data in row.cells() {
+            let cell = match col_data.1 {
+                ColumnData::U8(Some(v)) => CellValue::Int(*v as i64),
+                ColumnData::I16(Some(v)) => CellValue::Int(*v as i64),
+                ColumnData::I32(Some(v)) => CellValue::Int(*v as i64),
+                ColumnData::I64(Some(v)) => CellValue::Int(*v),
+                ColumnData::F32(Some(v)) => CellValue::Float(*v as f64),
+                ColumnData::F64(Some(v)) => CellValue::Float(*v),
+                ColumnData::Bit(Some(v)) => CellValue::Bool(*v),
+                ColumnData::String(Some(s)) => CellValue::Text(s.to_string()),
+                ColumnData::Binary(Some(b)) => CellValue::Bytes(b.to_vec()),
+                ColumnData::Numeric(Some(n)) => CellValue::Text(n.to_string()),
+                ColumnData::Guid(Some(g)) => CellValue::Text(g.to_string()),
+                ColumnData::Xml(Some(x)) => CellValue::Text(x.to_string()),
+                other => {
+                    // Handles NULL variants & date/time fallback formatting cleanly
+                    let dbg = format!("{:?}", other);
+                    if dbg.contains("None") {
+                        CellValue::Null
+                    } else {
+                        CellValue::Text(dbg)
+                    }
+                }
+            };
+            cells.push(cell);
+        }
+        rows.push(cells);
+    }
+
+    let count = rows.len();
+    Ok(QueryResult {
+        columns,
+        rows,
+        elapsed_ms,
+        message: format!("{} row(s) returned in {} ms", count, elapsed_ms),
+        source_schema,
+        source_table,
+        sql: sql.to_string(),
+    })
+}
