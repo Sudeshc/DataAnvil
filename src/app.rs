@@ -2855,6 +2855,83 @@ impl DataForgeApp {
         let mut open_in_sql: Option<(String, String)> = None;
         let mut jump_to_table: Option<(String, String)> = None;
 
+        // Pinned Top Table Mode Bar (Data | Structure | Index | FKs | DDL | Charts | Profiler | Docs / JSON)
+        // Always stays visible at the top with high-contrast tactile buttons!
+        tile_frame(p, Some(conn_col))
+            .fill(p.chrome_bg)
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui_engine_icon(ui, EngineIconKind::from(engine), 17.0, false);
+                    pill_badge(ui, conn_badge, conn_col.gamma_multiply(0.22), conn_col);
+                    if let TabKind::TableBrowser { active_subtab, .. } =
+                        &mut self.tabs[tab_idx].kind
+                    {
+                        let col_n = tbl_meta.as_ref().map(|t| t.columns.len()).unwrap_or(0);
+                        for (st, lbl) in [
+                            (TableBrowserSubTab::Data, "Data".to_string()),
+                            (TableBrowserSubTab::Columns, format!("Structure ({})", col_n)),
+                            (
+                                TableBrowserSubTab::Indexes,
+                                format!("Index ({})", tbl_idxs.len()),
+                            ),
+                            (
+                                TableBrowserSubTab::ForeignKeys,
+                                format!("FKs ({})", tbl_fks.len()),
+                            ),
+                            (TableBrowserSubTab::Ddl, "DDL".to_string()),
+                            (TableBrowserSubTab::Charts, "Charts".to_string()),
+                            (TableBrowserSubTab::Profiler, "Profiler".to_string()),
+                            (TableBrowserSubTab::Json, "Docs / JSON".to_string()),
+                        ] {
+                            let active = *active_subtab == st;
+                            let btn = egui::Button::new(
+                                RichText::new(lbl)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if active { Color32::WHITE } else { p.text_primary }),
+                            )
+                            .fill(if active { p.accent_solid } else { p.btn_bg })
+                            .stroke(Stroke::new(
+                                if active { 1.5_f32 } else { 1.2_f32 },
+                                if active { p.accent } else { p.btn_border },
+                            ))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(btn).clicked() {
+                                *active_subtab = st;
+                            }
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Open SQL").clicked() {
+                            open_in_sql = Some((
+                                format!("{}.sql", table_name),
+                                self.tabs[tab_idx].sql.clone(),
+                            ));
+                        }
+                        if ui.button("ER View").clicked() {
+                            self.focused_conn_id = Some(conn_id.clone());
+                            self.screen_mode = MainScreenMode::ErDiagram;
+                            if let Some(sess) = self.connected.get_mut(&conn_id) {
+                                let key = if schema_name.is_empty() {
+                                    table_name.clone()
+                                } else {
+                                    format!("{}.{}", schema_name, table_name)
+                                };
+                                sess.er_state.focus_table(&key, Vec2::new(760.0, 500.0));
+                            }
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+
+        let subtab = match &self.tabs[tab_idx].kind {
+            TabKind::TableBrowser { active_subtab, .. } => *active_subtab,
+            _ => subtab,
+        };
+
         // Clean TablePlus/Beekeeper Visual Filter Builder (only on Data subtab)
         if subtab == TableBrowserSubTab::Data {
             let mut apply_filter = false;
@@ -3050,9 +3127,8 @@ impl DataForgeApp {
             ui.add_space(6.0);
         }
 
-        // Main Table Sub-View Area
-        let mode_bar_h = 38.0;
-        let content_h = (ui.available_height() - mode_bar_h - 6.0).max(160.0);
+        // Main Table Sub-View Area (uses all remaining height cleanly!)
+        let content_h = ui.available_height().max(180.0);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), content_h),
             Layout::top_down(Align::LEFT),
@@ -3301,71 +3377,6 @@ impl DataForgeApp {
                 }
             },
         );
-
-        ui.add_space(4.0);
-
-        // TablePlus-Style Clean Bottom Mode Pill Bar (Data | Columns | Indexes | FKs | DDL | Charts | Profiler | JSON)
-        tile_frame(p, Some(conn_col))
-            .inner_margin(Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    pill_badge(ui, conn_badge, conn_col.gamma_multiply(0.22), conn_col);
-                    if let TabKind::TableBrowser { active_subtab, .. } =
-                        &mut self.tabs[tab_idx].kind
-                    {
-                        let col_n = tbl_meta.as_ref().map(|t| t.columns.len()).unwrap_or(0);
-                        for (st, lbl) in [
-                            (TableBrowserSubTab::Data, "Data".to_string()),
-                            (TableBrowserSubTab::Columns, format!("Structure ({})", col_n)),
-                            (
-                                TableBrowserSubTab::Indexes,
-                                format!("Index ({})", tbl_idxs.len()),
-                            ),
-                            (
-                                TableBrowserSubTab::ForeignKeys,
-                                format!("FKs ({})", tbl_fks.len()),
-                            ),
-                            (TableBrowserSubTab::Ddl, "DDL".to_string()),
-                            (TableBrowserSubTab::Charts, "Charts".to_string()),
-                            (TableBrowserSubTab::Profiler, "Profiler".to_string()),
-                            (TableBrowserSubTab::Json, "JSON".to_string()),
-                        ] {
-                            let active = *active_subtab == st;
-                            let btn = egui::Button::new(
-                                RichText::new(lbl)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(if active { Color32::WHITE } else { p.text_secondary }),
-                            )
-                            .fill(if active { p.accent_solid } else { p.subtle_bg })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5));
-                            if ui.add(btn).clicked() {
-                                *active_subtab = st;
-                            }
-                        }
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Open SQL").clicked() {
-                            open_in_sql =
-                                Some((format!("{}.sql", table_name), self.tabs[tab_idx].sql.clone()));
-                        }
-                        if ui.small_button("ER View").clicked() {
-                            self.focused_conn_id = Some(conn_id.clone());
-                            self.screen_mode = MainScreenMode::ErDiagram;
-                            if let Some(sess) = self.connected.get_mut(&conn_id) {
-                                let key = if schema_name.is_empty() {
-                                    table_name.clone()
-                                } else {
-                                    format!("{}.{}", schema_name, table_name)
-                                };
-                                sess.er_state.focus_table(&key, Vec2::new(760.0, 500.0));
-                            }
-                        }
-                    });
-                });
-            });
 
         if let Some(sql) = requery_sql {
             self.tabs[tab_idx].sql = sql;

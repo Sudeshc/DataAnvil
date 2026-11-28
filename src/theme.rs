@@ -19,6 +19,9 @@ pub struct StudioPalette {
     pub card_hover_bg: Color32,
     pub card_border: Color32,
     pub card_border_strong: Color32,
+    pub btn_bg: Color32,
+    pub btn_hover_bg: Color32,
+    pub btn_border: Color32,
     pub grid_line: Color32,
     pub subtle_bg: Color32,
     pub text_primary: Color32,
@@ -59,6 +62,9 @@ impl StudioPalette {
             card_hover_bg: Color32::from_rgb(40, 50, 68),
             card_border: Color32::from_rgb(56, 70, 92),
             card_border_strong: Color32::from_rgb(78, 96, 122),
+            btn_bg: Color32::from_rgb(42, 54, 76),
+            btn_hover_bg: Color32::from_rgb(56, 72, 100),
+            btn_border: Color32::from_rgb(88, 108, 140),
             grid_line: Color32::from_rgb(44, 55, 74),
             subtle_bg: Color32::from_rgb(22, 28, 40),
             text_primary: Color32::from_rgb(241, 245, 249),
@@ -98,6 +104,9 @@ impl StudioPalette {
             card_hover_bg: Color32::from_rgb(241, 245, 249),
             card_border: Color32::from_rgb(196, 206, 220),
             card_border_strong: Color32::from_rgb(148, 163, 184),
+            btn_bg: Color32::from_rgb(233, 240, 248),
+            btn_hover_bg: Color32::from_rgb(214, 228, 244),
+            btn_border: Color32::from_rgb(138, 158, 182),
             grid_line: Color32::from_rgb(221, 228, 236),
             subtle_bg: Color32::from_rgb(241, 245, 249),
             text_primary: Color32::from_rgb(15, 23, 42),
@@ -240,13 +249,13 @@ pub fn apply_studio_theme(ctx: &Context, dark_mode: bool) -> StudioPalette {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.card_border);
     visuals.widgets.noninteractive.corner_radius = r;
 
-    visuals.widgets.inactive.bg_fill = p.card_bg;
-    visuals.widgets.inactive.weak_bg_fill = p.card_bg;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.2_f32, p.card_border);
+    visuals.widgets.inactive.bg_fill = p.btn_bg;
+    visuals.widgets.inactive.weak_bg_fill = p.btn_bg;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.2_f32, p.btn_border);
     visuals.widgets.inactive.corner_radius = r;
 
-    visuals.widgets.hovered.bg_fill = p.card_hover_bg;
-    visuals.widgets.hovered.weak_bg_fill = p.card_hover_bg;
+    visuals.widgets.hovered.bg_fill = p.btn_hover_bg;
+    visuals.widgets.hovered.weak_bg_fill = p.btn_hover_bg;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, p.accent);
     visuals.widgets.hovered.corner_radius = r;
 
