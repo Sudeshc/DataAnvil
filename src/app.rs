@@ -75,7 +75,8 @@ enum WizardStep {
 enum WizardCategory {
     Engines,
     Sql,
-    Embedded,
+    Analytical,
+    EmbeddedNoSql,
     Templates,
 }
 
@@ -119,7 +120,7 @@ const WIZARD_DRIVERS: &[WizardDriverTile] = &[
         title: "MariaDB",
         subtitle: "Port 3306 • TLS",
         icon: EngineIconKind::MariaDb,
-        engine: EngineKind::MySql,
+        engine: EngineKind::MariaDb,
         categories: &[WizardCategory::Engines, WizardCategory::Sql],
         preset_id: None,
     },
@@ -133,12 +134,75 @@ const WIZARD_DRIVERS: &[WizardDriverTile] = &[
         preset_id: None,
     },
     WizardDriverTile {
+        id: "azuresql",
+        title: "Azure SQL",
+        subtitle: "Port 1433 • Cloud",
+        icon: EngineIconKind::AzureSql,
+        engine: EngineKind::AzureSql,
+        categories: &[WizardCategory::Engines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
         id: "sqlite",
         title: "SQLite",
         subtitle: "Local DB File",
         icon: EngineIconKind::Sqlite,
         engine: EngineKind::Sqlite,
-        categories: &[WizardCategory::Engines, WizardCategory::Embedded],
+        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "cockroachdb",
+        title: "CockroachDB",
+        subtitle: "Port 26257 • SQL",
+        icon: EngineIconKind::CockroachDb,
+        engine: EngineKind::CockroachDb,
+        categories: &[WizardCategory::Engines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "tidb",
+        title: "TiDB",
+        subtitle: "Port 4000 • SQL",
+        icon: EngineIconKind::TiDb,
+        engine: EngineKind::TiDb,
+        categories: &[WizardCategory::Engines, WizardCategory::Sql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "clickhouse",
+        title: "ClickHouse",
+        subtitle: "Port 8123 • OLAP",
+        icon: EngineIconKind::ClickHouse,
+        engine: EngineKind::ClickHouse,
+        categories: &[WizardCategory::Engines, WizardCategory::Analytical],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "redshift",
+        title: "Redshift",
+        subtitle: "Port 5439 • AWS",
+        icon: EngineIconKind::Redshift,
+        engine: EngineKind::Redshift,
+        categories: &[WizardCategory::Engines, WizardCategory::Analytical],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "timescaledb",
+        title: "TimescaleDB",
+        subtitle: "Port 5432 • Time",
+        icon: EngineIconKind::TimescaleDb,
+        engine: EngineKind::TimescaleDb,
+        categories: &[WizardCategory::Engines, WizardCategory::Analytical],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "redis",
+        title: "Redis / Valkey",
+        subtitle: "Port 6379 • KV",
+        icon: EngineIconKind::Redis,
+        engine: EngineKind::Redis,
+        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
         preset_id: None,
     },
     WizardDriverTile {
@@ -581,7 +645,7 @@ impl DataForgeApp {
         };
         if limit == 0 {
             format!("SELECT *\nFROM {}{};", qualified, where_sql)
-        } else if engine == EngineKind::MsSql {
+        } else if engine.is_tds_wire() {
             format!("SELECT TOP {} *\nFROM {}{};", limit, qualified, where_sql)
         } else {
             format!("SELECT *\nFROM {}{}\nLIMIT {};", qualified, where_sql, limit)
@@ -2274,12 +2338,7 @@ impl DataForgeApp {
                     )
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.hub_engine_filter, None, "Any Engine");
-                        for eng in [
-                            EngineKind::Postgres,
-                            EngineKind::MySql,
-                            EngineKind::MsSql,
-                            EngineKind::Sqlite,
-                        ] {
+                        for eng in EngineKind::all() {
                             ui.selectable_value(
                                 &mut self.hub_engine_filter,
                                 Some(eng),
@@ -4872,7 +4931,8 @@ impl DataForgeApp {
                                         let cats = [
                                             (WizardCategory::Engines, "Database Engines"),
                                             (WizardCategory::Sql, "Relational SQL"),
-                                            (WizardCategory::Embedded, "Embedded / File"),
+                                            (WizardCategory::Analytical, "Analytical / Cloud"),
+                                            (WizardCategory::EmbeddedNoSql, "Embedded & NoSQL"),
                                             (WizardCategory::Templates, "Quick Templates"),
                                         ];
                                         for (cat, lbl) in cats {
@@ -5024,12 +5084,7 @@ impl DataForgeApp {
 
                     WizardStep::ConfigureConnection => {
                         // Step 2 Header (matching DBeaver Screenshot 2 with crisp vector engine icon!)
-                        let driver_sub = match self.editing_profile.engine {
-                            EngineKind::Postgres => "Native Rust PostgreSQL driver (tokio-postgres + TLS)",
-                            EngineKind::MySql => "Native Rust MySQL / MariaDB driver (TLS)",
-                            EngineKind::MsSql => "Native Rust SQL Server TDS driver (tiberius + TLS)",
-                            EngineKind::Sqlite => "Bundled native SQLite engine (rusqlite)",
-                        };
+                        let driver_sub = self.editing_profile.engine.driver_subtitle();
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
@@ -5204,7 +5259,11 @@ impl DataForgeApp {
                                                 });
                                                 ui.end_row();
 
-                                                ui.label("Database:");
+                                                ui.label(if self.editing_profile.engine == EngineKind::Redis {
+                                                    "DB Index (0-15):"
+                                                } else {
+                                                    "Database:"
+                                                });
                                                 ui.add(
                                                     egui::TextEdit::singleline(
                                                         &mut self.editing_profile.database,

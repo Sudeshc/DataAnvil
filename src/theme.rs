@@ -142,10 +142,18 @@ impl StudioPalette {
 
     pub fn engine_color(&self, engine: EngineKind) -> Color32 {
         match engine {
-            EngineKind::Sqlite => self.teal,
-            EngineKind::Postgres => self.accent,
-            EngineKind::MySql => self.warning,
-            EngineKind::MsSql => self.purple,
+            EngineKind::Postgres => Color32::from_rgb(74, 144, 217),
+            EngineKind::MySql => Color32::from_rgb(0, 148, 186),
+            EngineKind::MariaDb => Color32::from_rgb(192, 118, 90),
+            EngineKind::MsSql => Color32::from_rgb(220, 62, 62),
+            EngineKind::AzureSql => Color32::from_rgb(0, 138, 224),
+            EngineKind::Sqlite => Color32::from_rgb(42, 168, 238),
+            EngineKind::CockroachDb => Color32::from_rgb(105, 51, 255),
+            EngineKind::TiDb => Color32::from_rgb(227, 12, 52),
+            EngineKind::ClickHouse => Color32::from_rgb(245, 196, 0),
+            EngineKind::Redshift => Color32::from_rgb(148, 88, 226),
+            EngineKind::TimescaleDb => Color32::from_rgb(253, 181, 21),
+            EngineKind::Redis => Color32::from_rgb(216, 44, 32),
         }
     }
 }

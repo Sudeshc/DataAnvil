@@ -10,7 +10,14 @@ pub enum EngineIconKind {
     MySql,
     MariaDb,
     MsSql,
+    AzureSql,
     Sqlite,
+    CockroachDb,
+    TiDb,
+    ClickHouse,
+    Redshift,
+    TimescaleDb,
+    Redis,
 }
 
 impl From<EngineKind> for EngineIconKind {
@@ -18,8 +25,16 @@ impl From<EngineKind> for EngineIconKind {
         match value {
             EngineKind::Postgres => Self::Postgres,
             EngineKind::MySql => Self::MySql,
+            EngineKind::MariaDb => Self::MariaDb,
             EngineKind::MsSql => Self::MsSql,
+            EngineKind::AzureSql => Self::AzureSql,
             EngineKind::Sqlite => Self::Sqlite,
+            EngineKind::CockroachDb => Self::CockroachDb,
+            EngineKind::TiDb => Self::TiDb,
+            EngineKind::ClickHouse => Self::ClickHouse,
+            EngineKind::Redshift => Self::Redshift,
+            EngineKind::TimescaleDb => Self::TimescaleDb,
+            EngineKind::Redis => Self::Redis,
         }
     }
 }
@@ -28,9 +43,8 @@ fn pt(r: Rect, x: f32, y: f32) -> Pos2 {
     pos2(r.left() + r.width() * x, r.top() + r.height() * y)
 }
 
-/// Allocates and paints a crisp vector database engine icon (Postgres elephant,
-/// MySQL dolphin, MariaDB seal, SQL Server drums, SQLite feather) with an optional
-/// DBeaver-style green checkmark badge when connected.
+/// Allocates and paints a crisp vector database engine icon faithful to each
+/// official database brand, with an optional live green checkmark badge.
 pub fn ui_engine_icon(ui: &mut Ui, kind: EngineIconKind, size: f32, connected_badge: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     paint_engine_icon(ui.painter(), rect, kind, connected_badge);
@@ -57,10 +71,9 @@ pub fn paint_engine_icon(
                 egui::StrokeKind::Inside,
             );
 
-            // Floppy left ear
             let ear = vec![
-                pt(rect, 0.22, 0.28),
-                pt(rect, 0.44, 0.20),
+                pt(rect, 0.21, 0.28),
+                pt(rect, 0.44, 0.19),
                 pt(rect, 0.42, 0.62),
                 pt(rect, 0.20, 0.56),
             ];
@@ -69,11 +82,7 @@ pub fn paint_engine_icon(
                 Color32::from_rgb(220, 236, 250),
                 Stroke::NONE,
             ));
-
-            // Head dome
             painter.circle_filled(pt(rect, 0.56, 0.39), rect.width() * 0.23, Color32::WHITE);
-
-            // Sweeping trunk curving down and right
             let trunk = vec![
                 pt(rect, 0.64, 0.46),
                 pt(rect, 0.72, 0.63),
@@ -84,14 +93,10 @@ pub fn paint_engine_icon(
                 trunk,
                 Stroke::new((rect.width() * 0.13).clamp(1.8, 5.2), Color32::WHITE),
             ));
-
-            // Ivory tusk
             painter.line_segment(
                 [pt(rect, 0.56, 0.57), pt(rect, 0.44, 0.72)],
                 Stroke::new(sw, Color32::from_rgb(200, 232, 255)),
             );
-
-            // Eye dot
             painter.circle_filled(
                 pt(rect, 0.62, 0.36),
                 (rect.width() * 0.048).clamp(0.9, 2.2),
@@ -100,7 +105,7 @@ pub fn paint_engine_icon(
         }
 
         EngineIconKind::MySql => {
-            // MySQL Deep Ocean Teal tile + Leaping Dolphin + Orange Accent Wave
+            // MySQL Deep Ocean Teal tile + Leaping Sakila Dolphin + Orange Wave
             let bg = Color32::from_rgb(0, 108, 143);
             let orange = Color32::from_rgb(242, 145, 17);
             painter.rect_filled(rect, CornerRadius::same(radius), bg);
@@ -111,7 +116,6 @@ pub fn paint_engine_icon(
                 egui::StrokeKind::Inside,
             );
 
-            // Arched leaping dolphin body
             let body = vec![
                 pt(rect, 0.18, 0.66),
                 pt(rect, 0.30, 0.40),
@@ -123,24 +127,18 @@ pub fn paint_engine_icon(
                 body,
                 Stroke::new((rect.width() * 0.14).clamp(1.8, 5.5), Color32::WHITE),
             ));
-
-            // Dorsal fin
             let fin = vec![
                 pt(rect, 0.46, 0.28),
                 pt(rect, 0.57, 0.14),
                 pt(rect, 0.60, 0.30),
             ];
             painter.add(Shape::convex_polygon(fin, Color32::WHITE, Stroke::NONE));
-
-            // Tail fluke
             let tail = vec![
                 pt(rect, 0.14, 0.60),
                 pt(rect, 0.26, 0.73),
                 pt(rect, 0.14, 0.76),
             ];
             painter.add(Shape::convex_polygon(tail, Color32::WHITE, Stroke::NONE));
-
-            // Warm MySQL orange wave bar
             let wave = vec![
                 pt(rect, 0.20, 0.81),
                 pt(rect, 0.48, 0.73),
@@ -153,36 +151,39 @@ pub fn paint_engine_icon(
         }
 
         EngineIconKind::MariaDb => {
-            // MariaDB Deep Navy tile + Stylized Seal silhouette
+            // MariaDB Deep Navy tile + Stylized Sea Lion silhouette
             let bg = Color32::from_rgb(28, 48, 92);
-            let seal = Color32::from_rgb(232, 162, 122);
+            let seal = Color32::from_rgb(228, 152, 112);
             painter.rect_filled(rect, CornerRadius::same(radius), bg);
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(radius),
-                Stroke::new(1.0_f32, Color32::from_rgb(100, 130, 190)),
+                Stroke::new(1.0_f32, Color32::from_rgb(104, 136, 198)),
                 egui::StrokeKind::Inside,
             );
 
-            // Arched seal torso + head
             let arc = vec![
-                pt(rect, 0.18, 0.72),
-                pt(rect, 0.36, 0.58),
-                pt(rect, 0.58, 0.42),
-                pt(rect, 0.72, 0.27),
-                pt(rect, 0.82, 0.31),
+                pt(rect, 0.16, 0.74),
+                pt(rect, 0.36, 0.60),
+                pt(rect, 0.58, 0.43),
+                pt(rect, 0.71, 0.25),
+                pt(rect, 0.84, 0.30),
             ];
             painter.add(Shape::line(
                 arc,
                 Stroke::new((rect.width() * 0.15).clamp(2.0, 5.8), seal),
             ));
-            // Flipper
             let flip = vec![
-                pt(rect, 0.44, 0.56),
-                pt(rect, 0.62, 0.74),
-                pt(rect, 0.42, 0.72),
+                pt(rect, 0.42, 0.56),
+                pt(rect, 0.64, 0.76),
+                pt(rect, 0.40, 0.74),
             ];
             painter.add(Shape::convex_polygon(flip, Color32::WHITE, Stroke::NONE));
+            painter.circle_filled(
+                pt(rect, 0.73, 0.27),
+                (rect.width() * 0.04).clamp(0.8, 1.8),
+                bg,
+            );
         }
 
         EngineIconKind::MsSql => {
@@ -200,7 +201,6 @@ pub fn paint_engine_icon(
             let right = rect.left() + rect.width() * 0.78;
             let stroke = Stroke::new(sw, Color32::WHITE);
 
-            // Top oval cap
             let top_cap = Rect::from_min_max(pt(rect, 0.22, 0.18), pt(rect, 0.78, 0.34));
             painter.rect_filled(
                 top_cap,
@@ -213,18 +213,20 @@ pub fn paint_engine_icon(
                 stroke,
                 egui::StrokeKind::Inside,
             );
-
-            // Vertical walls
             painter.line_segment(
-                [pos2(left, rect.top() + rect.height() * 0.26), pos2(left, rect.top() + rect.height() * 0.77)],
+                [
+                    pos2(left, rect.top() + rect.height() * 0.26),
+                    pos2(left, rect.top() + rect.height() * 0.77),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [pos2(right, rect.top() + rect.height() * 0.26), pos2(right, rect.top() + rect.height() * 0.77)],
+                [
+                    pos2(right, rect.top() + rect.height() * 0.26),
+                    pos2(right, rect.top() + rect.height() * 0.77),
+                ],
                 stroke,
             );
-
-            // Middle & bottom curved drum ribs
             for y in [0.50_f32, 0.65, 0.79] {
                 let rib = vec![
                     pt(rect, 0.22, y - 0.03),
@@ -235,8 +237,33 @@ pub fn paint_engine_icon(
             }
         }
 
+        EngineIconKind::AzureSql => {
+            // Microsoft Azure Blue tile + Cloud + Database Cylinder
+            let bg = Color32::from_rgb(0, 120, 212);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, Color32::from_rgb(80, 190, 255)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Stylized Azure cloud behind cylinder
+            let cloud_col = Color32::from_rgb(162, 224, 255);
+            painter.circle_filled(pt(rect, 0.34, 0.44), rect.width() * 0.16, cloud_col);
+            painter.circle_filled(pt(rect, 0.52, 0.34), rect.width() * 0.19, cloud_col);
+            painter.circle_filled(pt(rect, 0.70, 0.45), rect.width() * 0.14, cloud_col);
+
+            // Crisp white SQL cylinder foreground
+            let cyl_bg = Rect::from_min_max(pt(rect, 0.31, 0.44), pt(rect, 0.69, 0.82));
+            painter.rect_filled(cyl_bg, CornerRadius::same(3), Color32::WHITE);
+            let stroke = Stroke::new(sw, bg);
+            painter.line_segment([pt(rect, 0.33, 0.57), pt(rect, 0.67, 0.57)], stroke);
+            painter.line_segment([pt(rect, 0.33, 0.70), pt(rect, 0.67, 0.70)], stroke);
+        }
+
         EngineIconKind::Sqlite => {
-            // SQLite Cobalt-Sky Blue tile + Diagonal White Feather Quill (like DBeaver!)
+            // SQLite Cobalt-Sky Blue tile + Diagonal White Feather Quill (DBeaver style)
             let bg = Color32::from_rgb(15, 128, 204);
             let light_blue = Color32::from_rgb(138, 212, 255);
             painter.rect_filled(rect, CornerRadius::same(radius), bg);
@@ -247,15 +274,12 @@ pub fn paint_engine_icon(
                 egui::StrokeKind::Inside,
             );
 
-            // Subtle top-left blue highlight panel
             let inner = Rect::from_min_max(pt(rect, 0.10, 0.10), pt(rect, 0.64, 0.68));
             painter.rect_filled(
                 inner,
                 CornerRadius::same((radius / 2).max(2)),
                 Color32::from_rgb(48, 162, 232),
             );
-
-            // Diagonal feather plume body
             let feather = vec![
                 pt(rect, 0.22, 0.80),
                 pt(rect, 0.36, 0.44),
@@ -265,12 +289,218 @@ pub fn paint_engine_icon(
                 pt(rect, 0.46, 0.68),
             ];
             painter.add(Shape::convex_polygon(feather, Color32::WHITE, Stroke::NONE));
-
-            // Central quill shaft line
             painter.line_segment(
                 [pt(rect, 0.19, 0.84), pt(rect, 0.77, 0.23)],
                 Stroke::new(sw, light_blue),
             );
+        }
+
+        EngineIconKind::CockroachDb => {
+            // CockroachDB Dark Slate tile + Iconic Bright Green/Purple Winged Emblem
+            let bg = Color32::from_rgb(28, 36, 52);
+            let green = Color32::from_rgb(46, 213, 115);
+            let violet = Color32::from_rgb(122, 76, 255);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, violet),
+                egui::StrokeKind::Inside,
+            );
+
+            // Left & right symmetric angular wings
+            let left_wing = vec![
+                pt(rect, 0.47, 0.30),
+                pt(rect, 0.17, 0.22),
+                pt(rect, 0.22, 0.62),
+                pt(rect, 0.47, 0.80),
+            ];
+            let right_wing = vec![
+                pt(rect, 0.53, 0.30),
+                pt(rect, 0.83, 0.22),
+                pt(rect, 0.78, 0.62),
+                pt(rect, 0.53, 0.80),
+            ];
+            painter.add(Shape::convex_polygon(left_wing, green, Stroke::NONE));
+            painter.add(Shape::convex_polygon(right_wing, violet, Stroke::NONE));
+            // Antennae V
+            painter.line_segment([pt(rect, 0.50, 0.32), pt(rect, 0.36, 0.15)], Stroke::new(sw, Color32::WHITE));
+            painter.line_segment([pt(rect, 0.50, 0.32), pt(rect, 0.64, 0.15)], Stroke::new(sw, Color32::WHITE));
+        }
+
+        EngineIconKind::TiDb => {
+            // TiDB Crimson Red tile + White Isometric Hexagon Cube with Inner Cutout
+            let bg = Color32::from_rgb(227, 12, 52);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, Color32::from_rgb(255, 108, 132)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Outer hexagon
+            let hex = vec![
+                pt(rect, 0.50, 0.14),
+                pt(rect, 0.82, 0.32),
+                pt(rect, 0.82, 0.68),
+                pt(rect, 0.50, 0.86),
+                pt(rect, 0.18, 0.68),
+                pt(rect, 0.18, 0.32),
+            ];
+            painter.add(Shape::convex_polygon(hex, Color32::WHITE, Stroke::NONE));
+
+            // Inner cube "T" + right facet cutout in crimson
+            let inner_top = vec![
+                pt(rect, 0.50, 0.30),
+                pt(rect, 0.68, 0.40),
+                pt(rect, 0.50, 0.50),
+                pt(rect, 0.32, 0.40),
+            ];
+            painter.add(Shape::convex_polygon(inner_top, bg, Stroke::NONE));
+            painter.line_segment(
+                [pt(rect, 0.50, 0.50), pt(rect, 0.50, 0.78)],
+                Stroke::new((rect.width() * 0.11).clamp(1.6, 4.0), bg),
+            );
+        }
+
+        EngineIconKind::ClickHouse => {
+            // ClickHouse Charcoal tile + Iconic 5 Vertical Yellow & Red Bars
+            let bg = Color32::from_rgb(26, 26, 30);
+            let yellow = Color32::from_rgb(255, 204, 1);
+            let red = Color32::from_rgb(255, 34, 34);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, Color32::from_rgb(95, 86, 32)),
+                egui::StrokeKind::Inside,
+            );
+
+            let xs = [0.16_f32, 0.31, 0.46, 0.61, 0.76];
+            let bw = 0.09_f32;
+            // Bar 1: Yellow top + Red bottom signature tip
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, xs[0], 0.18), pt(rect, xs[0] + bw, 0.66)),
+                CornerRadius::same(1),
+                yellow,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, xs[0], 0.67), pt(rect, xs[0] + bw, 0.82)),
+                CornerRadius::same(1),
+                red,
+            );
+            // Bars 2, 3, 4: Full yellow bars
+            for x in &xs[1..4] {
+                painter.rect_filled(
+                    Rect::from_min_max(pt(rect, *x, 0.18), pt(rect, *x + bw, 0.82)),
+                    CornerRadius::same(1),
+                    yellow,
+                );
+            }
+            // Bar 5: Shorter centered yellow bar
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, xs[4], 0.38), pt(rect, xs[4] + bw, 0.62)),
+                CornerRadius::same(1),
+                yellow,
+            );
+        }
+
+        EngineIconKind::Redshift => {
+            // Amazon Redshift AWS Purple tile + Split Cylindrical Prism & Wings
+            let bg = Color32::from_rgb(112, 58, 186);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, Color32::from_rgb(174, 130, 240)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Central tall prism
+            let center = Rect::from_min_max(pt(rect, 0.38, 0.18), pt(rect, 0.62, 0.82));
+            painter.rect_filled(center, CornerRadius::same(2), Color32::WHITE);
+
+            // Left & right angled warehouse wing cylinders
+            let lw = vec![
+                pt(rect, 0.32, 0.28),
+                pt(rect, 0.18, 0.34),
+                pt(rect, 0.18, 0.66),
+                pt(rect, 0.32, 0.72),
+            ];
+            let rw = vec![
+                pt(rect, 0.68, 0.28),
+                pt(rect, 0.82, 0.34),
+                pt(rect, 0.82, 0.66),
+                pt(rect, 0.68, 0.72),
+            ];
+            let wing_col = Color32::from_rgb(225, 206, 255);
+            painter.add(Shape::convex_polygon(lw, wing_col, Stroke::NONE));
+            painter.add(Shape::convex_polygon(rw, wing_col, Stroke::NONE));
+        }
+
+        EngineIconKind::TimescaleDb => {
+            // TimescaleDB Dark Slate tile + Iconic Amber-Gold Ascending Time Bars
+            let bg = Color32::from_rgb(24, 26, 32);
+            let gold = Color32::from_rgb(253, 181, 21);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, Color32::from_rgb(156, 120, 26)),
+                egui::StrokeKind::Inside,
+            );
+
+            let bars = [
+                (0.18_f32, 0.60_f32, 0.80_f32),
+                (0.36, 0.46, 0.80),
+                (0.54, 0.32, 0.80),
+                (0.72, 0.18, 0.80),
+            ];
+            for (x, top, bot) in bars {
+                painter.rect_filled(
+                    Rect::from_min_max(pt(rect, x, top), pt(rect, x + 0.11, bot)),
+                    CornerRadius::same(2),
+                    gold,
+                );
+            }
+        }
+
+        EngineIconKind::Redis => {
+            // Redis Iconic Crimson 3-Tier Stacked Isometric Diamond Cube
+            let bg = Color32::from_rgb(164, 24, 20);
+            let bright = Color32::from_rgb(220, 56, 44);
+            let dark = Color32::from_rgb(122, 16, 14);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, Color32::from_rgb(248, 108, 98)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Bottom & middle stacked diamond layers
+            for (dy, col) in [(0.18_f32, dark), (0.09, Color32::from_rgb(186, 34, 26))] {
+                let d = vec![
+                    pt(rect, 0.50, 0.24 + dy),
+                    pt(rect, 0.84, 0.42 + dy),
+                    pt(rect, 0.50, 0.60 + dy),
+                    pt(rect, 0.16, 0.42 + dy),
+                ];
+                painter.add(Shape::convex_polygon(d, col, Stroke::new(0.8_f32, Color32::from_rgb(255, 190, 185))));
+            }
+            // Top bright diamond face
+            let top = vec![
+                pt(rect, 0.50, 0.20),
+                pt(rect, 0.84, 0.38),
+                pt(rect, 0.50, 0.56),
+                pt(rect, 0.16, 0.38),
+            ];
+            painter.add(Shape::convex_polygon(top, bright, Stroke::new(1.0_f32, Color32::WHITE)));
+            // Crisp white star/dot markers on top face
+            painter.circle_filled(pt(rect, 0.50, 0.33), (rect.width() * 0.055).max(1.1), Color32::WHITE);
+            painter.circle_filled(pt(rect, 0.36, 0.41), (rect.width() * 0.045).max(1.0), Color32::WHITE);
+            painter.circle_filled(pt(rect, 0.64, 0.41), (rect.width() * 0.045).max(1.0), Color32::WHITE);
         }
     }
 
@@ -307,7 +537,6 @@ pub fn paint_chevron(painter: &egui::Painter, rect: Rect, openness: f32, color: 
         )
     };
 
-    // Crisp `>` chevron centered at origin
     let pts = vec![
         rot(-r * 0.45, -r * 0.95),
         rot(r * 0.55, 0.0),

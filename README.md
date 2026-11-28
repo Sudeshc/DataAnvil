@@ -2,12 +2,11 @@
 
 A blazing-fast, native **Universal Database GUI Studio** built in **Rust** (`egui` / `eframe`) for Windows 11 — designed as a lightweight, visually enhanced alternative to DBeaver with zero JVM overhead.
 
-## Supported Database Engines
+## Supported Database Engines (12 Native Drivers)
 
-- **SQLite** — Bundled zero-setup engine (`rusqlite`) + automatic first-run **Sample E-Commerce Analytics Database** with 6 relational tables, foreign keys, views, and JSON columns
-- **PostgreSQL** — Native async driver (`tokio-postgres`) with Windows Schannel TLS/SSL
-- **MySQL / MariaDB** — Native driver (`mysql`) with Windows Schannel TLS/SSL
-- **Microsoft SQL Server (MSSQL)** — Pure-Rust TDS driver (`tiberius`) with Windows Schannel TLS/SSL
+- **Relational SQL**: **PostgreSQL**, **MySQL**, **MariaDB**, **SQL Server (MSSQL)**, **Azure SQL**, **CockroachDB**, and **TiDB** — native Rust drivers with Windows Schannel TLS/SSL
+- **Analytical & Cloud Warehouses**: **ClickHouse** (native HTTP/HTTPS `JSONCompact` driver), **Amazon Redshift**, and **TimescaleDB**
+- **Embedded & Key-Value / NoSQL**: **SQLite** (bundled zero-setup `rusqlite` + automatic first-run **Sample E-Commerce Analytics Database**) and **Redis / Valkey** (native RESP2 TCP/TLS driver with keyspace browser + CLI query tab)
 
 ## Key Features & Visual Enhancements
 

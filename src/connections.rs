@@ -163,20 +163,32 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
     }
 
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid connection URI: {}", e))?;
-    let engine = match parsed.scheme().to_lowercase().as_str() {
+    let scheme = parsed.scheme().to_lowercase();
+    let engine = match scheme.as_str() {
         "postgres" | "postgresql" => EngineKind::Postgres,
-        "mysql" | "mariadb" => EngineKind::MySql,
+        "cockroach" | "cockroachdb" => EngineKind::CockroachDb,
+        "redshift" => EngineKind::Redshift,
+        "timescale" | "timescaledb" => EngineKind::TimescaleDb,
+        "mysql" => EngineKind::MySql,
+        "mariadb" => EngineKind::MariaDb,
+        "tidb" => EngineKind::TiDb,
         "mssql" | "sqlserver" => EngineKind::MsSql,
+        "azuresql" => EngineKind::AzureSql,
+        "clickhouse" | "clickhouses" => EngineKind::ClickHouse,
+        "redis" | "rediss" | "valkey" => EngineKind::Redis,
         "sqlite" => EngineKind::Sqlite,
         other => {
             return Err(format!(
-                "Unsupported URI scheme '{}'. Expected postgres://, mysql://, mssql://, or sqlite://",
+                "Unsupported URI scheme '{}'. Expected postgres://, mysql://, mariadb://, mssql://, clickhouse://, redis://, cockroachdb://, redshift://, tidb://, or sqlite://",
                 other
             ));
         }
     };
 
     let mut profile = ConnectionProfile::new_default(engine);
+    if scheme == "rediss" || scheme == "clickhouses" {
+        profile.ssl_mode = SslMode::Require;
+    }
     if let Some(host) = parsed.host_str() {
         profile.host = host.to_string();
     }
@@ -324,5 +336,23 @@ mod tests {
         let sq = parse_connection_uri("sqlite:///C:/data/app.sqlite").expect("sqlite uri");
         assert_eq!(sq.engine, EngineKind::Sqlite);
         assert_eq!(sq.file_path, "C:/data/app.sqlite");
+
+        let ch = parse_connection_uri("clickhouse://default:pass@127.0.0.1:8123/analytics")
+            .expect("clickhouse uri");
+        assert_eq!(ch.engine, EngineKind::ClickHouse);
+        assert_eq!(ch.database, "analytics");
+
+        let rd = parse_connection_uri("rediss://:secret@cache.internal:6379/2").expect("redis uri");
+        assert_eq!(rd.engine, EngineKind::Redis);
+        assert_eq!(rd.database, "2");
+        assert_eq!(rd.ssl_mode, SslMode::Require);
+
+        let cr = parse_connection_uri("cockroachdb://root@127.0.0.1:26257/defaultdb")
+            .expect("cockroach uri");
+        assert_eq!(cr.engine, EngineKind::CockroachDb);
+        assert_eq!(cr.port, 26257);
+
+        let md = parse_connection_uri("mariadb://root:pw@127.0.0.1:3306/app").expect("mariadb uri");
+        assert_eq!(md.engine, EngineKind::MariaDb);
     }
 }

@@ -104,14 +104,14 @@ pub fn build_visual_where_sql(rules: &[VisualFilterRule], engine: EngineKind) ->
             FilterOp::Equals => format!("{} = {}", col_q, sql_val),
             FilterOp::NotEquals => format!("{} <> {}", col_q, sql_val),
             FilterOp::Contains => {
-                if engine == EngineKind::Postgres {
+                if engine.is_postgres_wire() {
                     format!("CAST({} AS TEXT) ILIKE '%{}%'", col_q, escaped)
                 } else {
                     format!("{} LIKE '%{}%'", col_q, escaped)
                 }
             }
             FilterOp::StartsWith => {
-                if engine == EngineKind::Postgres {
+                if engine.is_postgres_wire() {
                     format!("CAST({} AS TEXT) ILIKE '{}%'", col_q, escaped)
                 } else {
                     format!("{} LIKE '{}%'", col_q, escaped)

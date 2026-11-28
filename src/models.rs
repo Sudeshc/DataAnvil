@@ -3,50 +3,134 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Supported universal SQL database engines.
+/// Supported universal database engines (all 12 backed by native Rust drivers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EngineKind {
-    Sqlite,
     Postgres,
     MySql,
+    MariaDb,
     MsSql,
+    AzureSql,
+    Sqlite,
+    CockroachDb,
+    TiDb,
+    ClickHouse,
+    Redshift,
+    TimescaleDb,
+    Redis,
 }
 
 impl EngineKind {
+    pub fn all() -> [EngineKind; 12] {
+        [
+            EngineKind::Postgres,
+            EngineKind::MySql,
+            EngineKind::MariaDb,
+            EngineKind::MsSql,
+            EngineKind::AzureSql,
+            EngineKind::Sqlite,
+            EngineKind::CockroachDb,
+            EngineKind::TiDb,
+            EngineKind::ClickHouse,
+            EngineKind::Redshift,
+            EngineKind::TimescaleDb,
+            EngineKind::Redis,
+        ]
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            EngineKind::Sqlite => "SQLite",
             EngineKind::Postgres => "PostgreSQL",
-            EngineKind::MySql => "MySQL / MariaDB",
-            EngineKind::MsSql => "SQL Server (MSSQL)",
+            EngineKind::MySql => "MySQL",
+            EngineKind::MariaDb => "MariaDB",
+            EngineKind::MsSql => "SQL Server",
+            EngineKind::AzureSql => "Azure SQL",
+            EngineKind::Sqlite => "SQLite",
+            EngineKind::CockroachDb => "CockroachDB",
+            EngineKind::TiDb => "TiDB",
+            EngineKind::ClickHouse => "ClickHouse",
+            EngineKind::Redshift => "Amazon Redshift",
+            EngineKind::TimescaleDb => "TimescaleDB",
+            EngineKind::Redis => "Redis / Valkey",
         }
     }
 
     pub fn short_badge(self) -> &'static str {
         match self {
-            EngineKind::Sqlite => "SQLITE",
             EngineKind::Postgres => "PG",
             EngineKind::MySql => "MYSQL",
+            EngineKind::MariaDb => "MARIA",
             EngineKind::MsSql => "MSSQL",
+            EngineKind::AzureSql => "AZURE",
+            EngineKind::Sqlite => "SQLITE",
+            EngineKind::CockroachDb => "CRDB",
+            EngineKind::TiDb => "TIDB",
+            EngineKind::ClickHouse => "CH",
+            EngineKind::Redshift => "RS",
+            EngineKind::TimescaleDb => "TSDB",
+            EngineKind::Redis => "REDIS",
+        }
+    }
+
+    pub fn driver_subtitle(self) -> &'static str {
+        match self {
+            EngineKind::Postgres => "Native Rust PostgreSQL driver (tokio-postgres + TLS)",
+            EngineKind::MySql => "Native Rust MySQL driver (TLS)",
+            EngineKind::MariaDb => "Native Rust MariaDB driver (MySQL protocol + TLS)",
+            EngineKind::MsSql => "Native Rust SQL Server TDS driver (tiberius + TLS)",
+            EngineKind::AzureSql => "Native Rust Azure SQL TDS driver (TLS Required)",
+            EngineKind::Sqlite => "Bundled native SQLite engine (rusqlite)",
+            EngineKind::CockroachDb => "Native Rust CockroachDB driver (PostgreSQL wire + TLS)",
+            EngineKind::TiDb => "Native Rust TiDB driver (MySQL wire + TLS)",
+            EngineKind::ClickHouse => "Native Rust ClickHouse HTTP/HTTPS JSONCompact driver",
+            EngineKind::Redshift => "Native Rust Amazon Redshift driver (PostgreSQL wire + TLS)",
+            EngineKind::TimescaleDb => "Native Rust TimescaleDB driver (PostgreSQL wire + TLS)",
+            EngineKind::Redis => "Native Rust Redis / Valkey RESP2 driver (TCP + TLS)",
         }
     }
 
     pub fn default_port(self) -> u16 {
         match self {
             EngineKind::Sqlite => 0,
-            EngineKind::Postgres => 5432,
-            EngineKind::MySql => 3306,
-            EngineKind::MsSql => 1433,
+            EngineKind::Postgres | EngineKind::TimescaleDb => 5432,
+            EngineKind::MySql | EngineKind::MariaDb => 3306,
+            EngineKind::MsSql | EngineKind::AzureSql => 1433,
+            EngineKind::CockroachDb => 26257,
+            EngineKind::TiDb => 4000,
+            EngineKind::ClickHouse => 8123,
+            EngineKind::Redshift => 5439,
+            EngineKind::Redis => 6379,
         }
     }
 
+    pub fn is_postgres_wire(self) -> bool {
+        matches!(
+            self,
+            EngineKind::Postgres
+                | EngineKind::CockroachDb
+                | EngineKind::Redshift
+                | EngineKind::TimescaleDb
+        )
+    }
+
+    pub fn is_mysql_wire(self) -> bool {
+        matches!(
+            self,
+            EngineKind::MySql | EngineKind::MariaDb | EngineKind::TiDb
+        )
+    }
+
+    pub fn is_tds_wire(self) -> bool {
+        matches!(self, EngineKind::MsSql | EngineKind::AzureSql)
+    }
+
     pub fn quote_ident(self, ident: &str) -> String {
-        match self {
-            EngineKind::MySql => format!("`{}`", ident.replace('`', "``")),
-            EngineKind::MsSql => format!("[{}]", ident.replace(']', "]]")),
-            EngineKind::Sqlite | EngineKind::Postgres => {
-                format!("\"{}\"", ident.replace('"', "\"\""))
-            }
+        if self.is_mysql_wire() || self == EngineKind::ClickHouse {
+            format!("`{}`", ident.replace('`', "``"))
+        } else if self.is_tds_wire() {
+            format!("[{}]", ident.replace(']', "]]"))
+        } else {
+            format!("\"{}\"", ident.replace('"', "\"\""))
         }
     }
 }
@@ -170,19 +254,30 @@ impl ConnectionProfile {
             host: "127.0.0.1".to_string(),
             port: engine.default_port(),
             database: match engine {
-                EngineKind::Postgres => "postgres".to_string(),
-                EngineKind::MsSql => "master".to_string(),
+                EngineKind::Postgres | EngineKind::TimescaleDb => "postgres".to_string(),
+                EngineKind::CockroachDb | EngineKind::ClickHouse => "default".to_string(),
+                EngineKind::Redshift => "dev".to_string(),
+                EngineKind::MsSql | EngineKind::AzureSql => "master".to_string(),
+                EngineKind::Redis => "0".to_string(),
                 _ => String::new(),
             },
             username: match engine {
-                EngineKind::Postgres => "postgres".to_string(),
-                EngineKind::MySql => "root".to_string(),
-                EngineKind::MsSql => "sa".to_string(),
-                EngineKind::Sqlite => String::new(),
+                EngineKind::Postgres | EngineKind::TimescaleDb => "postgres".to_string(),
+                EngineKind::MySql | EngineKind::MariaDb | EngineKind::TiDb | EngineKind::CockroachDb => {
+                    "root".to_string()
+                }
+                EngineKind::MsSql | EngineKind::AzureSql => "sa".to_string(),
+                EngineKind::ClickHouse => "default".to_string(),
+                EngineKind::Redshift => "awsuser".to_string(),
+                EngineKind::Sqlite | EngineKind::Redis => String::new(),
             },
             password: String::new(),
             save_password: true,
-            ssl_mode: SslMode::Prefer,
+            ssl_mode: if matches!(engine, EngineKind::AzureSql | EngineKind::Redshift) {
+                SslMode::Require
+            } else {
+                SslMode::Prefer
+            },
             trust_server_cert: true,
             ssh_tunnel: SshTunnelConfig::default(),
         }

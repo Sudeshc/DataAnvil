@@ -1,9 +1,11 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+pub mod clickhouse;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
+pub mod redis;
 pub mod sqlite;
 
 use crate::connections::{open_ssh_tunnel, ActiveSshTunnel};
@@ -95,6 +97,8 @@ enum ActiveBackend {
     Postgres(tokio_postgres::Client),
     MySql(::mysql::Conn),
     MsSql(Box<mssql::MssqlClient>),
+    ClickHouse(clickhouse::ClickHouseClient),
+    Redis(Box<redis::RedisClient>),
 }
 
 struct LiveSession {
@@ -119,7 +123,8 @@ pub fn is_mutating_sql(sql: &str) -> bool {
 
     const MUTATING_KEYWORDS: &[&str] = &[
         "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE", "CREATE", "REPLACE", "MERGE",
-        "GRANT", "REVOKE", "VACUUM", "ATTACH", "DETACH",
+        "GRANT", "REVOKE", "VACUUM", "ATTACH", "DETACH", "FLUSHDB", "FLUSHALL", "DEL", "HSET",
+        "LPUSH", "RPUSH", "SADD", "ZADD",
     ];
     tokens.iter().any(|t| MUTATING_KEYWORDS.contains(t))
 }
@@ -383,17 +388,26 @@ async fn open_session(profile: &ConnectionProfile) -> Result<LiveSession, String
 
     let backend = match profile.engine {
         EngineKind::Sqlite => ActiveBackend::Sqlite(sqlite::open_sqlite(&profile.file_path)?),
-        EngineKind::Postgres => ActiveBackend::Postgres(
+        e if e.is_postgres_wire() => ActiveBackend::Postgres(
             postgres::connect_postgres(profile, host_override, port_override).await?,
         ),
-        EngineKind::MySql => ActiveBackend::MySql(mysql::connect_mysql(
+        e if e.is_mysql_wire() => ActiveBackend::MySql(mysql::connect_mysql(
             profile,
             host_override,
             port_override,
         )?),
-        EngineKind::MsSql => ActiveBackend::MsSql(Box::new(
+        e if e.is_tds_wire() => ActiveBackend::MsSql(Box::new(
             mssql::connect_mssql(profile, host_override, port_override).await?,
         )),
+        EngineKind::ClickHouse => ActiveBackend::ClickHouse(
+            clickhouse::ClickHouseClient::connect(profile, host_override, port_override).await?,
+        ),
+        EngineKind::Redis => ActiveBackend::Redis(Box::new(redis::RedisClient::connect(
+            profile,
+            host_override,
+            port_override,
+        )?)),
+        _ => unreachable!(),
     };
 
     Ok(LiveSession {
@@ -415,6 +429,8 @@ async fn introspect_session(sess: &mut LiveSession) -> Result<SchemaGraph, Strin
         ActiveBackend::Postgres(client) => postgres::introspect_postgres(client, &db_label).await,
         ActiveBackend::MySql(conn) => mysql::introspect_mysql(conn, &sess.profile.database),
         ActiveBackend::MsSql(client) => mssql::introspect_mssql(client, &db_label).await,
+        ActiveBackend::ClickHouse(client) => client.introspect().await,
+        ActiveBackend::Redis(client) => client.introspect(),
     }
 }
 
@@ -431,6 +447,10 @@ async fn run_query_on_session(sess: &mut LiveSession, sql: &str) -> Result<Query
         ActiveBackend::MsSql(client) => {
             mssql::execute_mssql_query(client, sql, src_schema, src_table).await
         }
+        ActiveBackend::ClickHouse(client) => {
+            client.execute_query(sql, src_schema, src_table).await
+        }
+        ActiveBackend::Redis(client) => client.execute_command(sql),
     }
 }
 
@@ -447,11 +467,13 @@ async fn run_explain_on_session(sess: &mut LiveSession, sql: &str) -> Result<Que
             }
             res
         }
+        ActiveBackend::Redis(_) => Err("EXPLAIN is not applicable to Redis key-value commands.".into()),
         _ => {
             let explain_sql = match sess.profile.engine {
                 EngineKind::Sqlite => format!("EXPLAIN QUERY PLAN {}", trimmed),
-                EngineKind::Postgres | EngineKind::MySql => format!("EXPLAIN {}", trimmed),
-                EngineKind::MsSql => trimmed.to_string(),
+                EngineKind::ClickHouse => format!("EXPLAIN {}", trimmed),
+                e if e.is_postgres_wire() || e.is_mysql_wire() => format!("EXPLAIN {}", trimmed),
+                _ => trimmed.to_string(),
             };
             run_query_on_session(sess, &explain_sql).await
         }
