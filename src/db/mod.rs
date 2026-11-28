@@ -260,18 +260,7 @@ pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEve
                 DbCommand::ExplainQuery { tab_id, sql } => {
                     let result = match session.as_mut() {
                         None => Err("No active database connection.".into()),
-                        Some(sess) => {
-                            let explain_sql = match sess.profile.engine {
-                                EngineKind::Sqlite => format!("EXPLAIN QUERY PLAN {}", sql.trim()),
-                                EngineKind::Postgres => format!("EXPLAIN {}", sql.trim()),
-                                EngineKind::MySql => format!("EXPLAIN {}", sql.trim()),
-                                EngineKind::MsSql => format!(
-                                    "SET SHOWPLAN_TEXT ON; {}; SET SHOWPLAN_TEXT OFF;",
-                                    sql.trim().trim_end_matches(';')
-                                ),
-                            };
-                            rt.block_on(run_query_on_session(sess, &explain_sql))
-                        }
+                        Some(sess) => rt.block_on(run_explain_on_session(sess, &sql)),
                     };
                     let _ = evt_tx.send(DbEvent::ExplainFinished { tab_id, result });
                     ctx.request_repaint();
@@ -393,9 +382,35 @@ async fn run_query_on_session(sess: &mut LiveSession, sql: &str) -> Result<Query
     }
 }
 
+async fn run_explain_on_session(sess: &mut LiveSession, sql: &str) -> Result<QueryResult, String> {
+    let trimmed = sql.trim().trim_end_matches(';');
+    match &mut sess.backend {
+        ActiveBackend::MsSql(client) => {
+            // MSSQL requires `SET SHOWPLAN_TEXT ON` as its own batch
+            if let Ok(s) = client.simple_query("SET SHOWPLAN_TEXT ON").await {
+                let _ = s.into_results().await;
+            }
+            let res = mssql::execute_mssql_query(client, trimmed, None, None).await;
+            if let Ok(s) = client.simple_query("SET SHOWPLAN_TEXT OFF").await {
+                let _ = s.into_results().await;
+            }
+            res
+        }
+        _ => {
+            let explain_sql = match sess.profile.engine {
+                EngineKind::Sqlite => format!("EXPLAIN QUERY PLAN {}", trimmed),
+                EngineKind::Postgres | EngineKind::MySql => format!("EXPLAIN {}", trimmed),
+                EngineKind::MsSql => trimmed.to_string(),
+            };
+            run_query_on_session(sess, &explain_sql).await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connections::docker_dev_profiles;
 
     #[test]
     fn read_only_guard_detects_mutating_statements() {
@@ -418,5 +433,111 @@ mod tests {
 
         let (_, t3) = detect_source_table("SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id;");
         assert_eq!(t3, None);
+    }
+
+    /// End-to-end live integration test against the real Docker Compose stack
+    /// (`docker/docker-compose.yml`: PostgreSQL 16, MySQL 8.4, SQL Server 2022).
+    /// Run with: `cargo test live_docker_all_three_engines -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_docker_all_three_engines() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let profiles = docker_dev_profiles();
+
+        // 1. PostgreSQL 16 live test
+        let pg = &profiles[0];
+        rt.block_on(async {
+            let mut sess = open_session(pg).await.expect("connect Docker PostgreSQL 16");
+            let schema = introspect_session(&mut sess).await.expect("introspect Postgres");
+            println!(
+                "[Postgres] {} | {} tables/views | {} FKs",
+                schema.server_version,
+                schema.tables.len(),
+                schema.foreign_keys.len()
+            );
+            assert!(schema.tables.len() >= 4, "expected departments, employees, projects, v_department_payroll");
+            assert!(schema.foreign_keys.len() >= 3, "expected 3 FK constraints in Postgres");
+
+            let res = run_query_on_session(
+                &mut sess,
+                "SELECT full_name, salary, hired_on, metadata FROM employees ORDER BY employee_id LIMIT 3",
+            )
+            .await
+            .expect("query Postgres employees");
+            assert_eq!(res.rows.len(), 3);
+            assert_eq!(res.rows[0][0].display_text(), "Aarav Patel");
+            assert!(res.rows[0][1].as_f64().unwrap_or(0.0) > 100000.0, "NUMERIC decoded: {:?}", res.rows[0][1]);
+            assert_eq!(res.rows[0][2].display_text(), "2023-03-15");
+            assert!(res.rows[0][3].display_text().contains("rust"), "JSONB decoded: {:?}", res.rows[0][3]);
+
+            let plan = run_explain_on_session(&mut sess, "SELECT * FROM v_department_payroll")
+                .await
+                .expect("EXPLAIN Postgres");
+            assert!(!plan.rows.is_empty());
+        });
+
+        // 2. MySQL 8.4 live test
+        let my = &profiles[1];
+        rt.block_on(async {
+            let mut sess = open_session(my).await.expect("connect Docker MySQL 8.4");
+            let schema = introspect_session(&mut sess).await.expect("introspect MySQL");
+            println!(
+                "[MySQL]    {} | {} tables/views | {} FKs",
+                schema.server_version,
+                schema.tables.len(),
+                schema.foreign_keys.len()
+            );
+            assert!(schema.tables.len() >= 4);
+            assert!(schema.foreign_keys.len() >= 2);
+
+            let res = run_query_on_session(
+                &mut sess,
+                "SELECT code, city, total_units, inventory_value FROM v_warehouse_valuation",
+            )
+            .await
+            .expect("query MySQL view");
+            assert_eq!(res.rows.len(), 4);
+            assert!(res.rows[0][3].as_f64().unwrap_or(0.0) > 0.0);
+
+            let plan = run_explain_on_session(&mut sess, "SELECT * FROM inventory_items")
+                .await
+                .expect("EXPLAIN MySQL");
+            assert!(!plan.rows.is_empty());
+        });
+
+        // 3. Microsoft SQL Server 2022 live test
+        let ms = &profiles[2];
+        rt.block_on(async {
+            let mut sess = open_session(ms).await.expect("connect Docker MSSQL 2022");
+            let schema = introspect_session(&mut sess).await.expect("introspect MSSQL");
+            println!(
+                "[MSSQL]    {} | {} tables/views | {} FKs",
+                schema.server_version,
+                schema.tables.len(),
+                schema.foreign_keys.len()
+            );
+            assert!(schema.tables.len() >= 4);
+            assert!(schema.foreign_keys.len() >= 2);
+
+            let res = run_query_on_session(
+                &mut sess,
+                "SELECT TOP 5 invoice_number, issued_date, amount_usd, status FROM dbo.invoices ORDER BY invoice_id",
+            )
+            .await
+            .expect("query MSSQL invoices");
+            assert_eq!(res.rows.len(), 5);
+            assert_eq!(res.rows[0][0].display_text(), "INV-2026-1001");
+            assert_eq!(res.rows[0][1].display_text(), "2026-08-05");
+            assert!(res.rows[0][2].as_f64().unwrap_or(0.0) > 40000.0);
+
+            let plan = run_explain_on_session(&mut sess, "SELECT * FROM dbo.v_region_sales")
+                .await
+                .expect("SHOWPLAN MSSQL");
+            assert!(!plan.rows.is_empty());
+        });
     }
 }

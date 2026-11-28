@@ -39,6 +39,45 @@ pub fn sample_db_path() -> PathBuf {
     config_dir().join("dataforge_sample_ecommerce.sqlite")
 }
 
+/// Ready-to-use local Docker Compose profiles matching `docker/docker-compose.yml`.
+pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
+    let mut pg = ConnectionProfile::new_default(EngineKind::Postgres);
+    pg.id = "docker_postgres_demo".into();
+    pg.name = "Docker PostgreSQL 16".into();
+    pg.environment = EnvironmentTag::Development;
+    pg.host = "127.0.0.1".into();
+    pg.port = 5439;
+    pg.database = "dataforge_demo".into();
+    pg.username = "forge".into();
+    pg.password = "ForgePass123!".into();
+    pg.ssl_mode = SslMode::Prefer;
+
+    let mut my = ConnectionProfile::new_default(EngineKind::MySql);
+    my.id = "docker_mysql_demo".into();
+    my.name = "Docker MySQL 8.4".into();
+    my.environment = EnvironmentTag::Development;
+    my.host = "127.0.0.1".into();
+    my.port = 3309;
+    my.database = "dataforge_demo".into();
+    my.username = "forge".into();
+    my.password = "ForgePass123!".into();
+    my.ssl_mode = SslMode::Prefer;
+
+    let mut ms = ConnectionProfile::new_default(EngineKind::MsSql);
+    ms.id = "docker_mssql_demo".into();
+    ms.name = "Docker SQL Server 2022".into();
+    ms.environment = EnvironmentTag::Development;
+    ms.host = "127.0.0.1".into();
+    ms.port = 1439;
+    ms.database = "dataforge_demo".into();
+    ms.username = "sa".into();
+    ms.password = "ForgePass123!".into();
+    ms.ssl_mode = SslMode::Prefer;
+    ms.trust_server_cert = true;
+
+    vec![pg, my, ms]
+}
+
 pub fn load_connections() -> Vec<ConnectionProfile> {
     let path = connections_file_path();
     let Ok(content) = std::fs::read_to_string(path) else {

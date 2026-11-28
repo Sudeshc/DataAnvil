@@ -1,0 +1,58 @@
+# Copyright (c) 2026 Sudesh
+# SPDX-License-Identifier: MIT
+#
+# Local real database test stack for DataForge:
+#   - PostgreSQL 16 : 127.0.0.1:5439  (db: dataforge_demo, user: forge, pass: ForgePass123!)
+#   - MySQL 8.4     : 127.0.0.1:3309  (db: dataforge_demo, user: forge, pass: ForgePass123!)
+#   - SQL Server 22 : 127.0.0.1:1439  (db: dataforge_demo, user: sa,    pass: ForgePass123!)
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: dataforge-postgres
+    environment:
+      POSTGRES_DB: dataforge_demo
+      POSTGRES_USER: forge
+      POSTGRES_PASSWORD: ForgePass123!
+    ports:
+      - "127.0.0.1:5439:5432"
+    volumes:
+      - ./init-postgres.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forge -d dataforge_demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mysql:
+    image: mysql:8.4
+    container_name: dataforge-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ForgePass123!
+      MYSQL_DATABASE: dataforge_demo
+      MYSQL_USER: forge
+      MYSQL_PASSWORD: ForgePass123!
+    ports:
+      - "127.0.0.1:3309:3306"
+    volumes:
+      - ./init-mysql.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uforge", "-pForgePass123!"]
+      interval: 4s
+      timeout: 3s
+      retries: 25
+
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: dataforge-mssql
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: ForgePass123!
+      MSSQL_PID: "Express"
+    ports:
+      - "127.0.0.1:1439:1433"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'ForgePass123!' -C -Q 'SELECT 1' || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P 'ForgePass123!' -Q 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30

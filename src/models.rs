@@ -13,15 +13,6 @@ pub enum EngineKind {
 }
 
 impl EngineKind {
-    pub fn all() -> [EngineKind; 4] {
-        [
-            EngineKind::Sqlite,
-            EngineKind::Postgres,
-            EngineKind::MySql,
-            EngineKind::MsSql,
-        ]
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             EngineKind::Sqlite => "SQLite",
@@ -56,18 +47,6 @@ impl EngineKind {
             EngineKind::Sqlite | EngineKind::Postgres => {
                 format!("\"{}\"", ident.replace('"', "\"\""))
             }
-        }
-    }
-
-    pub fn sample_select(self, schema: &str, table: &str, limit: usize) -> String {
-        let qualified = if schema.is_empty() || matches!(self, EngineKind::Sqlite) {
-            self.quote_ident(table)
-        } else {
-            format!("{}.{}", self.quote_ident(schema), self.quote_ident(table))
-        };
-        match self {
-            EngineKind::MsSql => format!("SELECT TOP {} *\nFROM {};", limit, qualified),
-            _ => format!("SELECT *\nFROM {}\nLIMIT {};", qualified, limit),
         }
     }
 }

@@ -15,7 +15,7 @@ pub fn connect_mysql(
     host_override: Option<&str>,
     port_override: Option<u16>,
 ) -> Result<Conn, String> {
-    let mut opts = OptsBuilder::new()
+    let opts = OptsBuilder::new()
         .ip_or_hostname(Some(host_override.unwrap_or(&profile.host)))
         .tcp_port(port_override.unwrap_or(profile.port))
         .user(if profile.username.is_empty() {
@@ -36,17 +36,28 @@ pub fn connect_mysql(
         .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)));
 
     match profile.ssl_mode {
-        SslMode::Disable => {}
-        SslMode::Prefer | SslMode::Require | SslMode::VerifyCa => {
+        SslMode::Disable => {
+            Conn::new(opts).map_err(|e| format!("MySQL connection error: {}", e))
+        }
+        SslMode::Prefer => {
+            let mut ssl = SslOpts::default();
+            if profile.trust_server_cert {
+                ssl = ssl.with_danger_accept_invalid_certs(true);
+            }
+            let opts_tls = opts.clone().ssl_opts(ssl);
+            match Conn::new(opts_tls) {
+                Ok(c) => Ok(c),
+                Err(_) => Conn::new(opts).map_err(|e| format!("MySQL connection error: {}", e)),
+            }
+        }
+        SslMode::Require | SslMode::VerifyCa => {
             let mut ssl = SslOpts::default();
             if profile.trust_server_cert && profile.ssl_mode != SslMode::VerifyCa {
                 ssl = ssl.with_danger_accept_invalid_certs(true);
             }
-            opts = opts.ssl_opts(ssl);
+            Conn::new(opts.ssl_opts(ssl)).map_err(|e| format!("MySQL TLS connection error: {}", e))
         }
     }
-
-    Conn::new(opts).map_err(|e| format!("MySQL connection error: {}", e))
 }
 
 pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, String> {

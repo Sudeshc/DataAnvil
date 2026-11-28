@@ -7,8 +7,115 @@ use crate::models::{
 };
 use postgres_native_tls::MakeTlsConnector;
 use std::collections::{BTreeMap, HashSet};
+use std::error::Error;
 use std::time::Instant;
-use tokio_postgres::{types::Type, Client, Config, NoTls};
+use tokio_postgres::{
+    types::{FromSql, Type},
+    Client, Config, NoTls,
+};
+
+/// Decodes arbitrary PostgreSQL binary types (`NUMERIC`, `JSONB`, `JSON`, `UUID`, etc.) cleanly.
+struct PgRawValue(String);
+
+impl<'a> FromSql<'a> for PgRawValue {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        match *ty {
+            Type::NUMERIC => Ok(PgRawValue(decode_pg_numeric(raw))),
+            Type::JSONB => {
+                let slice = if raw.first() == Some(&1) { &raw[1..] } else { raw };
+                Ok(PgRawValue(String::from_utf8_lossy(slice).to_string()))
+            }
+            Type::JSON => Ok(PgRawValue(String::from_utf8_lossy(raw).to_string())),
+            Type::UUID if raw.len() == 16 => {
+                let s = format!(
+                    "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    raw[0], raw[1], raw[2], raw[3],
+                    raw[4], raw[5],
+                    raw[6], raw[7],
+                    raw[8], raw[9],
+                    raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]
+                );
+                Ok(PgRawValue(s))
+            }
+            _ => Ok(PgRawValue(String::from_utf8_lossy(raw).to_string())),
+        }
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
+/// Decodes PostgreSQL binary `NUMERIC` format (base-10000 digits) into an exact decimal string.
+fn decode_pg_numeric(raw: &[u8]) -> String {
+    if raw.len() < 8 {
+        return "0".into();
+    }
+    let ndigits = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+    let weight = i16::from_be_bytes([raw[2], raw[3]]);
+    let sign = u16::from_be_bytes([raw[4], raw[5]]);
+    let dscale = u16::from_be_bytes([raw[6], raw[7]]) as usize;
+
+    if sign == 0xC000 {
+        return "NaN".into();
+    }
+    if sign == 0xD000 {
+        return "Infinity".into();
+    }
+    if sign == 0xF000 {
+        return "-Infinity".into();
+    }
+
+    let mut digits = Vec::with_capacity(ndigits);
+    for i in 0..ndigits {
+        let off = 8 + i * 2;
+        if off + 1 < raw.len() {
+            digits.push(u16::from_be_bytes([raw[off], raw[off + 1]]));
+        }
+    }
+
+    let mut out = String::new();
+    if sign == 0x4000 {
+        out.push('-');
+    }
+
+    // Integer part
+    if weight < 0 || digits.is_empty() {
+        out.push('0');
+    } else {
+        for idx in 0..=(weight as usize) {
+            let d = digits.get(idx).copied().unwrap_or(0);
+            if idx == 0 {
+                out.push_str(&d.to_string());
+            } else {
+                out.push_str(&format!("{:04}", d));
+            }
+        }
+    }
+
+    // Fractional part
+    if dscale > 0 {
+        out.push('.');
+        let mut frac = String::new();
+        let start_frac_group = if weight < -1 {
+            let zeros = ((-weight - 1) as usize) * 4;
+            frac.push_str(&"0".repeat(zeros.min(dscale)));
+            0usize
+        } else {
+            (weight + 1).max(0) as usize
+        };
+        let mut idx = start_frac_group;
+        while frac.len() < dscale {
+            let d = digits.get(idx).copied().unwrap_or(0);
+            frac.push_str(&format!("{:04}", d));
+            idx += 1;
+        }
+        frac.truncate(dscale);
+        out.push_str(&frac);
+    }
+
+    out
+}
 
 pub async fn connect_postgres(
     profile: &ConnectionProfile,
@@ -392,11 +499,35 @@ fn decode_pg_cell(row: &tokio_postgres::Row, idx: usize, ty: &Type) -> CellValue
             .flatten()
             .map(|v| CellValue::Text(v.to_string()))
             .unwrap_or(CellValue::Null),
+        Type::NUMERIC => row
+            .try_get::<_, Option<PgRawValue>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| {
+                if let Ok(f) = v.0.parse::<f64>() {
+                    CellValue::Float(f)
+                } else {
+                    CellValue::Text(v.0)
+                }
+            })
+            .unwrap_or(CellValue::Null),
+        Type::JSON | Type::JSONB | Type::UUID => row
+            .try_get::<_, Option<PgRawValue>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::Text(v.0))
+            .unwrap_or(CellValue::Null),
         _ => row
             .try_get::<_, Option<String>>(idx)
             .ok()
             .flatten()
             .map(CellValue::Text)
+            .or_else(|| {
+                row.try_get::<_, Option<PgRawValue>>(idx)
+                    .ok()
+                    .flatten()
+                    .map(|v| CellValue::Text(v.0))
+            })
             .unwrap_or(CellValue::Null),
     }
 }

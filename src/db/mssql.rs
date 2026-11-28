@@ -266,7 +266,7 @@ pub async fn execute_mssql_query(
     let mut rows = Vec::with_capacity(first_set.len());
     for row in first_set {
         let mut cells = Vec::with_capacity(columns.len());
-        for col_data in row.cells() {
+        for (idx, col_data) in row.cells().enumerate() {
             let cell = match col_data.1 {
                 ColumnData::U8(Some(v)) => CellValue::Int(*v as i64),
                 ColumnData::I16(Some(v)) => CellValue::Int(*v as i64),
@@ -277,18 +277,43 @@ pub async fn execute_mssql_query(
                 ColumnData::Bit(Some(v)) => CellValue::Bool(*v),
                 ColumnData::String(Some(s)) => CellValue::Text(s.to_string()),
                 ColumnData::Binary(Some(b)) => CellValue::Bytes(b.to_vec()),
-                ColumnData::Numeric(Some(n)) => CellValue::Text(n.to_string()),
-                ColumnData::Guid(Some(g)) => CellValue::Text(g.to_string()),
-                ColumnData::Xml(Some(x)) => CellValue::Text(x.to_string()),
-                other => {
-                    // Handles NULL variants & date/time fallback formatting cleanly
-                    let dbg = format!("{:?}", other);
-                    if dbg.contains("None") {
-                        CellValue::Null
+                ColumnData::Numeric(Some(n)) => {
+                    let s = n.to_string();
+                    if let Ok(f) = s.parse::<f64>() {
+                        CellValue::Float(f)
                     } else {
-                        CellValue::Text(dbg)
+                        CellValue::Text(s)
                     }
                 }
+                ColumnData::Guid(Some(g)) => CellValue::Text(g.to_string()),
+                ColumnData::Xml(Some(x)) => CellValue::Text(x.to_string()),
+                ColumnData::Date(Some(_)) => row
+                    .try_get::<chrono::NaiveDate, _>(idx)
+                    .ok()
+                    .flatten()
+                    .map(|d| CellValue::Text(d.to_string()))
+                    .unwrap_or(CellValue::Null),
+                ColumnData::DateTime(Some(_))
+                | ColumnData::DateTime2(Some(_))
+                | ColumnData::SmallDateTime(Some(_)) => row
+                    .try_get::<chrono::NaiveDateTime, _>(idx)
+                    .ok()
+                    .flatten()
+                    .map(|dt| CellValue::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
+                    .unwrap_or(CellValue::Null),
+                ColumnData::DateTimeOffset(Some(_)) => row
+                    .try_get::<chrono::DateTime<chrono::FixedOffset>, _>(idx)
+                    .ok()
+                    .flatten()
+                    .map(|dt| CellValue::Text(dt.to_rfc3339()))
+                    .unwrap_or(CellValue::Null),
+                ColumnData::Time(Some(_)) => row
+                    .try_get::<chrono::NaiveTime, _>(idx)
+                    .ok()
+                    .flatten()
+                    .map(|t| CellValue::Text(t.to_string()))
+                    .unwrap_or(CellValue::Null),
+                _ => CellValue::Null,
             };
             cells.push(cell);
         }
