@@ -1238,7 +1238,7 @@ impl DataForgeApp {
             .tables
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(table_name))
-            .map(|t| build_default_mock_rules(t, &sess.schema.foreign_keys))
+            .map(|t| build_default_mock_rules(t, &sess.schema.foreign_keys, &sess.schema.indexes))
             .unwrap_or_default();
         self.mock_modal_conn = Some((
             conn_id.to_string(),

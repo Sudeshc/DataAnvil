@@ -1164,7 +1164,17 @@ async fn execute_backup(
                                 CellValue::Float(f) => serde_json::Number::from_f64(*f)
                                     .map(serde_json::Value::Number)
                                     .unwrap_or(serde_json::Value::Null),
-                                CellValue::Text(s) => serde_json::Value::String(s.clone()),
+                                CellValue::Text(s) => {
+                        let t = s.trim();
+                        if (t.starts_with('{') && t.ends_with('}'))
+                            || (t.starts_with('[') && t.ends_with(']'))
+                        {
+                            serde_json::from_str::<serde_json::Value>(t)
+                                .unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+                        } else {
+                            serde_json::Value::String(s.clone())
+                        }
+                    }
                                 CellValue::Bytes(b) => {
                                     serde_json::Value::String(format!("<{} bytes>", b.len()))
                                 }
@@ -1431,7 +1441,17 @@ async fn execute_mock_data(
                     CellValue::Float(f) => serde_json::Number::from_f64(*f)
                         .map(serde_json::Value::Number)
                         .unwrap_or(serde_json::Value::Null),
-                    CellValue::Text(s) => serde_json::Value::String(s.clone()),
+                    CellValue::Text(s) => {
+                        let t = s.trim();
+                        if (t.starts_with('{') && t.ends_with('}'))
+                            || (t.starts_with('[') && t.ends_with(']'))
+                        {
+                            serde_json::from_str::<serde_json::Value>(t)
+                                .unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+                        } else {
+                            serde_json::Value::String(s.clone())
+                        }
+                    }
                     CellValue::Bytes(b) => serde_json::Value::String(format!("{} bytes", b.len())),
                 };
                 obj.insert(col.clone(), jv);
@@ -2709,7 +2729,7 @@ mod tests {
                 .find(|t| t.name == "df_pro_test")
                 .expect("df_pro_test created")
                 .clone();
-            let mock_rules = datagen::build_default_mock_rules(&tmeta, &[]);
+            let mock_rules = datagen::build_default_mock_rules(&tmeta, &[], &updated_sch.indexes);
             let mock_rep = execute_mock_data(
                 &mut sessions,
                 &MockGenSpec {
@@ -2778,6 +2798,112 @@ mod tests {
             )
             .await;
             let _ = std::fs::remove_file(&tmp_sql);
+
+            // 5. Exhaustive Mock Data Generator test across real tables on SQLite, Postgres, MySQL, MSSQL & MongoDB!
+            let tmp_sq = std::env::temp_dir().join("dataforge_mock_all_tables.sqlite");
+            sqlite::create_sample_database(&tmp_sq).expect("create sample sqlite");
+            let mut sq_prof = ConnectionProfile::new_default(EngineKind::Sqlite);
+            sq_prof.id = "tmp_sq_mock".into();
+            sq_prof.file_path = tmp_sq.to_string_lossy().to_string();
+            sessions.insert(
+                sq_prof.id.clone(),
+                open_session(&sq_prof).await.expect("open sample sqlite"),
+            );
+            let sq_sch = introspect_session(sessions.get_mut(&sq_prof.id).unwrap())
+                .await
+                .unwrap();
+            for tbl in sq_sch.tables.iter().filter(|t| !t.is_view) {
+                let rules = datagen::build_default_mock_rules(tbl, &sq_sch.foreign_keys, &sq_sch.indexes);
+                let rep = execute_mock_data(
+                    &mut sessions,
+                    &MockGenSpec {
+                        conn_id: sq_prof.id.clone(),
+                        schema: tbl.schema.clone(),
+                        table: tbl.name.clone(),
+                        row_count: 5,
+                        rules,
+                    },
+                )
+                .await;
+                assert!(
+                    rep.error.is_none(),
+                    "SQLite mock failed on `{}`: {:?}",
+                    tbl.name,
+                    rep.error
+                );
+                assert_eq!(rep.rows_inserted, 5);
+            }
+            sessions.remove(&sq_prof.id);
+            let _ = std::fs::remove_file(&tmp_sq);
+
+            // Test real tables on Postgres (employees with FK+UNIQUE), MySQL (suppliers DECIMAL(3,2)+inventory_items FK+UNIQUE), MSSQL (invoices IDENTITY+FK), MongoDB (customers+orders UNIQUE)!
+            for (cid, tbl_name) in [
+                (&pg_prof.id, "departments"),
+                (&pg_prof.id, "employees"),
+                (&my_prof.id, "warehouses"),
+                (&my_prof.id, "suppliers"),
+                (&my_prof.id, "inventory_items"),
+                (&ms_prof.id, "invoices"),
+                (&mg_prof.id, "customers"),
+                (&mg_prof.id, "orders"),
+            ] {
+                let sch = introspect_session(sessions.get_mut(cid).unwrap())
+                    .await
+                    .unwrap();
+                let tbl = sch
+                    .tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(tbl_name))
+                    .unwrap_or_else(|| panic!("table {} not found", tbl_name))
+                    .clone();
+                let rules = datagen::build_default_mock_rules(&tbl, &sch.foreign_keys, &sch.indexes);
+                let rep = execute_mock_data(
+                    &mut sessions,
+                    &MockGenSpec {
+                        conn_id: cid.clone(),
+                        schema: tbl.schema.clone(),
+                        table: tbl.name.clone(),
+                        row_count: 3,
+                        rules,
+                    },
+                )
+                .await;
+                assert!(
+                    rep.error.is_none(),
+                    "Mock failed on {} / `{}`: {:?}",
+                    cid,
+                    tbl_name,
+                    rep.error
+                );
+                assert_eq!(rep.rows_inserted, 3);
+            }
+
+            // Clean up inserted mock rows from Docker demo DBs so demo data stays tidy
+            let _ = run_query_on_session(
+                sessions.get_mut(&pg_prof.id).unwrap(),
+                "DELETE FROM employees WHERE email LIKE '%@example.io'; DELETE FROM departments WHERE name LIKE '%#%';",
+            )
+            .await;
+            let _ = run_query_on_session(
+                sessions.get_mut(&my_prof.id).unwrap(),
+                "DELETE FROM inventory_items WHERE sku LIKE 'SKU-%'; DELETE FROM suppliers WHERE company_name LIKE '%#%' OR rating < 4.7; DELETE FROM warehouses WHERE code LIKE 'COD-%';",
+            )
+            .await;
+            let _ = run_query_on_session(
+                sessions.get_mut(&ms_prof.id).unwrap(),
+                "DELETE FROM dbo.invoices WHERE invoice_number LIKE 'INV-%';",
+            )
+            .await;
+            if let ActiveBackend::Mongo(client) = &mut sessions.get_mut(&mg_prof.id).unwrap().backend {
+                let _ = client.run_command(
+                    "dataforge_demo",
+                    serde_json::json!({ "delete": "customers", "deletes": [{ "q": { "email": { "$regex": "@example\\.io$" } }, "limit": 0 }] }),
+                );
+                let _ = client.run_command(
+                    "dataforge_demo",
+                    serde_json::json!({ "delete": "orders", "deletes": [{ "q": { "order_no": { "$regex": "^ORD-[0-9]{5}-" } }, "limit": 0 }] }),
+                );
+            }
         });
     }
 }

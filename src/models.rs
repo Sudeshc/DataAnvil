@@ -1214,6 +1214,7 @@ pub enum MockGeneratorKind {
     SkipAutoIncrement,
     FullName,
     Email,
+    UniqueCode,
     Uuid,
     Phone,
     Company,
@@ -1231,12 +1232,13 @@ pub enum MockGeneratorKind {
 }
 
 impl MockGeneratorKind {
-    pub fn all() -> [Self; 18] {
+    pub fn all() -> [Self; 19] {
         [
             Self::Auto,
             Self::SkipAutoIncrement,
             Self::FullName,
             Self::Email,
+            Self::UniqueCode,
             Self::Uuid,
             Self::Phone,
             Self::Company,
@@ -1260,6 +1262,7 @@ impl MockGeneratorKind {
             Self::SkipAutoIncrement => "Skip (Auto-Increment)",
             Self::FullName => "Full Name",
             Self::Email => "Email Address",
+            Self::UniqueCode => "Unique Code / SKU",
             Self::Uuid => "UUID v4",
             Self::Phone => "Phone Number",
             Self::Company => "Company Name",
@@ -1267,7 +1270,7 @@ impl MockGeneratorKind {
             Self::Country => "Country",
             Self::Status => "Status Enum",
             Self::Price => "Price / Decimal",
-            Self::IntRange => "Integer (1..1000)",
+            Self::IntRange => "Integer Range",
             Self::Bool => "Boolean",
             Self::RecentDate => "Recent Date (YYYY-MM-DD)",
             Self::Timestamp => "ISO Timestamp",
@@ -1287,6 +1290,7 @@ pub struct MockColumnRule {
     pub static_value: String,
     pub min_int: i64,
     pub max_int: i64,
+    pub is_unique: bool,
 }
 
 #[derive(Debug, Clone)]
