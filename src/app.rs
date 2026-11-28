@@ -3451,12 +3451,38 @@ impl DataForgeApp {
                                 }
                             });
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if let Some(res) = &tab.result {
-                                ui.label(RichText::new(&res.message).size(11.5).color(p.success));
-                            }
-                        });
+                        if let Some(res) = &tab.result {
+                            pill_badge(
+                                ui,
+                                &format!("✓ {} row(s) · {} ms", res.rows.len(), res.elapsed_ms),
+                                p.success_soft,
+                                p.success,
+                            );
+                        }
                     });
+                    if let Some(res) = &tab.result {
+                        if let Some((_, translated)) = res.message.split_once("· ") {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Translated:")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(p.text_muted),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(translated)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.accent),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(translated);
+                            });
+                        }
+                    }
                 });
         }
 
@@ -3746,11 +3772,15 @@ impl DataForgeApp {
                             }
                         });
                         if !show_mode_tabs {
-                            ui.label(
-                                RichText::new(&res.message)
-                                    .size(11.5)
-                                    .color(p.text_muted),
-                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&res.message)
+                                        .size(11.5)
+                                        .color(p.text_muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&res.message);
                         }
                     });
                 }
