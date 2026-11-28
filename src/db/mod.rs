@@ -1,11 +1,17 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+pub mod cassandra;
 pub mod clickhouse;
+pub mod couchdb;
+pub mod dynamodb;
+pub mod elasticsearch;
+pub mod mongo;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
 pub mod redis;
+pub mod sql_to_nosql;
 pub mod sqlite;
 
 use crate::connections::{open_ssh_tunnel, ActiveSshTunnel};
@@ -99,6 +105,11 @@ enum ActiveBackend {
     MsSql(Box<mssql::MssqlClient>),
     ClickHouse(clickhouse::ClickHouseClient),
     Redis(Box<redis::RedisClient>),
+    Mongo(Box<mongo::MongoClient>),
+    Elasticsearch(elasticsearch::ElasticsearchClient),
+    CouchDb(couchdb::CouchDbClient),
+    Cassandra(Box<cassandra::CassandraClient>),
+    DynamoDb(dynamodb::DynamoDbClient),
 }
 
 struct LiveSession {
@@ -407,6 +418,27 @@ async fn open_session(profile: &ConnectionProfile) -> Result<LiveSession, String
             host_override,
             port_override,
         )?)),
+        e if e.is_mongo_wire() => ActiveBackend::Mongo(Box::new(mongo::MongoClient::connect(
+            profile,
+            host_override,
+            port_override,
+        )?)),
+        EngineKind::Elasticsearch => ActiveBackend::Elasticsearch(
+            elasticsearch::ElasticsearchClient::connect(profile, host_override, port_override)?,
+        ),
+        EngineKind::CouchDb => ActiveBackend::CouchDb(couchdb::CouchDbClient::connect(
+            profile,
+            host_override,
+            port_override,
+        )?),
+        EngineKind::Cassandra => ActiveBackend::Cassandra(Box::new(
+            cassandra::CassandraClient::connect(profile, host_override, port_override)?,
+        )),
+        EngineKind::DynamoDb => ActiveBackend::DynamoDb(dynamodb::DynamoDbClient::connect(
+            profile,
+            host_override,
+            port_override,
+        )?),
         _ => unreachable!(),
     };
 
@@ -431,6 +463,11 @@ async fn introspect_session(sess: &mut LiveSession) -> Result<SchemaGraph, Strin
         ActiveBackend::MsSql(client) => mssql::introspect_mssql(client, &db_label).await,
         ActiveBackend::ClickHouse(client) => client.introspect().await,
         ActiveBackend::Redis(client) => client.introspect(),
+        ActiveBackend::Mongo(client) => client.introspect(),
+        ActiveBackend::Elasticsearch(client) => client.introspect(),
+        ActiveBackend::CouchDb(client) => client.introspect(),
+        ActiveBackend::Cassandra(client) => client.introspect(),
+        ActiveBackend::DynamoDb(client) => client.introspect(),
     }
 }
 
@@ -451,6 +488,11 @@ async fn run_query_on_session(sess: &mut LiveSession, sql: &str) -> Result<Query
             client.execute_query(sql, src_schema, src_table).await
         }
         ActiveBackend::Redis(client) => client.execute_command(sql),
+        ActiveBackend::Mongo(client) => client.execute_query(sql),
+        ActiveBackend::Elasticsearch(client) => client.execute_query(sql),
+        ActiveBackend::CouchDb(client) => client.execute_query(sql),
+        ActiveBackend::Cassandra(client) => client.execute_cql(sql),
+        ActiveBackend::DynamoDb(client) => client.execute_query(sql),
     }
 }
 
@@ -467,7 +509,37 @@ async fn run_explain_on_session(sess: &mut LiveSession, sql: &str) -> Result<Que
             }
             res
         }
-        ActiveBackend::Redis(_) => Err("EXPLAIN is not applicable to Redis key-value commands.".into()),
+        ActiveBackend::Redis(_)
+        | ActiveBackend::Elasticsearch(_)
+        | ActiveBackend::CouchDb(_)
+        | ActiveBackend::Cassandra(_)
+        | ActiveBackend::DynamoDb(_) => {
+            Err("EXPLAIN plan preview is available for SQL engines and MongoDB/DocumentDB.".into())
+        }
+        ActiveBackend::Mongo(client) => {
+            let sel = sql_to_nosql::parse_sql_select(trimmed)?;
+            let filter = sql_to_nosql::to_mongo_filter(&sel.filters);
+            let db = sess.profile.database.clone();
+            let reply = client.run_command(
+                &db,
+                serde_json::json!({
+                    "explain": {
+                        "find": sel.collection,
+                        "filter": filter
+                    },
+                    "verbosity": "queryPlanner"
+                }),
+            )?;
+            Ok(sql_to_nosql::documents_to_query_result(
+                &[reply],
+                &[],
+                0,
+                sql.to_string(),
+                Some(db),
+                None,
+                Some("MongoDB queryPlanner EXPLAIN".into()),
+            ))
+        }
         _ => {
             let explain_sql = match sess.profile.engine {
                 EngineKind::Sqlite => format!("EXPLAIN QUERY PLAN {}", trimmed),
@@ -627,6 +699,66 @@ mod tests {
                 .expect("SHOWPLAN MSSQL")
                 .rows
                 .is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn live_docker_mongodb() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let profiles = docker_dev_profiles();
+        let mongo_prof = profiles
+            .into_iter()
+            .find(|p| p.engine == EngineKind::MongoDb)
+            .expect("mongo docker profile");
+
+        rt.block_on(async {
+            let mut mg_sess = open_session(&mongo_prof)
+                .await
+                .expect("connect Docker MongoDB 7");
+            let schema = introspect_session(&mut mg_sess)
+                .await
+                .expect("introspect MongoDB 7");
+            println!(
+                "[MongoDB]  {} | {} collections | {} indexes",
+                schema.server_version,
+                schema.tables.len(),
+                schema.indexes.len()
+            );
+            assert!(schema.tables.len() >= 2, "expected customers & orders collections");
+            assert!(schema.indexes.len() >= 4, "expected real MongoDB indexes");
+
+            // 1. Test SQL-based querying on MongoDB!
+            let sql_res = run_query_on_session(
+                &mut mg_sess,
+                "SELECT order_no, status, total_usd FROM orders WHERE status = 'delivered' AND total_usd >= 1000 ORDER BY total_usd DESC LIMIT 10;",
+            )
+            .await
+            .expect("SQL query on MongoDB");
+            assert_eq!(sql_res.rows.len(), 2);
+            assert_eq!(sql_res.rows[0][0].display_text(), "ORD-9003");
+
+            // 2. Test native Mongo shell `db.collection.find()`!
+            let native_res = run_query_on_session(
+                &mut mg_sess,
+                r#"db.customers.find({"tier": "Enterprise"})"#,
+            )
+            .await
+            .expect("native Mongo find");
+            assert_eq!(native_res.rows.len(), 2);
+
+            // 3. Test MongoDB EXPLAIN!
+            let plan = run_explain_on_session(
+                &mut mg_sess,
+                "SELECT * FROM orders WHERE status = 'delivered'",
+            )
+            .await
+            .expect("MongoDB EXPLAIN");
+            assert!(!plan.rows.is_empty());
         });
     }
 }

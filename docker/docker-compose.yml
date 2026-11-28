@@ -56,3 +56,20 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+
+  mongodb:
+    image: mongo:7
+    container_name: dataforge-mongo
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: forge
+      MONGO_INITDB_ROOT_PASSWORD: ForgePass123!
+      MONGO_INITDB_DATABASE: dataforge_demo
+    ports:
+      - "127.0.0.1:27019:27017"
+    volumes:
+      - ./init-mongo.js:/docker-entrypoint-initdb.d/01-init.js:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 4s
+      timeout: 4s
+      retries: 20

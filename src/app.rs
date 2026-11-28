@@ -8,6 +8,7 @@ use crate::connections::{
 };
 use crate::db::sqlite::create_sample_database;
 use crate::db::{spawn_db_worker, DbCommand, DbEvent};
+use crate::doc_viewer::{render_document_explorer, DocViewerState};
 use crate::er_diagram::{ErDiagramAction, ErDiagramState};
 use crate::export::{to_csv, to_json, to_markdown, to_sql_inserts};
 use crate::filter_bar::{build_visual_where_sql, FilterOp, VisualFilterRule};
@@ -197,6 +198,60 @@ const WIZARD_DRIVERS: &[WizardDriverTile] = &[
         preset_id: None,
     },
     WizardDriverTile {
+        id: "mongodb",
+        title: "MongoDB",
+        subtitle: "Port 27017 • Docs",
+        icon: EngineIconKind::MongoDb,
+        engine: EngineKind::MongoDb,
+        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "documentdb",
+        title: "AWS DocumentDB",
+        subtitle: "Port 27017 • AWS",
+        icon: EngineIconKind::DocumentDb,
+        engine: EngineKind::DocumentDb,
+        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "elasticsearch",
+        title: "Elasticsearch",
+        subtitle: "Port 9200 • Search",
+        icon: EngineIconKind::Elasticsearch,
+        engine: EngineKind::Elasticsearch,
+        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "couchdb",
+        title: "CouchDB",
+        subtitle: "Port 5984 • JSON",
+        icon: EngineIconKind::CouchDb,
+        engine: EngineKind::CouchDb,
+        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "cassandra",
+        title: "Cassandra",
+        subtitle: "Port 9042 • CQL",
+        icon: EngineIconKind::Cassandra,
+        engine: EngineKind::Cassandra,
+        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        preset_id: None,
+    },
+    WizardDriverTile {
+        id: "dynamodb",
+        title: "DynamoDB",
+        subtitle: "Port 8000 • AWS",
+        icon: EngineIconKind::DynamoDb,
+        engine: EngineKind::DynamoDb,
+        categories: &[WizardCategory::Engines, WizardCategory::EmbeddedNoSql],
+        preset_id: None,
+    },
+    WizardDriverTile {
         id: "redis",
         title: "Redis / Valkey",
         subtitle: "Port 6379 • KV",
@@ -233,6 +288,15 @@ const WIZARD_DRIVERS: &[WizardDriverTile] = &[
         preset_id: Some("docker_mssql_demo"),
     },
     WizardDriverTile {
+        id: "docker_mongo",
+        title: "Docker MongoDB 7",
+        subtitle: "127.0.0.1:27019",
+        icon: EngineIconKind::MongoDb,
+        engine: EngineKind::MongoDb,
+        categories: &[WizardCategory::Templates],
+        preset_id: Some("docker_mongo_demo"),
+    },
+    WizardDriverTile {
         id: "sample_sqlite",
         title: "Sample E-Commerce",
         subtitle: "Bundled SQLite",
@@ -266,6 +330,7 @@ struct WorkspaceTab {
     grid_sort_col: Option<usize>,
     grid_sort_asc: bool,
     chart_cfg: ChartConfig,
+    doc_viewer: DocViewerState,
     selected_cell: Option<(usize, usize)>,
     edit_mode: bool,
     staged_updates: BTreeMap<(usize, usize), String>,
@@ -292,6 +357,7 @@ impl WorkspaceTab {
             grid_sort_col: None,
             grid_sort_asc: true,
             chart_cfg: ChartConfig::default(),
+            doc_viewer: DocViewerState::default(),
             selected_cell: None,
             edit_mode: false,
             staged_updates: BTreeMap::new(),
@@ -1709,12 +1775,14 @@ impl DataForgeApp {
                                         let chev_sub = p.text_secondary;
                                         let chev_accent = p.accent;
 
-                                        // Tables
+                                        // Tables or Collections (for Document Stores!)
+                                        let tbl_folder_label = if prof.engine.is_document_store() {
+                                            format!("Collections ({})", tables_only.len())
+                                        } else {
+                                            format!("Tables ({})", tables_only.len())
+                                        };
                                         egui::CollapsingHeader::new(
-                                            RichText::new(format!(
-                                                "Tables ({})",
-                                                tables_only.len()
-                                            ))
+                                            RichText::new(tbl_folder_label)
                                             .strong()
                                             .size(11.5)
                                             .color(p.text_secondary),
@@ -3593,7 +3661,7 @@ impl DataForgeApp {
                         (ResultViewTab::DataGrid, "Data Grid"),
                         (ResultViewTab::Charts, "Auto-Charts"),
                         (ResultViewTab::Profiler, "Column Profiler"),
-                        (ResultViewTab::JsonView, "JSON View"),
+                        (ResultViewTab::JsonView, "Docs / JSON"),
                         (ResultViewTab::ExplainPlan, "Query Plan"),
                     ] {
                         if ui.selectable_label(tab.result_view == mode, lbl).clicked() {
@@ -4043,20 +4111,16 @@ impl DataForgeApp {
             }
 
             ResultViewTab::JsonView => {
-                if let Some(res) = &self.tabs[tab_idx].result {
-                    let preview_json = to_json(res);
-                    card_frame(p).show(ui, |ui| {
-                        ScrollArea::vertical().show(ui, |ui| {
-                            ui.label(
-                                RichText::new(preview_json)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            );
-                        });
-                    });
+                if self.tabs[tab_idx].result.is_some() {
+                    let tab = &mut self.tabs[tab_idx];
+                    if let Some(res) = tab.result.as_ref() {
+                        render_document_explorer(ui, res, &mut tab.doc_viewer, p);
+                    }
                 } else {
-                    ui.label(RichText::new("Run a query first to view JSON.").color(p.text_muted));
+                    ui.label(
+                        RichText::new("Run a query first to inspect Documents / JSON.")
+                            .color(p.text_muted),
+                    );
                 }
             }
 
@@ -4929,10 +4993,10 @@ impl DataForgeApp {
                                     ui.set_min_height(330.0);
                                     ui.vertical(|ui| {
                                         let cats = [
-                                            (WizardCategory::Engines, "Database Engines"),
+                                            (WizardCategory::Engines, "All Engines (18)"),
                                             (WizardCategory::Sql, "Relational SQL"),
+                                            (WizardCategory::EmbeddedNoSql, "NoSQL & Document"),
                                             (WizardCategory::Analytical, "Analytical / Cloud"),
-                                            (WizardCategory::EmbeddedNoSql, "Embedded & NoSQL"),
                                             (WizardCategory::Templates, "Quick Templates"),
                                         ];
                                         for (cat, lbl) in cats {
@@ -5259,10 +5323,11 @@ impl DataForgeApp {
                                                 });
                                                 ui.end_row();
 
-                                                ui.label(if self.editing_profile.engine == EngineKind::Redis {
-                                                    "DB Index (0-15):"
-                                                } else {
-                                                    "Database:"
+                                                ui.label(match self.editing_profile.engine {
+                                                    EngineKind::Redis => "DB Index (0-15):",
+                                                    EngineKind::DynamoDb => "AWS Region:",
+                                                    EngineKind::Cassandra => "Keyspace:",
+                                                    _ => "Database:",
                                                 });
                                                 ui.add(
                                                     egui::TextEdit::singleline(
@@ -5272,7 +5337,11 @@ impl DataForgeApp {
                                                 );
                                                 ui.end_row();
 
-                                                ui.label("Username:");
+                                                ui.label(if self.editing_profile.engine == EngineKind::DynamoDb {
+                                                    "Access Key ID:"
+                                                } else {
+                                                    "Username:"
+                                                });
                                                 ui.add(
                                                     egui::TextEdit::singleline(
                                                         &mut self.editing_profile.username,
@@ -5281,7 +5350,11 @@ impl DataForgeApp {
                                                 );
                                                 ui.end_row();
 
-                                                ui.label("Password:");
+                                                ui.label(if self.editing_profile.engine == EngineKind::DynamoDb {
+                                                    "Secret Key:"
+                                                } else {
+                                                    "Password:"
+                                                });
                                                 ui.add(
                                                     egui::TextEdit::singleline(
                                                         &mut self.editing_profile.password,

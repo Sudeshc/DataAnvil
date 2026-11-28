@@ -153,7 +153,13 @@ impl StudioPalette {
             EngineKind::ClickHouse => Color32::from_rgb(245, 196, 0),
             EngineKind::Redshift => Color32::from_rgb(148, 88, 226),
             EngineKind::TimescaleDb => Color32::from_rgb(253, 181, 21),
+            EngineKind::MongoDb => Color32::from_rgb(0, 200, 95),
+            EngineKind::DocumentDb => Color32::from_rgb(112, 86, 224),
             EngineKind::Redis => Color32::from_rgb(216, 44, 32),
+            EngineKind::Elasticsearch => Color32::from_rgb(0, 191, 179),
+            EngineKind::CouchDb => Color32::from_rgb(228, 37, 40),
+            EngineKind::Cassandra => Color32::from_rgb(22, 152, 198),
+            EngineKind::DynamoDb => Color32::from_rgb(46, 114, 255),
         }
     }
 }

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Supported universal database engines (all 12 backed by native Rust drivers).
+/// Supported universal SQL & NoSQL database engines (all 18 backed by native Rust drivers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EngineKind {
     Postgres,
@@ -17,11 +17,17 @@ pub enum EngineKind {
     ClickHouse,
     Redshift,
     TimescaleDb,
+    MongoDb,
+    DocumentDb,
     Redis,
+    Elasticsearch,
+    CouchDb,
+    Cassandra,
+    DynamoDb,
 }
 
 impl EngineKind {
-    pub fn all() -> [EngineKind; 12] {
+    pub fn all() -> [EngineKind; 18] {
         [
             EngineKind::Postgres,
             EngineKind::MySql,
@@ -34,7 +40,13 @@ impl EngineKind {
             EngineKind::ClickHouse,
             EngineKind::Redshift,
             EngineKind::TimescaleDb,
+            EngineKind::MongoDb,
+            EngineKind::DocumentDb,
             EngineKind::Redis,
+            EngineKind::Elasticsearch,
+            EngineKind::CouchDb,
+            EngineKind::Cassandra,
+            EngineKind::DynamoDb,
         ]
     }
 
@@ -51,7 +63,13 @@ impl EngineKind {
             EngineKind::ClickHouse => "ClickHouse",
             EngineKind::Redshift => "Amazon Redshift",
             EngineKind::TimescaleDb => "TimescaleDB",
+            EngineKind::MongoDb => "MongoDB",
+            EngineKind::DocumentDb => "AWS DocumentDB",
             EngineKind::Redis => "Redis / Valkey",
+            EngineKind::Elasticsearch => "Elasticsearch",
+            EngineKind::CouchDb => "CouchDB",
+            EngineKind::Cassandra => "Cassandra",
+            EngineKind::DynamoDb => "DynamoDB",
         }
     }
 
@@ -68,7 +86,13 @@ impl EngineKind {
             EngineKind::ClickHouse => "CH",
             EngineKind::Redshift => "RS",
             EngineKind::TimescaleDb => "TSDB",
+            EngineKind::MongoDb => "MONGO",
+            EngineKind::DocumentDb => "DOCDB",
             EngineKind::Redis => "REDIS",
+            EngineKind::Elasticsearch => "ES",
+            EngineKind::CouchDb => "COUCH",
+            EngineKind::Cassandra => "CASS",
+            EngineKind::DynamoDb => "DYNAMO",
         }
     }
 
@@ -85,7 +109,13 @@ impl EngineKind {
             EngineKind::ClickHouse => "Native Rust ClickHouse HTTP/HTTPS JSONCompact driver",
             EngineKind::Redshift => "Native Rust Amazon Redshift driver (PostgreSQL wire + TLS)",
             EngineKind::TimescaleDb => "Native Rust TimescaleDB driver (PostgreSQL wire + TLS)",
+            EngineKind::MongoDb => "Native Rust MongoDB OP_MSG/BSON driver + SQL-to-Mongo engine",
+            EngineKind::DocumentDb => "Native Rust AWS DocumentDB (Mongo wire + TLS) + SQL engine",
             EngineKind::Redis => "Native Rust Redis / Valkey RESP2 driver (TCP + TLS)",
+            EngineKind::Elasticsearch => "Native Rust Elasticsearch / OpenSearch REST + SQL-to-DSL engine",
+            EngineKind::CouchDb => "Native Rust CouchDB HTTP/Mango driver + SQL-to-Mango engine",
+            EngineKind::Cassandra => "Native Rust Apache Cassandra / ScyllaDB CQL v4 driver",
+            EngineKind::DynamoDb => "Native Rust Amazon DynamoDB JSON/SigV4 + SQL query engine",
         }
     }
 
@@ -99,7 +129,12 @@ impl EngineKind {
             EngineKind::TiDb => 4000,
             EngineKind::ClickHouse => 8123,
             EngineKind::Redshift => 5439,
+            EngineKind::MongoDb | EngineKind::DocumentDb => 27017,
             EngineKind::Redis => 6379,
+            EngineKind::Elasticsearch => 9200,
+            EngineKind::CouchDb => 5984,
+            EngineKind::Cassandra => 9042,
+            EngineKind::DynamoDb => 8000,
         }
     }
 
@@ -122,6 +157,21 @@ impl EngineKind {
 
     pub fn is_tds_wire(self) -> bool {
         matches!(self, EngineKind::MsSql | EngineKind::AzureSql)
+    }
+
+    pub fn is_mongo_wire(self) -> bool {
+        matches!(self, EngineKind::MongoDb | EngineKind::DocumentDb)
+    }
+
+    pub fn is_document_store(self) -> bool {
+        matches!(
+            self,
+            EngineKind::MongoDb
+                | EngineKind::DocumentDb
+                | EngineKind::Elasticsearch
+                | EngineKind::CouchDb
+                | EngineKind::DynamoDb
+        )
     }
 
     pub fn quote_ident(self, ident: &str) -> String {
@@ -258,7 +308,9 @@ impl ConnectionProfile {
                 EngineKind::CockroachDb | EngineKind::ClickHouse => "default".to_string(),
                 EngineKind::Redshift => "dev".to_string(),
                 EngineKind::MsSql | EngineKind::AzureSql => "master".to_string(),
+                EngineKind::MongoDb | EngineKind::DocumentDb => "dataforge_demo".to_string(),
                 EngineKind::Redis => "0".to_string(),
+                EngineKind::DynamoDb => "us-east-1".to_string(),
                 _ => String::new(),
             },
             username: match engine {
@@ -269,11 +321,21 @@ impl ConnectionProfile {
                 EngineKind::MsSql | EngineKind::AzureSql => "sa".to_string(),
                 EngineKind::ClickHouse => "default".to_string(),
                 EngineKind::Redshift => "awsuser".to_string(),
-                EngineKind::Sqlite | EngineKind::Redis => String::new(),
+                EngineKind::Cassandra => "cassandra".to_string(),
+                EngineKind::CouchDb => "admin".to_string(),
+                EngineKind::Sqlite
+                | EngineKind::Redis
+                | EngineKind::MongoDb
+                | EngineKind::DocumentDb
+                | EngineKind::Elasticsearch
+                | EngineKind::DynamoDb => String::new(),
             },
             password: String::new(),
             save_password: true,
-            ssl_mode: if matches!(engine, EngineKind::AzureSql | EngineKind::Redshift) {
+            ssl_mode: if matches!(
+                engine,
+                EngineKind::AzureSql | EngineKind::Redshift | EngineKind::DocumentDb
+            ) {
                 SslMode::Require
             } else {
                 SslMode::Prefer

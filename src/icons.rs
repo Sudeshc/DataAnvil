@@ -17,7 +17,13 @@ pub enum EngineIconKind {
     ClickHouse,
     Redshift,
     TimescaleDb,
+    MongoDb,
+    DocumentDb,
     Redis,
+    Elasticsearch,
+    CouchDb,
+    Cassandra,
+    DynamoDb,
 }
 
 impl From<EngineKind> for EngineIconKind {
@@ -34,7 +40,13 @@ impl From<EngineKind> for EngineIconKind {
             EngineKind::ClickHouse => Self::ClickHouse,
             EngineKind::Redshift => Self::Redshift,
             EngineKind::TimescaleDb => Self::TimescaleDb,
+            EngineKind::MongoDb => Self::MongoDb,
+            EngineKind::DocumentDb => Self::DocumentDb,
             EngineKind::Redis => Self::Redis,
+            EngineKind::Elasticsearch => Self::Elasticsearch,
+            EngineKind::CouchDb => Self::CouchDb,
+            EngineKind::Cassandra => Self::Cassandra,
+            EngineKind::DynamoDb => Self::DynamoDb,
         }
     }
 }
@@ -464,6 +476,198 @@ pub fn paint_engine_icon(
                     gold,
                 );
             }
+        }
+
+        EngineIconKind::MongoDb => {
+            // MongoDB Deep Forest Green tile + Iconic Bright Two-Tone Leaf & Stem
+            let bg = Color32::from_rgb(0, 104, 74);
+            let leaf_bright = Color32::from_rgb(0, 237, 100);
+            let leaf_mid = Color32::from_rgb(19, 170, 82);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, leaf_bright),
+                egui::StrokeKind::Inside,
+            );
+
+            // Left half of MongoDB leaf (bright emerald)
+            let left_leaf = vec![
+                pt(rect, 0.50, 0.14),
+                pt(rect, 0.28, 0.42),
+                pt(rect, 0.32, 0.68),
+                pt(rect, 0.50, 0.78),
+            ];
+            // Right half of MongoDB leaf (rich green)
+            let right_leaf = vec![
+                pt(rect, 0.50, 0.14),
+                pt(rect, 0.72, 0.42),
+                pt(rect, 0.68, 0.68),
+                pt(rect, 0.50, 0.78),
+            ];
+            painter.add(Shape::convex_polygon(left_leaf, leaf_bright, Stroke::NONE));
+            painter.add(Shape::convex_polygon(right_leaf, leaf_mid, Stroke::NONE));
+            // Crisp white center vein + bottom stem
+            painter.line_segment(
+                [pt(rect, 0.50, 0.26), pt(rect, 0.50, 0.88)],
+                Stroke::new(sw, Color32::WHITE),
+            );
+        }
+
+        EngineIconKind::DocumentDb => {
+            // AWS DocumentDB Indigo-Purple tile + Folded JSON Document Sheet + DB Cylinder
+            let bg = Color32::from_rgb(82, 56, 168);
+            let accent = Color32::from_rgb(176, 152, 255);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, accent),
+                egui::StrokeKind::Inside,
+            );
+
+            // White document page with folded top-right corner
+            let page = vec![
+                pt(rect, 0.22, 0.16),
+                pt(rect, 0.62, 0.16),
+                pt(rect, 0.78, 0.32),
+                pt(rect, 0.78, 0.84),
+                pt(rect, 0.22, 0.84),
+            ];
+            painter.add(Shape::convex_polygon(page, Color32::WHITE, Stroke::NONE));
+            // Document JSON lines `{ }`
+            let lstroke = Stroke::new(sw, bg);
+            painter.line_segment([pt(rect, 0.32, 0.42), pt(rect, 0.68, 0.42)], lstroke);
+            painter.line_segment([pt(rect, 0.32, 0.56), pt(rect, 0.62, 0.56)], lstroke);
+            painter.line_segment([pt(rect, 0.32, 0.70), pt(rect, 0.56, 0.70)], lstroke);
+        }
+
+        EngineIconKind::Elasticsearch => {
+            // Elasticsearch Dark Slate tile + Iconic Tricolor Curved Bands (Teal / Gold / Magenta)
+            let bg = Color32::from_rgb(24, 30, 44);
+            let teal = Color32::from_rgb(0, 191, 179);
+            let gold = Color32::from_rgb(254, 197, 20);
+            let pink = Color32::from_rgb(240, 78, 152);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, teal),
+                egui::StrokeKind::Inside,
+            );
+
+            // Top gold arc band
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, 0.20, 0.18), pt(rect, 0.78, 0.35)),
+                CornerRadius::same(4),
+                gold,
+            );
+            // Middle cyan-teal band
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, 0.14, 0.41), pt(rect, 0.86, 0.59)),
+                CornerRadius::same(4),
+                teal,
+            );
+            // Bottom magenta-pink band
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, 0.20, 0.65), pt(rect, 0.78, 0.82)),
+                CornerRadius::same(4),
+                pink,
+            );
+        }
+
+        EngineIconKind::CouchDb => {
+            // Apache CouchDB Dark/Crimson tile + Iconic Red Sofa Silhouette
+            let bg = Color32::from_rgb(34, 24, 28);
+            let red = Color32::from_rgb(228, 37, 40);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, red),
+                egui::StrokeKind::Inside,
+            );
+
+            // Sofa backrest
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, 0.20, 0.28), pt(rect, 0.80, 0.56)),
+                CornerRadius::same(3),
+                red,
+            );
+            // Left & right armrests + seat base
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, 0.12, 0.46), pt(rect, 0.26, 0.76)),
+                CornerRadius::same(3),
+                Color32::from_rgb(248, 80, 82),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, 0.74, 0.46), pt(rect, 0.88, 0.76)),
+                CornerRadius::same(3),
+                Color32::from_rgb(248, 80, 82),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(rect, 0.16, 0.58), pt(rect, 0.84, 0.76)),
+                CornerRadius::same(2),
+                Color32::WHITE,
+            );
+        }
+
+        EngineIconKind::Cassandra => {
+            // Apache Cassandra Teal-Blue tile + Iconic All-Seeing Almond Eye
+            let bg = Color32::from_rgb(18, 135, 177);
+            let dark_iris = Color32::from_rgb(14, 52, 82);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, Color32::from_rgb(104, 210, 244)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Almond eye outline (white diamond-oval)
+            let eye = vec![
+                pt(rect, 0.12, 0.50),
+                pt(rect, 0.34, 0.28),
+                pt(rect, 0.66, 0.28),
+                pt(rect, 0.88, 0.50),
+                pt(rect, 0.66, 0.72),
+                pt(rect, 0.34, 0.72),
+            ];
+            painter.add(Shape::convex_polygon(eye, Color32::WHITE, Stroke::NONE));
+            painter.circle_filled(rect.center(), rect.width() * 0.18, dark_iris);
+            painter.circle_filled(rect.center(), rect.width() * 0.075, Color32::WHITE);
+        }
+
+        EngineIconKind::DynamoDb => {
+            // Amazon DynamoDB Electric Royal Blue tile + DB Cylinder + Gold Lightning Bolt
+            let bg = Color32::from_rgb(38, 92, 232);
+            let bolt_col = Color32::from_rgb(255, 214, 51);
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0_f32, Color32::from_rgb(112, 168, 255)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Stacked cylinder bars on left
+            for y in [0.22_f32, 0.42, 0.62] {
+                painter.rect_filled(
+                    Rect::from_min_max(pt(rect, 0.16, y), pt(rect, 0.56, y + 0.13)),
+                    CornerRadius::same(3),
+                    Color32::from_rgb(218, 234, 255),
+                );
+            }
+            // High-speed electric lightning bolt on right
+            let bolt = vec![
+                pt(rect, 0.68, 0.16),
+                pt(rect, 0.46, 0.52),
+                pt(rect, 0.62, 0.52),
+                pt(rect, 0.52, 0.86),
+                pt(rect, 0.84, 0.44),
+                pt(rect, 0.66, 0.44),
+            ];
+            painter.add(Shape::line(bolt, Stroke::new((rect.width() * 0.11).clamp(1.6, 3.8), bolt_col)));
         }
 
         EngineIconKind::Redis => {

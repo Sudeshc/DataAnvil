@@ -7,6 +7,7 @@ mod app;
 mod charts;
 mod connections;
 mod db;
+mod doc_viewer;
 mod er_diagram;
 mod export;
 mod filter_bar;

@@ -1038,10 +1038,12 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 name = "data_forge"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "eframe",
  "egui",
  "egui_extras",
+ "hmac",
  "mysql",
  "native-tls",
  "postgres-native-tls",
@@ -1049,6 +1051,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "tiberius",
  "tokio",
  "tokio-postgres",

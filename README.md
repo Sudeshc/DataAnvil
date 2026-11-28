@@ -2,11 +2,18 @@
 
 A blazing-fast, native **Universal Database GUI Studio** built in **Rust** (`egui` / `eframe`) for Windows 11 — designed as a lightweight, visually enhanced alternative to DBeaver with zero JVM overhead.
 
-## Supported Database Engines (12 Native Drivers)
+## Supported Database Engines (18 Native Rust Drivers)
 
 - **Relational SQL**: **PostgreSQL**, **MySQL**, **MariaDB**, **SQL Server (MSSQL)**, **Azure SQL**, **CockroachDB**, and **TiDB** — native Rust drivers with Windows Schannel TLS/SSL
+- **NoSQL, Document & Search (with SQL-to-NoSQL Querying & Interactive Document Tree)**:
+  - **MongoDB** & **AWS DocumentDB** — native `OP_MSG` / BSON / SCRAM-SHA-256 / TLS driver with **SQL `SELECT` translation**, native `db.col.find()` / `aggregate()` / `countDocuments()`, schema sampling, real `listIndexes`, and `EXPLAIN`
+  - **Elasticsearch / OpenSearch** — native REST + **SQL-to-DSL** & native JSON `_search`
+  - **Apache CouchDB** — native HTTP/Mango + **SQL-to-Mango `_find`**
+  - **Apache Cassandra / ScyllaDB** — native CQL Binary Protocol v4 driver
+  - **Amazon DynamoDB** — native AWS SigV4 JSON + **SQL / PartiQL** querying + GSI introspection
+  - **Redis / Valkey** — native RESP2 TCP/TLS keyspace browser + CLI command execution
 - **Analytical & Cloud Warehouses**: **ClickHouse** (native HTTP/HTTPS `JSONCompact` driver), **Amazon Redshift**, and **TimescaleDB**
-- **Embedded & Key-Value / NoSQL**: **SQLite** (bundled zero-setup `rusqlite` + automatic first-run **Sample E-Commerce Analytics Database**) and **Redis / Valkey** (native RESP2 TCP/TLS driver with keyspace browser + CLI query tab)
+- **Embedded**: **SQLite** (bundled zero-setup `rusqlite` + automatic first-run **Sample E-Commerce Analytics Database**)
 
 ## Key Features & Visual Enhancements
 

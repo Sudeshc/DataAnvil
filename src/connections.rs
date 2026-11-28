@@ -75,7 +75,18 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     ms.ssl_mode = SslMode::Prefer;
     ms.trust_server_cert = true;
 
-    vec![pg, my, ms]
+    let mut mg = ConnectionProfile::new_default(EngineKind::MongoDb);
+    mg.id = "docker_mongo_demo".into();
+    mg.name = "Docker MongoDB 7".into();
+    mg.environment = EnvironmentTag::Development;
+    mg.host = "127.0.0.1".into();
+    mg.port = 27019;
+    mg.database = "dataforge_demo".into();
+    mg.username = "forge".into();
+    mg.password = "ForgePass123!".into();
+    mg.ssl_mode = SslMode::Disable;
+
+    vec![pg, my, ms, mg]
 }
 
 pub fn load_connections() -> Vec<ConnectionProfile> {
@@ -175,18 +186,27 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         "mssql" | "sqlserver" => EngineKind::MsSql,
         "azuresql" => EngineKind::AzureSql,
         "clickhouse" | "clickhouses" => EngineKind::ClickHouse,
+        "mongodb" | "mongodb+srv" | "mongo" => EngineKind::MongoDb,
+        "documentdb" | "docdb" => EngineKind::DocumentDb,
         "redis" | "rediss" | "valkey" => EngineKind::Redis,
+        "elasticsearch" | "es" | "opensearch" => EngineKind::Elasticsearch,
+        "couchdb" => EngineKind::CouchDb,
+        "cassandra" | "scylla" | "scylladb" | "cql" => EngineKind::Cassandra,
+        "dynamodb" => EngineKind::DynamoDb,
         "sqlite" => EngineKind::Sqlite,
         other => {
             return Err(format!(
-                "Unsupported URI scheme '{}'. Expected postgres://, mysql://, mariadb://, mssql://, clickhouse://, redis://, cockroachdb://, redshift://, tidb://, or sqlite://",
+                "Unsupported URI scheme '{}'. Expected postgres://, mysql://, mariadb://, mssql://, mongodb://, documentdb://, elasticsearch://, couchdb://, cassandra://, dynamodb://, clickhouse://, redis://, or sqlite://",
                 other
             ));
         }
     };
 
     let mut profile = ConnectionProfile::new_default(engine);
-    if scheme == "rediss" || scheme == "clickhouses" {
+    if matches!(
+        scheme.as_str(),
+        "rediss" | "clickhouses" | "mongodb+srv" | "documentdb" | "docdb"
+    ) {
         profile.ssl_mode = SslMode::Require;
     }
     if let Some(host) = parsed.host_str() {
