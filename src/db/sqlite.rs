@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 use crate::models::{
-    CellValue, ColumnMeta, ForeignKeyMeta, QueryResult, SchemaGraph, TableMeta,
+    CellValue, ColumnMeta, ForeignKeyMeta, IndexMeta, QueryResult, SchemaGraph, TableMeta,
+    TriggerMeta,
 };
 use rusqlite::{types::ValueRef, Connection};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -27,26 +29,60 @@ pub fn introspect_sqlite(conn: &Connection, db_label: &str) -> Result<SchemaGrap
 
     let mut stmt = conn
         .prepare(
-            "SELECT name, type FROM sqlite_master
+            "SELECT name, type, sql FROM sqlite_master
              WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
              ORDER BY type ASC, name ASC",
         )
         .map_err(|e| format!("SQLite schema query failed: {}", e))?;
 
-    let raw_tables: Vec<(String, bool)> = stmt
+    let raw_tables: Vec<(String, bool, Option<String>)> = stmt
         .query_map([], |row| {
             let name: String = row.get(0)?;
             let kind: String = row.get(1)?;
-            Ok((name, kind.eq_ignore_ascii_case("view")))
+            let ddl: Option<String> = row.get(2)?;
+            Ok((name, kind.eq_ignore_ascii_case("view"), ddl))
         })
         .map_err(|e| format!("SQLite schema map failed: {}", e))?
         .filter_map(Result::ok)
         .collect();
 
+    // Map explicit index SQL definitions from sqlite_master
+    let mut index_sql_map: HashMap<String, String> = HashMap::new();
+    if let Ok(mut idx_sql_stmt) =
+        conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")
+    {
+        if let Ok(rows) = idx_sql_stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (n, s) in rows.flatten() {
+                index_sql_map.insert(n, s);
+            }
+        }
+    }
+
+    // Triggers
+    let mut triggers = Vec::new();
+    if let Ok(mut trig_stmt) =
+        conn.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' ORDER BY tbl_name, name")
+    {
+        if let Ok(rows) = trig_stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (name, table_name) in rows.flatten() {
+                triggers.push(TriggerMeta {
+                    name,
+                    table_name,
+                    timing_event: "TRIGGER".into(),
+                });
+            }
+        }
+    }
+
     let mut tables = Vec::new();
     let mut foreign_keys = Vec::new();
+    let mut indexes = Vec::new();
 
-    for (table_name, is_view) in raw_tables {
+    for (table_name, is_view, table_ddl) in raw_tables {
         let escaped = table_name.replace('"', "\"\"");
 
         // Foreign keys
@@ -79,6 +115,53 @@ pub fn introspect_sqlite(conn: &Connection, db_label: &str) -> Result<SchemaGrap
                     }
                 }
             }
+
+            // Indexes via PRAGMA index_list + PRAGMA index_info
+            if let Ok(mut il_stmt) = conn.prepare(&format!("PRAGMA index_list(\"{}\")", escaped)) {
+                let raw_idxs: Vec<(String, bool, String)> = il_stmt
+                    .query_map([], |r| {
+                        let name: String = r.get(1)?;
+                        let unique: i64 = r.get(2)?;
+                        let origin: String = r.get::<_, Option<String>>(3)?.unwrap_or_default();
+                        Ok((name, unique != 0, origin))
+                    })
+                    .ok()
+                    .map(|it| it.flatten().collect())
+                    .unwrap_or_default();
+
+                for (idx_name, is_unique, origin) in raw_idxs {
+                    let idx_esc = idx_name.replace('"', "\"\"");
+                    let cols: Vec<String> = conn
+                        .prepare(&format!("PRAGMA index_info(\"{}\")", idx_esc))
+                        .ok()
+                        .and_then(|mut s| {
+                            s.query_map([], |r| r.get::<_, Option<String>>(2))
+                                .ok()
+                                .map(|it| it.flatten().flatten().collect())
+                        })
+                        .unwrap_or_default();
+                    let is_primary = origin.eq_ignore_ascii_case("pk");
+                    let def = index_sql_map.get(&idx_name).cloned().unwrap_or_else(|| {
+                        format!(
+                            "CREATE {}INDEX \"{}\" ON \"{}\" ({})",
+                            if is_unique { "UNIQUE " } else { "" },
+                            idx_name,
+                            table_name,
+                            cols.join(", ")
+                        )
+                    });
+                    indexes.push(IndexMeta {
+                        name: idx_name,
+                        table_schema: "main".into(),
+                        table_name: table_name.clone(),
+                        columns: cols,
+                        is_primary,
+                        is_unique,
+                        method: "BTREE".into(),
+                        definition: def,
+                    });
+                }
+            }
         }
 
         // Columns
@@ -107,7 +190,32 @@ pub fn introspect_sqlite(conn: &Connection, db_label: &str) -> Result<SchemaGrap
             }
         }
 
-        // Row count estimate (fast for SQLite tables)
+        // Synthesize implicit rowid primary key index if SQLite omitted it from index_list
+        let pk_cols: Vec<String> = columns
+            .iter()
+            .filter(|c| c.is_primary_key)
+            .map(|c| c.name.clone())
+            .collect();
+        if !pk_cols.is_empty()
+            && !indexes
+                .iter()
+                .any(|ix| ix.table_name == table_name && ix.is_primary)
+        {
+            indexes.insert(
+                0,
+                IndexMeta {
+                    name: format!("{}_pkey", table_name),
+                    table_schema: "main".into(),
+                    table_name: table_name.clone(),
+                    columns: pk_cols.clone(),
+                    is_primary: true,
+                    is_unique: true,
+                    method: "ROWID/BTREE".into(),
+                    definition: format!("PRIMARY KEY ({})", pk_cols.join(", ")),
+                },
+            );
+        }
+
         let row_count_estimate = if !is_view {
             conn.query_row(
                 &format!("SELECT COUNT(*) FROM \"{}\"", escaped),
@@ -125,6 +233,7 @@ pub fn introspect_sqlite(conn: &Connection, db_label: &str) -> Result<SchemaGrap
             is_view,
             row_count_estimate,
             columns,
+            ddl: table_ddl,
         });
     }
 
@@ -133,6 +242,8 @@ pub fn introspect_sqlite(conn: &Connection, db_label: &str) -> Result<SchemaGrap
         server_version: format!("SQLite {}", version),
         tables,
         foreign_keys,
+        indexes,
+        triggers,
     })
 }
 

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 use crate::models::{
-    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, QueryResult, SchemaGraph, SslMode,
-    TableMeta,
+    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, IndexMeta, QueryResult, SchemaGraph,
+    SslMode, TableMeta, TriggerMeta,
 };
 use postgres_native_tls::MakeTlsConnector;
 use std::collections::{BTreeMap, HashSet};
@@ -277,6 +277,7 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
                 is_view: ttype.to_uppercase().contains("VIEW"),
                 row_count_estimate: None,
                 columns: Vec::new(),
+                ddl: None,
             },
         );
     }
@@ -314,11 +315,81 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
         }
     }
 
+    // Indexes via pg_indexes + pg_index
+    let idx_rows = client
+        .query(
+            "SELECT
+                n.nspname AS table_schema,
+                t.relname AS table_name,
+                i.relname AS index_name,
+                ix.indisprimary,
+                ix.indisunique,
+                am.amname AS method,
+                pg_get_indexdef(i.oid) AS definition,
+                COALESCE(string_agg(a.attname, ', ' ORDER BY ord.n), '') AS cols
+             FROM pg_index ix
+             JOIN pg_class i ON i.oid = ix.indexrelid
+             JOIN pg_class t ON t.oid = ix.indrelid
+             JOIN pg_namespace n ON n.oid = t.relnamespace
+             JOIN pg_am am ON am.oid = i.relam
+             LEFT JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS ord(attnum, n) ON TRUE
+             LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ord.attnum
+             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND n.nspname NOT LIKE 'pg_%'
+             GROUP BY n.nspname, t.relname, i.relname, ix.indisprimary, ix.indisunique, am.amname, i.oid
+             ORDER BY n.nspname, t.relname, ix.indisprimary DESC, i.relname",
+            &[],
+        )
+        .await
+        .unwrap_or_default();
+
+    let mut indexes = Vec::new();
+    for r in idx_rows {
+        let cols_csv: String = r.get(7);
+        let cols: Vec<String> = cols_csv
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        indexes.push(IndexMeta {
+            table_schema: r.get(0),
+            table_name: r.get(1),
+            name: r.get(2),
+            is_primary: r.get(3),
+            is_unique: r.get(4),
+            method: r.get(5),
+            definition: r.get(6),
+            columns: cols,
+        });
+    }
+
+    // Triggers
+    let trig_rows = client
+        .query(
+            "SELECT trigger_name, event_object_table, action_timing || ' ' || event_manipulation
+             FROM information_schema.triggers
+             WHERE trigger_schema NOT IN ('pg_catalog', 'information_schema')
+             ORDER BY event_object_table, trigger_name",
+            &[],
+        )
+        .await
+        .unwrap_or_default();
+    let triggers: Vec<TriggerMeta> = trig_rows
+        .into_iter()
+        .map(|r| TriggerMeta {
+            name: r.get(0),
+            table_name: r.get(1),
+            timing_event: r.get(2),
+        })
+        .collect();
+
     Ok(SchemaGraph {
         database_name: db_name.to_string(),
         server_version: version,
         tables: table_map.into_values().collect(),
         foreign_keys,
+        indexes,
+        triggers,
     })
 }
 

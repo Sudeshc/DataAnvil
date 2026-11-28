@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 use crate::models::{
-    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, QueryResult, SchemaGraph, SslMode,
-    TableMeta,
+    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, IndexMeta, QueryResult, SchemaGraph,
+    SslMode, TableMeta, TriggerMeta,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
@@ -181,6 +181,7 @@ pub async fn introspect_mssql(
                 is_view: ttype.to_uppercase().contains("VIEW"),
                 row_count_estimate: None,
                 columns: Vec::new(),
+                ddl: None,
             },
         );
     }
@@ -218,11 +219,105 @@ pub async fn introspect_mssql(
         }
     }
 
+    // Indexes via sys.indexes + sys.index_columns
+    let mut idx_map: BTreeMap<(String, String, String), IndexMeta> = BTreeMap::new();
+    if let Ok(idx_stream) = client
+        .simple_query(
+            "SELECT
+                s.name AS table_schema,
+                t.name AS table_name,
+                i.name AS index_name,
+                i.is_primary_key,
+                i.is_unique,
+                i.type_desc,
+                c.name AS col_name
+             FROM sys.indexes i
+             JOIN sys.tables t ON i.object_id = t.object_id
+             JOIN sys.schemas s ON t.schema_id = s.schema_id
+             JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+             JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+             WHERE i.name IS NOT NULL AND ic.is_included_column = 0
+             ORDER BY s.name, t.name, i.is_primary_key DESC, i.name, ic.key_ordinal",
+        )
+        .await
+    {
+        if let Ok(idx_rows) = idx_stream.into_first_result().await {
+            for r in idx_rows {
+                let schema = r.get::<&str, _>(0).unwrap_or("dbo").to_string();
+                let table = r.get::<&str, _>(1).unwrap_or_default().to_string();
+                let name = r.get::<&str, _>(2).unwrap_or_default().to_string();
+                let is_primary = r.get::<bool, _>(3).unwrap_or(false);
+                let is_unique = r.get::<bool, _>(4).unwrap_or(false);
+                let method = r.get::<&str, _>(5).unwrap_or("NONCLUSTERED").to_string();
+                let col_name = r.get::<&str, _>(6).unwrap_or_default().to_string();
+
+                let entry = idx_map
+                    .entry((schema.clone(), table.clone(), name.clone()))
+                    .or_insert_with(|| IndexMeta {
+                        name,
+                        table_schema: schema,
+                        table_name: table,
+                        columns: Vec::new(),
+                        is_primary,
+                        is_unique,
+                        method,
+                        definition: String::new(),
+                    });
+                if !col_name.is_empty() {
+                    entry.columns.push(col_name);
+                }
+            }
+        }
+    }
+    let indexes: Vec<IndexMeta> = idx_map
+        .into_values()
+        .map(|mut ix| {
+            ix.definition = if ix.is_primary {
+                format!("PRIMARY KEY {} ({})", ix.method, ix.columns.join(", "))
+            } else {
+                format!(
+                    "CREATE {}{} INDEX [{}] ON [{}].[{}] ({})",
+                    if ix.is_unique { "UNIQUE " } else { "" },
+                    ix.method,
+                    ix.name,
+                    ix.table_schema,
+                    ix.table_name,
+                    ix.columns.join(", ")
+                )
+            };
+            ix
+        })
+        .collect();
+
+    // Triggers
+    let mut triggers = Vec::new();
+    if let Ok(trig_stream) = client
+        .simple_query(
+            "SELECT tr.name, t.name
+             FROM sys.triggers tr
+             JOIN sys.tables t ON tr.parent_id = t.object_id
+             ORDER BY t.name, tr.name",
+        )
+        .await
+    {
+        if let Ok(rows) = trig_stream.into_first_result().await {
+            for r in rows {
+                triggers.push(TriggerMeta {
+                    name: r.get::<&str, _>(0).unwrap_or_default().to_string(),
+                    table_name: r.get::<&str, _>(1).unwrap_or_default().to_string(),
+                    timing_event: "TRIGGER".into(),
+                });
+            }
+        }
+    }
+
     Ok(SchemaGraph {
         database_name: db_name.to_string(),
         server_version: version,
         tables: table_map.into_values().collect(),
         foreign_keys,
+        indexes,
+        triggers,
     })
 }
 

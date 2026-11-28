@@ -11,16 +11,15 @@ use crate::db::{spawn_db_worker, DbCommand, DbEvent};
 use crate::er_diagram::{ErDiagramAction, ErDiagramState};
 use crate::export::{to_csv, to_json, to_markdown, to_sql_inserts};
 use crate::models::{
-    CellValue, CenterWorkspaceMode, ConnectionProfile, EngineKind, EnvironmentTag,
-    QueryHistoryEntry, QueryResult, ResultViewTab, RightDrawerTab, SchemaGraph, SqlSnippet,
-    SslMode,
+    CellValue, ConnectionProfile, EngineKind, EnvironmentTag, MainScreenMode, QueryHistoryEntry,
+    QueryResult, ResultViewTab, RightDrawerTab, SchemaGraph, SqlSnippet, SslMode,
 };
 use crate::sql_editor::{
     autocomplete_suggestions, default_snippets, format_sql, highlight_sql,
 };
 use crate::theme::{
     accent_button, apply_studio_theme, card_frame, configure_studio_fonts, danger_button,
-    pill_badge, StudioPalette,
+    pill_badge, tile_frame, StudioPalette,
 };
 use egui::{
     Align, Color32, Context, CornerRadius, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
@@ -45,7 +44,10 @@ enum TabKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableBrowserSubTab {
     Data,
-    Structure,
+    Columns,
+    Indexes,
+    ForeignKeys,
+    Ddl,
     Charts,
     Profiler,
     Json,
@@ -59,8 +61,17 @@ enum ConnFormTab {
     PasteUri,
 }
 
+/// Represents a live, connected database session held in the UI.
+struct ConnectedSession {
+    profile: ConnectionProfile,
+    schema: SchemaGraph,
+    latency_ms: u64,
+    er_state: ErDiagramState,
+}
+
 struct WorkspaceTab {
     id: u64,
+    conn_id: String,
     title: String,
     kind: TabKind,
     sql: String,
@@ -83,13 +94,14 @@ struct WorkspaceTab {
 }
 
 impl WorkspaceTab {
-    fn new_sql(id: u64, title: String, sql: String) -> Self {
+    fn new_sql(id: u64, conn_id: String, title: String, sql: String) -> Self {
         Self {
             id,
+            conn_id,
             title,
             kind: TabKind::SqlScript,
             sql,
-            editor_height: 210.0,
+            editor_height: 200.0,
             running: false,
             result: None,
             explain_result: None,
@@ -108,14 +120,21 @@ impl WorkspaceTab {
         }
     }
 
-    fn new_table(id: u64, schema: String, table: String, sql: String) -> Self {
-        let mut tab = Self::new_sql(id, table.clone(), sql);
+    fn new_table(
+        id: u64,
+        conn_id: String,
+        schema: String,
+        table: String,
+        sql: String,
+        subtab: TableBrowserSubTab,
+    ) -> Self {
+        let mut tab = Self::new_sql(id, conn_id, table.clone(), sql);
         tab.kind = TabKind::TableBrowser {
             schema,
             table,
             where_clause: String::new(),
             row_limit: 200,
-            active_subtab: TableBrowserSubTab::Data,
+            active_subtab: subtab,
         };
         tab
     }
@@ -135,28 +154,25 @@ pub struct DataForgeApp {
     cmd_tx: Sender<DbCommand>,
     evt_rx: Receiver<DbEvent>,
 
-    // Theme & layout
+    // Theme & Option A Fluent Studio Layout
     dark_mode: bool,
-    workspace_mode: CenterWorkspaceMode,
+    screen_mode: MainScreenMode,
     show_right_drawer: bool,
     right_drawer_tab: RightDrawerTab,
     status_toast: Option<(String, bool)>,
 
-    // Connections & active session
+    // Multi-Connection State (2-4+ simultaneous live DBs!)
     profiles: Vec<ConnectionProfile>,
-    active_profile: Option<ConnectionProfile>,
-    connecting: bool,
-    connection_latency_ms: Option<u64>,
-    schema: SchemaGraph,
+    connected: BTreeMap<String, ConnectedSession>,
+    connecting_ids: HashSet<String>,
+    focused_conn_id: Option<String>,
+    expanded_conns: HashSet<String>,
     explorer_filter: String,
 
-    // Multi-tab Workbench (SQL Scripts + DBeaver-style Table Browsers)
+    // Multi-Tab Workbench (SQL Scripts + Table Browsers bound per connection)
     next_tab_id: u64,
     tabs: Vec<WorkspaceTab>,
     active_tab_idx: usize,
-
-    // Visual ER Diagram
-    er_diagram: ErDiagramState,
 
     // History & Snippets
     history: Vec<QueryHistoryEntry>,
@@ -171,8 +187,8 @@ pub struct DataForgeApp {
     testing_conn: bool,
     test_result: Option<(bool, String)>,
 
-    // Pending SQL Preview Modal
-    pending_sql_preview: Option<(u64, Vec<String>)>,
+    // Staged Grid Commit Preview
+    pending_sql_preview: Option<(String, u64, Vec<String>)>,
 }
 
 impl DataForgeApp {
@@ -189,8 +205,8 @@ impl DataForgeApp {
         let mut profiles = load_connections();
         let history = load_history();
 
-        // Provision Sample E-Commerce SQLite DB + Docker Dev Stack profiles on first run
-        let auto_connect_profile: Option<ConnectionProfile> = if profiles.is_empty() {
+        // Provision Sample SQLite + Docker Dev Stack profiles on first run
+        let initial_conn: Option<ConnectionProfile> = if profiles.is_empty() {
             let sample_path = sample_db_path();
             if !sample_path.exists() {
                 let _ = create_sample_database(&sample_path);
@@ -201,22 +217,23 @@ impl DataForgeApp {
             sample.environment = EnvironmentTag::Local;
             sample.file_path = sample_path.to_string_lossy().to_string();
             profiles.push(sample.clone());
-
-            // Also pre-add local Docker PostgreSQL, MySQL, and SQL Server profiles for instant testing
             profiles.extend(docker_dev_profiles());
             let _ = save_connections(&profiles);
             Some(sample)
         } else {
-            // Ensure Docker profiles are available if user hasn't added any network DB yet
-            let has_network = profiles.iter().any(|p| p.engine != EngineKind::Sqlite);
-            if !has_network {
+            if !profiles.iter().any(|p| p.engine != EngineKind::Sqlite) {
                 profiles.extend(docker_dev_profiles());
                 let _ = save_connections(&profiles);
             }
             profiles.first().cloned()
         };
 
-        let starter_sql = "-- Welcome to DataForge! Double-click any table on the left to browse it directly,\n-- or press Ctrl+Enter / F5 to run SQL here.\n\nSELECT category, orders_count, units_sold, net_revenue\nFROM v_category_revenue\nORDER BY net_revenue DESC;";
+        let first_id = initial_conn
+            .as_ref()
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
+
+        let starter_sql = "-- DataForge Multi-Connection Workbench\n-- Connect 2, 3, or 4 databases simultaneously from the left panel!\n-- Press Ctrl+Enter or F5 to execute.\n\nSELECT category, orders_count, units_sold, net_revenue\nFROM v_category_revenue\nORDER BY net_revenue DESC;";
 
         let editing_profile = profiles
             .first()
@@ -227,24 +244,24 @@ impl DataForgeApp {
             cmd_tx,
             evt_rx,
             dark_mode,
-            workspace_mode: CenterWorkspaceMode::SqlWorkbench,
-            show_right_drawer: false, // Clean, spacious default workspace (like DBeaver/TablePlus)
+            screen_mode: MainScreenMode::Workbench,
+            show_right_drawer: false,
             right_drawer_tab: RightDrawerTab::CellInspector,
             status_toast: None,
             profiles,
-            active_profile: None,
-            connecting: false,
-            connection_latency_ms: None,
-            schema: SchemaGraph::default(),
+            connected: BTreeMap::new(),
+            connecting_ids: HashSet::new(),
+            focused_conn_id: initial_conn.as_ref().map(|p| p.id.clone()),
+            expanded_conns: HashSet::new(),
             explorer_filter: String::new(),
             next_tab_id: 2,
             tabs: vec![WorkspaceTab::new_sql(
                 1,
-                "Query 1.sql".into(),
+                first_id,
+                "Analytics.sql".into(),
                 starter_sql.into(),
             )],
             active_tab_idx: 0,
-            er_diagram: ErDiagramState::default(),
             history,
             history_filter: String::new(),
             snippets: default_snippets(),
@@ -257,24 +274,38 @@ impl DataForgeApp {
             pending_sql_preview: None,
         };
 
-        if let Some(p) = auto_connect_profile {
+        if let Some(p) = initial_conn {
             app.connect_profile(p);
         }
         app
     }
 
     fn connect_profile(&mut self, profile: ConnectionProfile) {
-        self.connecting = true;
+        self.connecting_ids.insert(profile.id.clone());
         self.status_toast = Some((format!("Connecting to {}...", profile.name), false));
         let _ = self.cmd_tx.send(DbCommand::Connect { profile });
     }
 
-    fn open_sql_tab(&mut self, title: String, sql: String, auto_run: bool) {
+    fn disconnect_conn(&mut self, conn_id: &str) {
+        let _ = self.cmd_tx.send(DbCommand::Disconnect {
+            conn_id: conn_id.to_string(),
+        });
+    }
+
+    fn focused_session(&self) -> Option<&ConnectedSession> {
+        self.focused_conn_id
+            .as_ref()
+            .and_then(|id| self.connected.get(id))
+            .or_else(|| self.connected.values().next())
+    }
+
+    fn open_sql_tab(&mut self, conn_id: String, title: String, sql: String, auto_run: bool) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(WorkspaceTab::new_sql(id, title, sql));
+        self.focused_conn_id = Some(conn_id.clone());
+        self.tabs.push(WorkspaceTab::new_sql(id, conn_id, title, sql));
         self.active_tab_idx = self.tabs.len() - 1;
-        self.workspace_mode = CenterWorkspaceMode::SqlWorkbench;
+        self.screen_mode = MainScreenMode::Workbench;
         if auto_run {
             self.run_active_tab_query();
         }
@@ -282,15 +313,16 @@ impl DataForgeApp {
 
     fn build_table_browse_sql(
         &self,
+        conn_id: &str,
         schema: &str,
         table: &str,
         where_clause: &str,
         limit: usize,
     ) -> String {
         let engine = self
-            .active_profile
-            .as_ref()
-            .map(|p| p.engine)
+            .connected
+            .get(conn_id)
+            .map(|s| s.profile.engine)
             .unwrap_or(EngineKind::Sqlite);
         let qualified = if schema.is_empty() || matches!(engine, EngineKind::Sqlite) {
             engine.quote_ident(table)
@@ -311,28 +343,41 @@ impl DataForgeApp {
         }
     }
 
-    fn open_table_browser(&mut self, schema: String, table: String) {
-        // Reuse existing Table Browser tab if already open
+    fn open_table_browser(
+        &mut self,
+        conn_id: String,
+        schema: String,
+        table: String,
+        subtab: TableBrowserSubTab,
+    ) {
+        self.focused_conn_id = Some(conn_id.clone());
         if let Some(existing_idx) = self.tabs.iter().position(|t| {
-            matches!(
-                &t.kind,
-                TabKind::TableBrowser { schema: s, table: tbl, .. }
-                if s.eq_ignore_ascii_case(&schema) && tbl.eq_ignore_ascii_case(&table)
-            )
+            t.conn_id == conn_id
+                && matches!(
+                    &t.kind,
+                    TabKind::TableBrowser { schema: s, table: tbl, .. }
+                    if s.eq_ignore_ascii_case(&schema) && tbl.eq_ignore_ascii_case(&table)
+                )
         }) {
             self.active_tab_idx = existing_idx;
-            self.workspace_mode = CenterWorkspaceMode::SqlWorkbench;
-            self.run_active_tab_query();
+            if let TabKind::TableBrowser { active_subtab, .. } = &mut self.tabs[existing_idx].kind {
+                *active_subtab = subtab;
+            }
+            self.screen_mode = MainScreenMode::Workbench;
+            if subtab == TableBrowserSubTab::Data && self.tabs[existing_idx].result.is_none() {
+                self.run_active_tab_query();
+            }
             return;
         }
 
-        let sql = self.build_table_browse_sql(&schema, &table, "", 200);
+        let sql = self.build_table_browse_sql(&conn_id, &schema, &table, "", 200);
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs
-            .push(WorkspaceTab::new_table(id, schema, table, sql));
+        self.tabs.push(WorkspaceTab::new_table(
+            id, conn_id, schema, table, sql, subtab,
+        ));
         self.active_tab_idx = self.tabs.len() - 1;
-        self.workspace_mode = CenterWorkspaceMode::SqlWorkbench;
+        self.screen_mode = MainScreenMode::Workbench;
         self.run_active_tab_query();
     }
 
@@ -347,9 +392,9 @@ impl DataForgeApp {
         tab.running = true;
         tab.error = None;
         tab.clear_staged();
-        let tab_id = tab.id;
         let _ = self.cmd_tx.send(DbCommand::ExecuteQuery {
-            tab_id,
+            conn_id: tab.conn_id.clone(),
+            tab_id: tab.id,
             sql,
             allow_mutations: false,
         });
@@ -366,6 +411,7 @@ impl DataForgeApp {
         tab.running = true;
         tab.result_view = ResultViewTab::ExplainPlan;
         let _ = self.cmd_tx.send(DbCommand::ExplainQuery {
+            conn_id: tab.conn_id.clone(),
             tab_id: tab.id,
             sql,
         });
@@ -383,22 +429,21 @@ impl DataForgeApp {
             }
         }
         let _ = save_connections(&self.profiles);
-        self.test_result = Some((
-            true,
-            if added > 0 {
-                format!(
-                    "Added {} Docker Dev profiles (PostgreSQL :5439, MySQL :3309, MSSQL :1439).",
-                    added
-                )
-            } else {
-                "Docker Dev profiles refreshed (PostgreSQL :5439, MySQL :3309, MSSQL :1439).".into()
-            },
-        ));
+        let msg = if added > 0 {
+            format!(
+                "Added {} Docker Dev profiles (PostgreSQL :5439, MySQL :3309, MSSQL :1439).",
+                added
+            )
+        } else {
+            "Docker Dev profiles refreshed (PostgreSQL :5439, MySQL :3309, MSSQL :1439).".into()
+        };
+        self.test_result = Some((true, msg.clone()));
+        self.status_toast = Some((msg, false));
     }
 
     fn build_staged_sql(&self, tab: &WorkspaceTab) -> Result<Vec<String>, String> {
-        let Some(profile) = &self.active_profile else {
-            return Err("No active database connection.".into());
+        let Some(sess) = self.connected.get(&tab.conn_id) else {
+            return Err("This tab's database connection is disconnected.".into());
         };
         let Some(res) = &tab.result else {
             return Err("No query result loaded.".into());
@@ -408,7 +453,7 @@ impl DataForgeApp {
                 "Inline editing requires a single-table SELECT query (no JOIN / GROUP BY).".into(),
             );
         };
-        let table_meta = self
+        let table_meta = sess
             .schema
             .tables
             .iter()
@@ -417,7 +462,7 @@ impl DataForgeApp {
             .map(|t| t.primary_key_columns().into_iter().map(String::from).collect())
             .unwrap_or_default();
 
-        let engine = profile.engine;
+        let engine = sess.profile.engine;
         let qualified_table = match &res.source_schema {
             Some(s) if !s.is_empty() && engine != EngineKind::Sqlite => {
                 format!("{}.{}", engine.quote_ident(s), engine.quote_ident(table_name))
@@ -475,8 +520,6 @@ impl DataForgeApp {
         };
 
         let mut statements = Vec::new();
-
-        // 1. Updates grouped per row
         let mut updates_by_row: BTreeMap<usize, Vec<(usize, &String)>> = BTreeMap::new();
         for (&(r, c), new_val) in &tab.staged_updates {
             if !tab.staged_deletes.contains(&r) {
@@ -503,7 +546,6 @@ impl DataForgeApp {
             ));
         }
 
-        // 2. Deletes
         let mut deletes: Vec<usize> = tab.staged_deletes.iter().copied().collect();
         deletes.sort_unstable();
         for row_idx in deletes {
@@ -514,7 +556,6 @@ impl DataForgeApp {
             ));
         }
 
-        // 3. Inserts
         for map in &tab.staged_inserts {
             let mut cols = Vec::new();
             let mut vals = Vec::new();
@@ -551,62 +592,74 @@ impl DataForgeApp {
                     schema,
                     latency_ms,
                 } => {
-                    self.connecting = false;
-                    self.connection_latency_ms = Some(latency_ms);
+                    let profile = *profile;
+                    let conn_id = profile.id.clone();
+                    self.connecting_ids.remove(&conn_id);
                     let is_sample = profile.name.contains("Sample E-Commerce");
                     self.status_toast = Some((
                         format!(
-                            "Connected to {} ({}) in {} ms — {} objects",
+                            "Connected: {} ({}) in {} ms — {} tables, {} indexes",
                             profile.name,
                             schema.server_version,
                             latency_ms,
-                            schema.tables.len()
+                            schema.tables.len(),
+                            schema.indexes.len()
                         ),
                         false,
                     ));
-                    self.active_profile = Some(profile);
-                    self.schema = schema;
-                    self.er_diagram.auto_layout(&self.schema);
 
-                    // Auto-open the first table/view on connect if the current tab has no results yet
+                    let mut er_state = ErDiagramState::default();
+                    er_state.auto_layout(&schema);
+                    self.connected.insert(
+                        conn_id.clone(),
+                        ConnectedSession {
+                            profile,
+                            schema,
+                            latency_ms,
+                            er_state,
+                        },
+                    );
+                    self.expanded_conns.insert(conn_id.clone());
+                    self.focused_conn_id = Some(conn_id.clone());
+
                     if is_sample
                         && self
                             .tabs
                             .first()
-                            .is_some_and(|t| t.result.is_none() && !t.running)
+                            .is_some_and(|t| t.conn_id == conn_id && t.result.is_none() && !t.running)
                     {
                         self.run_active_tab_query();
-                    } else if let Some(first_tbl) =
-                        self.schema.tables.iter().find(|t| !t.is_view).cloned()
-                    {
-                        self.open_table_browser(first_tbl.schema, first_tbl.name);
                     }
                 }
-                DbEvent::ConnectionError { message } => {
-                    self.connecting = false;
+                DbEvent::ConnectionError { conn_id, message } => {
+                    self.connecting_ids.remove(&conn_id);
                     self.status_toast = Some((message, true));
                 }
-                DbEvent::Disconnected => {
-                    self.active_profile = None;
-                    self.schema = SchemaGraph::default();
-                    self.connection_latency_ms = None;
-                    self.status_toast = Some(("Disconnected from database.".into(), false));
+                DbEvent::Disconnected { conn_id } => {
+                    self.connecting_ids.remove(&conn_id);
+                    self.connected.remove(&conn_id);
+                    self.expanded_conns.remove(&conn_id);
+                    if self.focused_conn_id.as_deref() == Some(conn_id.as_str()) {
+                        self.focused_conn_id = self.connected.keys().next().cloned();
+                    }
+                    self.status_toast = Some(("Connection closed.".into(), false));
                 }
-                DbEvent::SchemaRefreshed { schema } => {
-                    self.schema = schema;
-                    self.er_diagram.auto_layout(&self.schema);
+                DbEvent::SchemaRefreshed { conn_id, schema } => {
+                    if let Some(sess) = self.connected.get_mut(&conn_id) {
+                        sess.schema = schema;
+                        sess.er_state.auto_layout(&sess.schema);
+                    }
                 }
-                DbEvent::QueryFinished { tab_id, result } => {
-                    let conn_name = self
-                        .active_profile
-                        .as_ref()
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| "Unknown".into());
-                    let engine = self
-                        .active_profile
-                        .as_ref()
-                        .map(|p| p.engine)
-                        .unwrap_or(EngineKind::Sqlite);
+                DbEvent::QueryFinished {
+                    conn_id,
+                    tab_id,
+                    result,
+                } => {
+                    let (conn_name, engine) = self
+                        .connected
+                        .get(&conn_id)
+                        .map(|s| (s.profile.name.clone(), s.profile.engine))
+                        .unwrap_or_else(|| ("Unknown".into(), EngineKind::Sqlite));
 
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.running = false;
@@ -679,7 +732,7 @@ impl DataForgeApp {
                         } else {
                             tab.clear_staged();
                             self.status_toast = Some((
-                                format!("Committed {} database change(s) successfully.", count),
+                                format!("Committed {} change(s) successfully.", count),
                                 false,
                             ));
                         }
@@ -689,175 +742,150 @@ impl DataForgeApp {
         }
     }
 
-    // ==================== CLEAN TOP TOOLBAR ====================
+    // ==================== 1. CLEAN NON-CLIPPING TOP BAR ====================
 
     fn render_top_bar(&mut self, ctx: &Context, p: &StudioPalette) {
-        let mut switch_to: Option<ConnectionProfile> = None;
+        let mut toggle_ro_conn: Option<(String, bool)> = None;
+        let mut focus_conn: Option<String> = None;
 
         egui::TopBottomPanel::top("studio_top_bar")
             .frame(
                 egui::Frame::NONE
-                    .fill(p.sidebar_bg)
-                    .stroke(Stroke::new(1.0_f32, p.card_border))
-                    .inner_margin(Margin::symmetric(14, 7)),
+                    .fill(p.chrome_bg)
+                    .stroke(Stroke::new(1.2_f32, p.card_border))
+                    .inner_margin(Margin::symmetric(12, 7)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Brand
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                ui.horizontal_wrapped(|ui| {
+                    // Brand badge
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                     ui.painter()
-                        .rect_filled(rect, CornerRadius::same(6), p.accent);
+                        .rect_filled(rect, CornerRadius::same(6), p.accent_solid);
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "DF",
                         egui::FontId::proportional(11.5),
-                        p.accent_text,
+                        Color32::WHITE,
                     );
                     ui.label(
                         RichText::new("DataForge")
-                            .size(15.5)
+                            .size(15.0)
                             .strong()
                             .color(p.text_primary),
                     );
-
                     ui.separator();
 
-                    // Quick Connection Switcher Dropdown (DBeaver/TablePlus style)
-                    let selected_label = match &self.active_profile {
-                        Some(ap) => format!("[{}] {}", ap.engine.short_badge(), ap.name),
-                        None => "Select Database Connection...".into(),
-                    };
-                    egui::ComboBox::from_id_salt("top_connection_switcher")
-                        .selected_text(selected_label)
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            for prof in &self.profiles {
-                                let is_cur = self
-                                    .active_profile
-                                    .as_ref()
-                                    .is_some_and(|a| a.id == prof.id);
-                                let lbl = format!(
-                                    "{} [{}] {}",
-                                    if is_cur { "●" } else { "○" },
-                                    prof.engine.short_badge(),
-                                    prof.name
-                                );
-                                if ui.selectable_label(is_cur, lbl).clicked() && !is_cur {
-                                    switch_to = Some(prof.clone());
-                                }
+                    // Active Connection Chips (shows all 2-4 simultaneous connections at a glance!)
+                    ui.label(
+                        RichText::new(format!("ACTIVE ({}):", self.connected.len()))
+                            .size(11.0)
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    if self.connected.is_empty() {
+                        pill_badge(ui, "None", p.subtle_bg, p.text_muted);
+                    } else {
+                        for (cid, sess) in &self.connected {
+                            let is_focused =
+                                self.focused_conn_id.as_deref() == Some(cid.as_str());
+                            let ec = p.engine_color(sess.profile.engine);
+                            let resp = egui::Frame::NONE
+                                .fill(if is_focused { p.card_hover_bg } else { p.card_bg })
+                                .stroke(Stroke::new(
+                                    if is_focused { 1.6_f32 } else { 1.0_f32 },
+                                    if is_focused { ec } else { p.card_border },
+                                ))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (d, _) = ui.allocate_exact_size(
+                                            Vec2::splat(7.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(d.center(), 3.2, ec);
+                                        ui.label(
+                                            RichText::new(sess.profile.engine.short_badge())
+                                                .monospace()
+                                                .size(10.5)
+                                                .strong()
+                                                .color(ec),
+                                        );
+                                        ui.label(
+                                            RichText::new(&sess.profile.name)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.clicked() {
+                                focus_conn = Some(cid.clone());
                             }
-                            ui.separator();
-                            if ui.button("+ New / Manage Connections...").clicked() {
-                                self.show_conn_modal = true;
-                                self.test_result = None;
-                            }
-                        });
+                        }
+                    }
 
-                    if accent_button(ui, p, "+ New Connection").clicked() {
+                    if accent_button(ui, p, "+ Connection").clicked() {
                         self.show_conn_modal = true;
                         self.conn_form_tab = ConnFormTab::General;
                         self.test_result = None;
                     }
-
-                    if ui.button("+ SQL Script").clicked() {
+                    if ui.button("+ SQL").clicked() {
+                        let cid = self
+                            .focused_conn_id
+                            .clone()
+                            .or_else(|| self.connected.keys().next().cloned())
+                            .unwrap_or_default();
                         let n = self.next_tab_id;
-                        self.open_sql_tab(format!("Query {}.sql", n), String::new(), false);
-                    }
-
-                    ui.separator();
-
-                    // Clean Workspace Mode Switcher
-                    if ui
-                        .selectable_label(
-                            self.workspace_mode == CenterWorkspaceMode::SqlWorkbench,
-                            "Workbench",
-                        )
-                        .clicked()
-                    {
-                        self.workspace_mode = CenterWorkspaceMode::SqlWorkbench;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.workspace_mode == CenterWorkspaceMode::ErDiagram,
-                            format!("ER Diagram ({})", self.schema.tables.len()),
-                        )
-                        .clicked()
-                    {
-                        self.workspace_mode = CenterWorkspaceMode::ErDiagram;
+                        self.open_sql_tab(cid, format!("Query {}.sql", n), String::new(), false);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let theme_txt = if self.dark_mode { "Light" } else { "Dark" };
-                        if ui.small_button(theme_txt).clicked() {
-                            self.dark_mode = !self.dark_mode;
-                            apply_studio_theme(ctx, self.dark_mode);
-                        }
-
-                        if ui
-                            .selectable_label(self.show_right_drawer, "Snippets / History")
-                            .clicked()
-                        {
-                            self.show_right_drawer = !self.show_right_drawer;
-                        }
-
-                        if let Some(active) = self.active_profile.clone() {
-                            let ro_lbl = if active.read_only {
-                                "Read-Only: ON"
-                            } else {
-                                "Read/Write"
-                            };
-                            let ro_resp = if active.read_only {
+                        if let Some(sess) = self.focused_session() {
+                            let ro = sess.profile.read_only;
+                            let ro_lbl = if ro { "READ-ONLY" } else { "Read/Write" };
+                            let btn = if ro {
                                 ui.add(
                                     egui::Button::new(
                                         RichText::new(ro_lbl).size(11.0).strong().color(p.warning),
                                     )
                                     .fill(p.warning_soft)
-                                    .stroke(Stroke::new(1.0_f32, p.warning.gamma_multiply(0.5))),
+                                    .stroke(Stroke::new(1.2_f32, p.warning)),
                                 )
                             } else {
                                 ui.small_button(ro_lbl)
                             };
-                            if ro_resp
-                                .on_hover_text("Toggle client-side Read-Only Guard")
+                            if btn
+                                .on_hover_text("Toggle Read-Only Guard for focused connection")
                                 .clicked()
                             {
-                                if let Some(ap) = self.active_profile.as_mut() {
-                                    ap.read_only = !ap.read_only;
-                                    let updated = ap.clone();
-                                    if let Some(saved) =
-                                        self.profiles.iter_mut().find(|x| x.id == updated.id)
-                                    {
-                                        saved.read_only = updated.read_only;
-                                        let _ = save_connections(&self.profiles);
-                                    }
-                                    let _ =
-                                        self.cmd_tx.send(DbCommand::Connect { profile: updated });
-                                }
+                                toggle_ro_conn = Some((sess.profile.id.clone(), !ro));
                             }
 
-                            let (eb, ef) = p.env_colors(active.environment);
-                            pill_badge(ui, active.environment.label(), eb, ef);
+                            let (eb, ef) = p.env_colors(sess.profile.environment);
+                            pill_badge(ui, sess.profile.environment.label(), eb, ef);
                         }
                     });
                 });
 
-                // Production safety warning strip
-                if let Some(active) = &self.active_profile {
-                    if active.environment == EnvironmentTag::Production {
+                // Production warning banner for focused connection
+                if let Some(sess) = self.focused_session() {
+                    if sess.profile.environment == EnvironmentTag::Production {
                         ui.add_space(4.0);
                         egui::Frame::NONE
                             .fill(p.danger_soft)
-                            .stroke(Stroke::new(1.0_f32, p.danger.gamma_multiply(0.6)))
-                            .corner_radius(CornerRadius::same(5))
+                            .stroke(Stroke::new(1.2_f32, p.danger))
+                            .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(10, 3))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "PRODUCTION CONNECTION: {} ({}) — verify statements carefully before executing.",
-                                        active.name,
-                                        active.summary_endpoint()
+                                        "PRODUCTION CONNECTION: {} ({}) — verify every statement carefully.",
+                                        sess.profile.name,
+                                        sess.profile.summary_endpoint()
                                     ))
                                     .size(11.5)
                                     .strong()
@@ -868,446 +896,1011 @@ impl DataForgeApp {
                 }
             });
 
-        if let Some(prof) = switch_to {
-            self.connect_profile(prof);
+        if let Some(cid) = focus_conn {
+            self.focused_conn_id = Some(cid.clone());
+            self.expanded_conns.insert(cid);
+        }
+        if let Some((cid, new_ro)) = toggle_ro_conn {
+            if let Some(sess) = self.connected.get_mut(&cid) {
+                sess.profile.read_only = new_ro;
+            }
+            if let Some(prof) = self.profiles.iter_mut().find(|x| x.id == cid) {
+                prof.read_only = new_ro;
+                let _ = save_connections(&self.profiles);
+            }
+            let _ = self.cmd_tx.send(DbCommand::SetReadOnly {
+                conn_id: cid,
+                read_only: new_ro,
+            });
         }
     }
 
-    // ==================== BOTTOM STATUS BAR (DBEAVER / VS CODE STYLE) ====================
+    // ==================== 2. FAR-LEFT OPTION A ACTIVITY RAIL ====================
 
-    fn render_status_bar(&mut self, ctx: &Context, p: &StudioPalette) {
-        egui::TopBottomPanel::bottom("studio_status_bar")
-            .exact_height(26.0)
+    fn render_activity_rail(&mut self, ctx: &Context, p: &StudioPalette) {
+        egui::SidePanel::left("option_a_rail")
+            .resizable(false)
+            .exact_width(58.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(p.sidebar_bg)
-                    .stroke(Stroke::new(1.0_f32, p.card_border))
-                    .inner_margin(Margin::symmetric(12, 3)),
+                    .fill(p.chrome_bg)
+                    .stroke(Stroke::new(1.2_f32, p.card_border))
+                    .inner_margin(Margin::symmetric(7, 10)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(active) = &self.active_profile {
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 4.0, p.success);
-                        let lat = self
-                            .connection_latency_ms
-                            .map(|m| format!(" ({} ms)", m))
-                            .unwrap_or_default();
-                        ui.label(
-                            RichText::new(format!(
-                                "{}  |  {}{}",
-                                self.schema.server_version,
-                                active.summary_endpoint(),
-                                lat
-                            ))
-                            .size(11.5)
-                            .color(p.text_secondary),
-                        );
-                        if ui.small_button("Disconnect").clicked() {
-                            let _ = self.cmd_tx.send(DbCommand::Disconnect);
+                ui.vertical_centered(|ui| {
+                    let nav_items = [
+                        (MainScreenMode::ConnectionsHub, "DB", "Connections Hub"),
+                        (MainScreenMode::Workbench, "SQL", "Workbench (Tables & SQL)"),
+                        (MainScreenMode::ErDiagram, "ER", "Visual ER Diagram"),
+                    ];
+                    for (mode, badge, tip) in nav_items {
+                        let active = self.screen_mode == mode;
+                        let btn = egui::Button::new(
+                            RichText::new(badge)
+                                .monospace()
+                                .size(12.5)
+                                .strong()
+                                .color(if active { Color32::WHITE } else { p.text_secondary }),
+                        )
+                        .fill(if active { p.accent_solid } else { p.card_bg })
+                        .stroke(Stroke::new(
+                            if active { 1.6_f32 } else { 1.2_f32 },
+                            if active { p.accent } else { p.card_border },
+                        ))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui
+                            .add_sized([42.0, 40.0], btn)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.screen_mode = mode;
                         }
-                    } else if self.connecting {
-                        ui.spinner();
-                        ui.label(RichText::new("Connecting...").size(11.5).color(p.accent));
+                        ui.add_space(6.0);
+                    }
+
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // Toggle Right Drawer (Snippets / History / Cell Inspector)
+                    let drawer_btn = egui::Button::new(
+                        RichText::new("LOG")
+                            .monospace()
+                            .size(11.0)
+                            .strong()
+                            .color(if self.show_right_drawer {
+                                Color32::WHITE
+                            } else {
+                                p.text_secondary
+                            }),
+                    )
+                    .fill(if self.show_right_drawer {
+                        p.accent_solid
                     } else {
-                        ui.label(
-                            RichText::new("Not connected")
-                                .size(11.5)
-                                .color(p.text_muted),
-                        );
+                        p.card_bg
+                    })
+                    .stroke(Stroke::new(
+                        1.2_f32,
+                        if self.show_right_drawer {
+                            p.accent
+                        } else {
+                            p.card_border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(8));
+                    if ui
+                        .add_sized([42.0, 38.0], drawer_btn)
+                        .on_hover_text("Toggle Cell Inspector / Snippets / Query History")
+                        .clicked()
+                    {
+                        self.show_right_drawer = !self.show_right_drawer;
                     }
+                });
 
-                    if let Some((msg, is_err)) = &self.status_toast {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(msg)
-                                .size(11.5)
-                                .color(if *is_err { p.danger } else { p.accent }),
-                        );
+                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    let theme_lbl = if self.dark_mode { "LT" } else { "DK" };
+                    let theme_tip = if self.dark_mode {
+                        "Switch to Light Crisp Theme"
+                    } else {
+                        "Switch to Dark Studio Theme"
+                    };
+                    let tbtn = egui::Button::new(
+                        RichText::new(theme_lbl)
+                            .monospace()
+                            .size(11.5)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .fill(p.card_bg)
+                    .stroke(Stroke::new(1.2_f32, p.card_border_strong))
+                    .corner_radius(CornerRadius::same(8));
+                    if ui
+                        .add_sized([42.0, 36.0], tbtn)
+                        .on_hover_text(theme_tip)
+                        .clicked()
+                    {
+                        self.dark_mode = !self.dark_mode;
+                        apply_studio_theme(ctx, self.dark_mode);
                     }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Ctrl+Enter Run  •  Ctrl+Shift+F Format  •  Double-click table to browse")
-                                .size(11.0)
-                                .color(p.text_muted),
-                        );
-                    });
                 });
             });
     }
 
-    // ==================== DBEAVER-STYLE DATABASE NAVIGATOR ====================
+    // ==================== 3. ALWAYS-VISIBLE MULTI-CONNECTION OBJECT TREE ====================
 
-    fn render_database_navigator(&mut self, ctx: &Context, p: &StudioPalette) {
-        let mut connect_target: Option<ConnectionProfile> = None;
-        let mut edit_target: Option<ConnectionProfile> = None;
-        let mut browse_table: Option<(String, String)> = None;
-        let mut focus_er_table: Option<String> = None;
+    fn render_persistent_left_panel(&mut self, ctx: &Context, p: &StudioPalette) {
+        let mut connect_prof: Option<ConnectionProfile> = None;
+        let mut disconnect_id: Option<String> = None;
+        let mut refresh_id: Option<String> = None;
+        let mut edit_prof: Option<ConnectionProfile> = None;
+        let mut open_table: Option<(String, String, String, TableBrowserSubTab)> = None;
+        let mut open_er_for: Option<(String, Option<String>)> = None;
 
-        egui::SidePanel::left("database_navigator")
+        egui::SidePanel::left("persistent_db_objects")
             .resizable(true)
-            .default_width(270.0)
-            .min_width(220.0)
-            .max_width(430.0)
+            .default_width(295.0)
+            .min_width(240.0)
+            .max_width(460.0)
             .frame(
                 egui::Frame::NONE
                     .fill(p.sidebar_bg)
-                    .stroke(Stroke::new(1.0_f32, p.card_border))
+                    .stroke(Stroke::new(1.2_f32, p.card_border))
                     .inner_margin(Margin::same(10)),
             )
             .show(ctx, |ui| {
-                // Header + Filter
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("DATABASE NAVIGATOR")
-                            .size(11.0)
+                        RichText::new("DATABASE OBJECTS")
+                            .size(11.5)
                             .strong()
-                            .color(p.text_muted),
+                            .color(p.text_secondary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.active_profile.is_some()
-                            && ui
-                                .small_button("Refresh")
-                                .on_hover_text("Reload tables, views, columns, and foreign keys")
-                                .clicked()
+                        if ui
+                            .small_button("↻ All")
+                            .on_hover_text("Refresh schemas for all connected databases")
+                            .clicked()
                         {
-                            let _ = self.cmd_tx.send(DbCommand::RefreshSchema);
+                            for cid in self.connected.keys() {
+                                let _ = self.cmd_tx.send(DbCommand::RefreshSchema {
+                                    conn_id: cid.clone(),
+                                });
+                            }
                         }
                     });
                 });
                 ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.explorer_filter)
-                        .hint_text("Search tables, views, columns...")
+                        .hint_text("Filter tables, columns, indexes...")
                         .desired_width(ui.available_width()),
                 );
                 ui.add_space(8.0);
 
                 let filter = self.explorer_filter.trim().to_lowercase();
 
-                ScrollArea::vertical()
-                    .id_salt("dbeaver_navigator_tree")
-                    .show(ui, |ui| {
-                        // 1. Connections Tree
-                        egui::CollapsingHeader::new(
-                            RichText::new(format!("Connections ({})", self.profiles.len()))
-                                .strong()
-                                .size(12.5)
-                                .color(p.text_primary),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for prof in &self.profiles {
-                                let is_active = self
-                                    .active_profile
-                                    .as_ref()
-                                    .is_some_and(|a| a.id == prof.id);
-                                let ec = p.engine_color(prof.engine);
+                // Order: Connected profiles first, then Disconnected profiles
+                let mut ordered_profiles = self.profiles.clone();
+                ordered_profiles.sort_by_key(|prof| !self.connected.contains_key(&prof.id));
 
-                                egui::Frame::NONE
-                                    .fill(if is_active {
-                                        p.card_bg
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if is_active {
-                                            p.accent
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        },
-                                    ))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(7, 4))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let (dot, _) = ui.allocate_exact_size(
-                                                Vec2::splat(9.0),
+                ScrollArea::vertical()
+                    .id_salt("always_visible_conn_tree")
+                    .show(ui, |ui| {
+                        for prof in &ordered_profiles {
+                            let cid = &prof.id;
+                            let is_connected = self.connected.contains_key(cid);
+                            let is_connecting = self.connecting_ids.contains(cid);
+                            let is_expanded = self.expanded_conns.contains(cid);
+                            let ec = p.engine_color(prof.engine);
+
+                            // Crisp bordered tile per connection!
+                            let border_col = if is_connected { ec } else { p.card_border };
+                            egui::Frame::NONE
+                                .fill(p.card_bg)
+                                .stroke(Stroke::new(
+                                    if is_connected { 1.5_f32 } else { 1.0_f32 },
+                                    border_col,
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    // Connection Tile Header
+                                    ui.horizontal(|ui| {
+                                        if is_connected {
+                                            let arrow = if is_expanded { "▾" } else { "▸" };
+                                            if ui.small_button(arrow).clicked() {
+                                                if is_expanded {
+                                                    self.expanded_conns.remove(cid);
+                                                } else {
+                                                    self.expanded_conns.insert(cid.clone());
+                                                }
+                                                self.focused_conn_id = Some(cid.clone());
+                                            }
+                                        }
+
+                                        pill_badge(
+                                            ui,
+                                            prof.engine.short_badge(),
+                                            ec.gamma_multiply(0.22),
+                                            ec,
+                                        );
+
+                                        let name_resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&prof.name)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(if is_connected {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_secondary
+                                                    }),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        );
+                                        if name_resp.clicked() {
+                                            if is_connected {
+                                                if is_expanded {
+                                                    self.expanded_conns.remove(cid);
+                                                } else {
+                                                    self.expanded_conns.insert(cid.clone());
+                                                }
+                                                self.focused_conn_id = Some(cid.clone());
+                                            } else if !is_connecting {
+                                                connect_prof = Some(prof.clone());
+                                            }
+                                        }
+                                    });
+
+                                    // Connection Status / Quick Actions Row
+                                    ui.add_space(3.0);
+                                    ui.horizontal(|ui| {
+                                        if is_connecting {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Connecting...")
+                                                    .size(11.0)
+                                                    .color(p.accent),
+                                            );
+                                        } else if let Some(sess) = self.connected.get(cid) {
+                                            let (d, _) = ui.allocate_exact_size(
+                                                Vec2::splat(8.0),
                                                 Sense::hover(),
                                             );
-                                            ui.painter().circle_filled(
-                                                dot.center(),
-                                                3.8,
-                                                if is_active { p.success } else { ec },
+                                            ui.painter().circle_filled(d.center(), 3.5, p.success);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}ms · {} tbl · {} idx",
+                                                    sess.latency_ms,
+                                                    sess.schema.tables.len(),
+                                                    sess.schema.indexes.len()
+                                                ))
+                                                .size(10.5)
+                                                .color(p.text_muted),
                                             );
-
-                                            let resp = ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&prof.name)
-                                                        .size(12.5)
-                                                        .strong()
-                                                        .color(if is_active {
-                                                            p.text_primary
-                                                        } else {
-                                                            p.text_secondary
-                                                        }),
-                                                )
-                                                .truncate()
-                                                .sense(Sense::click()),
-                                            );
-                                            if resp.clicked() && !is_active {
-                                                connect_target = Some(prof.clone());
-                                            }
-                                            resp.on_hover_text(format!(
-                                                "{} — {} (click to connect)",
-                                                prof.engine.label(),
-                                                prof.summary_endpoint()
-                                            ));
-
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    if ui.small_button("Edit").clicked() {
-                                                        edit_target = Some(prof.clone());
+                                                    if ui
+                                                        .small_button("×")
+                                                        .on_hover_text("Disconnect")
+                                                        .clicked()
+                                                    {
+                                                        disconnect_id = Some(cid.clone());
+                                                    }
+                                                    if ui
+                                                        .small_button("↻")
+                                                        .on_hover_text("Refresh schema")
+                                                        .clicked()
+                                                    {
+                                                        refresh_id = Some(cid.clone());
+                                                    }
+                                                    if ui
+                                                        .small_button("ER")
+                                                        .on_hover_text("Open ER Diagram for this DB")
+                                                        .clicked()
+                                                    {
+                                                        open_er_for = Some((cid.clone(), None));
                                                     }
                                                 },
                                             );
-                                        });
-                                    });
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        // 2. Active Database Objects (Tables / Views / Relationships folders)
-                        if self.active_profile.is_none() {
-                            ui.label(
-                                RichText::new("Select a connection above to browse tables and views.")
-                                    .size(12.0)
-                                    .color(p.text_muted),
-                            );
-                            return;
-                        }
-
-                        if !self.schema.database_name.is_empty() {
-                            ui.label(
-                                RichText::new(format!("Database: {}", self.schema.database_name))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(p.accent),
-                            );
-                            ui.add_space(4.0);
-                        }
-
-                        let tables_only: Vec<_> =
-                            self.schema.tables.iter().filter(|t| !t.is_view).collect();
-                        let views_only: Vec<_> =
-                            self.schema.tables.iter().filter(|t| t.is_view).collect();
-
-                        // Tables Folder
-                        egui::CollapsingHeader::new(
-                            RichText::new(format!("Tables ({})", tables_only.len()))
-                                .strong()
-                                .size(12.5)
-                                .color(p.text_primary),
-                        )
-                        .id_salt("nav_tables_folder")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for tbl in &tables_only {
-                                let matches = filter.is_empty()
-                                    || tbl.name.to_lowercase().contains(&filter)
-                                    || tbl
-                                        .columns
-                                        .iter()
-                                        .any(|c| c.name.to_lowercase().contains(&filter));
-                                if !matches {
-                                    continue;
-                                }
-
-                                ui.horizontal(|ui| {
-                                    let row_hint = tbl
-                                        .row_count_estimate
-                                        .map(|n| format!(" ({})", n))
-                                        .unwrap_or_default();
-                                    let lbl = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("{}{}", tbl.name, row_hint))
-                                                .size(12.5)
-                                                .color(p.text_primary),
-                                        )
-                                        .truncate()
-                                        .sense(Sense::click()),
-                                    );
-                                    if lbl.double_clicked() || lbl.clicked() {
-                                        browse_table =
-                                            Some((tbl.schema.clone(), tbl.name.clone()));
-                                    }
-                                    lbl.on_hover_text("Click to open Table Data & Structure");
-
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button("ER")
-                                                .on_hover_text("Locate in ER Diagram")
-                                                .clicked()
-                                            {
-                                                focus_er_table = Some(tbl.qualified_key());
-                                            }
-                                        },
-                                    );
-                                });
-
-                                // Compact expandable column tree
-                                egui::CollapsingHeader::new(
-                                    RichText::new(format!("{} columns", tbl.columns.len()))
-                                        .size(10.5)
-                                        .color(p.text_muted),
-                                )
-                                .id_salt(("cols", tbl.qualified_key()))
-                                .default_open(!filter.is_empty())
-                                .show(ui, |ui| {
-                                    for col in &tbl.columns {
-                                        ui.horizontal(|ui| {
-                                            if col.is_primary_key {
-                                                ui.label(
-                                                    RichText::new("PK")
-                                                        .monospace()
-                                                        .size(9.5)
-                                                        .strong()
-                                                        .color(p.gold),
-                                                );
-                                            } else if col.is_foreign_key {
-                                                ui.label(
-                                                    RichText::new("FK")
-                                                        .monospace()
-                                                        .size(9.5)
-                                                        .strong()
-                                                        .color(p.accent),
-                                                );
-                                            }
+                                        } else {
                                             ui.label(
-                                                RichText::new(&col.name)
-                                                    .size(11.5)
-                                                    .color(p.text_secondary),
+                                                RichText::new(prof.summary_endpoint())
+                                                    .size(10.5)
+                                                    .color(p.text_muted),
                                             );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    ui.label(
-                                                        RichText::new(&col.data_type)
-                                                            .monospace()
-                                                            .size(10.0)
-                                                            .color(p.text_muted),
-                                                    );
+                                                    if accent_button(ui, p, "Connect").clicked() {
+                                                        connect_prof = Some(prof.clone());
+                                                    }
+                                                    if ui.small_button("Edit").clicked() {
+                                                        edit_prof = Some(prof.clone());
+                                                    }
                                                 },
                                             );
-                                        });
+                                        }
+                                    });
+
+                                    // Expanded Database Objects Tree (Tables -> Columns / Indexes / FKs / Triggers, Views, All Indexes)
+                                    if is_connected && is_expanded {
+                                        if let Some(sess) = self.connected.get(cid) {
+                                            ui.add_space(4.0);
+                                            ui.separator();
+                                            ui.add_space(4.0);
+
+                                            let tables_only: Vec<_> = sess
+                                                .schema
+                                                .tables
+                                                .iter()
+                                                .filter(|t| !t.is_view)
+                                                .collect();
+                                            let views_only: Vec<_> = sess
+                                                .schema
+                                                .tables
+                                                .iter()
+                                                .filter(|t| t.is_view)
+                                                .collect();
+
+                                            // 1. Tables Folder
+                                            egui::CollapsingHeader::new(
+                                                RichText::new(format!(
+                                                    "Tables ({})",
+                                                    tables_only.len()
+                                                ))
+                                                .strong()
+                                                .size(12.0)
+                                                .color(p.text_primary),
+                                            )
+                                            .id_salt(("conn_tbls", cid))
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                for tbl in &tables_only {
+                                                    let tbl_idxs: Vec<_> = sess
+                                                        .schema
+                                                        .indexes
+                                                        .iter()
+                                                        .filter(|ix| {
+                                                            ix.table_name
+                                                                .eq_ignore_ascii_case(&tbl.name)
+                                                        })
+                                                        .collect();
+                                                    let tbl_fks: Vec<_> = sess
+                                                        .schema
+                                                        .foreign_keys
+                                                        .iter()
+                                                        .filter(|fk| {
+                                                            fk.from_table
+                                                                .eq_ignore_ascii_case(&tbl.name)
+                                                        })
+                                                        .collect();
+                                                    let tbl_trigs: Vec<_> = sess
+                                                        .schema
+                                                        .triggers
+                                                        .iter()
+                                                        .filter(|tr| {
+                                                            tr.table_name
+                                                                .eq_ignore_ascii_case(&tbl.name)
+                                                        })
+                                                        .collect();
+
+                                                    let matches = filter.is_empty()
+                                                        || tbl.name.to_lowercase().contains(&filter)
+                                                        || tbl.columns.iter().any(|c| {
+                                                            c.name.to_lowercase().contains(&filter)
+                                                        })
+                                                        || tbl_idxs.iter().any(|ix| {
+                                                            ix.name.to_lowercase().contains(&filter)
+                                                        });
+                                                    if !matches {
+                                                        continue;
+                                                    }
+
+                                                    // Table row inside subtle bordered box
+                                                    egui::Frame::NONE
+                                                        .fill(p.subtle_bg)
+                                                        .stroke(Stroke::new(1.0_f32, p.grid_line))
+                                                        .corner_radius(CornerRadius::same(6))
+                                                        .inner_margin(Margin::symmetric(6, 4))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                let row_s = tbl
+                                                                    .row_count_estimate
+                                                                    .map(|n| format!(" ({})", n))
+                                                                    .unwrap_or_default();
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(format!(
+                                                                                "{}{}",
+                                                                                tbl.name, row_s
+                                                                            ))
+                                                                            .size(12.0)
+                                                                            .strong()
+                                                                            .color(p.text_primary),
+                                                                        )
+                                                                        .truncate()
+                                                                        .sense(Sense::click()),
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        "Click to open Table Data",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    open_table = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableBrowserSubTab::Data,
+                                                                    ));
+                                                                }
+                                                                ui.with_layout(
+                                                                    Layout::right_to_left(
+                                                                        Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        if ui
+                                                                            .small_button("IDX")
+                                                                            .on_hover_text(
+                                                                                "View Table Indexes",
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            open_table = Some((
+                                                                                cid.clone(),
+                                                                                tbl.schema.clone(),
+                                                                                tbl.name.clone(),
+                                                                                TableBrowserSubTab::Indexes,
+                                                                            ));
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+
+                                                            // Sub-objects under each table: Columns, Indexes, Foreign Keys, Triggers!
+                                                            egui::CollapsingHeader::new(
+                                                                RichText::new(format!(
+                                                                    "Columns ({}) · Indexes ({}) · FKs ({})",
+                                                                    tbl.columns.len(),
+                                                                    tbl_idxs.len(),
+                                                                    tbl_fks.len()
+                                                                ))
+                                                                .size(10.5)
+                                                                .color(p.text_muted),
+                                                            )
+                                                            .id_salt((
+                                                                "tbl_sub",
+                                                                cid,
+                                                                tbl.qualified_key(),
+                                                            ))
+                                                            .default_open(!filter.is_empty())
+                                                            .show(ui, |ui| {
+                                                                // Columns
+                                                                egui::CollapsingHeader::new(
+                                                                    RichText::new(format!(
+                                                                        "Columns ({})",
+                                                                        tbl.columns.len()
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(p.text_secondary),
+                                                                )
+                                                                .id_salt(("c", cid, &tbl.name))
+                                                                .default_open(true)
+                                                                .show(ui, |ui| {
+                                                                    for col in &tbl.columns {
+                                                                        ui.horizontal(|ui| {
+                                                                            if col.is_primary_key {
+                                                                                ui.label(
+                                                                                    RichText::new(
+                                                                                        "PK",
+                                                                                    )
+                                                                                    .monospace()
+                                                                                    .size(9.5)
+                                                                                    .strong()
+                                                                                    .color(p.gold),
+                                                                                );
+                                                                            } else if col
+                                                                                .is_foreign_key
+                                                                            {
+                                                                                ui.label(
+                                                                                    RichText::new(
+                                                                                        "FK",
+                                                                                    )
+                                                                                    .monospace()
+                                                                                    .size(9.5)
+                                                                                    .strong()
+                                                                                    .color(
+                                                                                        p.accent,
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    &col.name,
+                                                                                )
+                                                                                .size(11.0)
+                                                                                .color(
+                                                                                    p.text_primary,
+                                                                                ),
+                                                                            );
+                                                                            ui.with_layout(
+                                                                                Layout::right_to_left(
+                                                                                    Align::Center,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    ui.label(
+                                                                                        RichText::new(
+                                                                                            &col.data_type,
+                                                                                        )
+                                                                                        .monospace()
+                                                                                        .size(9.5)
+                                                                                        .color(p.text_muted),
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                });
+
+                                                                // Indexes
+                                                                egui::CollapsingHeader::new(
+                                                                    RichText::new(format!(
+                                                                        "Indexes ({})",
+                                                                        tbl_idxs.len()
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(p.warning),
+                                                                )
+                                                                .id_salt(("i", cid, &tbl.name))
+                                                                .default_open(!tbl_idxs.is_empty())
+                                                                .show(ui, |ui| {
+                                                                    if tbl_idxs.is_empty() {
+                                                                        ui.label(
+                                                                            RichText::new("None")
+                                                                                .size(10.5)
+                                                                                .color(
+                                                                                    p.text_muted,
+                                                                                ),
+                                                                        );
+                                                                    }
+                                                                    for ix in &tbl_idxs {
+                                                                        let col_str =
+                                                                            ix.columns.join(", ");
+                                                                        let ix_col =
+                                                                            if ix.is_primary {
+                                                                                p.gold
+                                                                            } else if ix.is_unique {
+                                                                                p.success
+                                                                            } else {
+                                                                                p.accent
+                                                                            };
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Label::new(
+                                                                                    RichText::new(
+                                                                                        format!(
+                                                                                            "[{}] {} ({})",
+                                                                                            ix.kind_badge(),
+                                                                                            ix.name,
+                                                                                            col_str
+                                                                                        ),
+                                                                                    )
+                                                                                    .monospace()
+                                                                                    .size(10.0)
+                                                                                    .color(ix_col),
+                                                                                )
+                                                                                .truncate()
+                                                                                .sense(
+                                                                                    Sense::click(),
+                                                                                ),
+                                                                            )
+                                                                            .on_hover_text(
+                                                                                &ix.definition,
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            open_table = Some((
+                                                                                cid.clone(),
+                                                                                tbl.schema.clone(),
+                                                                                tbl.name.clone(),
+                                                                                TableBrowserSubTab::Indexes,
+                                                                            ));
+                                                                        }
+                                                                    }
+                                                                });
+
+                                                                // Foreign Keys
+                                                                if !tbl_fks.is_empty() {
+                                                                    egui::CollapsingHeader::new(
+                                                                        RichText::new(format!(
+                                                                            "Foreign Keys ({})",
+                                                                            tbl_fks.len()
+                                                                        ))
+                                                                        .size(11.0)
+                                                                        .color(p.accent),
+                                                                    )
+                                                                    .id_salt(("f", cid, &tbl.name))
+                                                                    .default_open(false)
+                                                                    .show(ui, |ui| {
+                                                                        for fk in &tbl_fks {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    format!(
+                                                                                        "{} -> {}.{}",
+                                                                                        fk.from_column,
+                                                                                        fk.to_table,
+                                                                                        fk.to_column
+                                                                                    ),
+                                                                                )
+                                                                                .monospace()
+                                                                                .size(10.0)
+                                                                                .color(
+                                                                                    p.text_secondary,
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                }
+
+                                                                // Triggers
+                                                                if !tbl_trigs.is_empty() {
+                                                                    egui::CollapsingHeader::new(
+                                                                        RichText::new(format!(
+                                                                            "Triggers ({})",
+                                                                            tbl_trigs.len()
+                                                                        ))
+                                                                        .size(11.0)
+                                                                        .color(p.purple),
+                                                                    )
+                                                                    .id_salt(("tr", cid, &tbl.name))
+                                                                    .default_open(false)
+                                                                    .show(ui, |ui| {
+                                                                        for tr in &tbl_trigs {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    format!(
+                                                                                        "{} ({})",
+                                                                                        tr.name,
+                                                                                        tr.timing_event
+                                                                                    ),
+                                                                                )
+                                                                                .monospace()
+                                                                                .size(10.0)
+                                                                                .color(p.purple),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                }
+                                                            });
+                                                        });
+                                                    ui.add_space(4.0);
+                                                }
+                                            });
+
+                                            // 2. Views Folder
+                                            if !views_only.is_empty() {
+                                                egui::CollapsingHeader::new(
+                                                    RichText::new(format!(
+                                                        "Views ({})",
+                                                        views_only.len()
+                                                    ))
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(p.purple),
+                                                )
+                                                .id_salt(("conn_views", cid))
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    for vw in &views_only {
+                                                        if !filter.is_empty()
+                                                            && !vw
+                                                                .name
+                                                                .to_lowercase()
+                                                                .contains(&filter)
+                                                        {
+                                                            continue;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&vw.name)
+                                                                        .size(12.0)
+                                                                        .color(p.purple),
+                                                                )
+                                                                .truncate()
+                                                                .sense(Sense::click()),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            open_table = Some((
+                                                                cid.clone(),
+                                                                vw.schema.clone(),
+                                                                vw.name.clone(),
+                                                                TableBrowserSubTab::Data,
+                                                            ));
+                                                        }
+                                                    }
+                                                });
+                                            }
+
+                                            // 3. Database-Wide Indexes Folder
+                                            if !sess.schema.indexes.is_empty() {
+                                                egui::CollapsingHeader::new(
+                                                    RichText::new(format!(
+                                                        "All Indexes ({})",
+                                                        sess.schema.indexes.len()
+                                                    ))
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(p.warning),
+                                                )
+                                                .id_salt(("conn_all_idx", cid))
+                                                .default_open(false)
+                                                .show(ui, |ui| {
+                                                    for ix in &sess.schema.indexes {
+                                                        if !filter.is_empty()
+                                                            && !ix
+                                                                .name
+                                                                .to_lowercase()
+                                                                .contains(&filter)
+                                                            && !ix
+                                                                .table_name
+                                                                .to_lowercase()
+                                                                .contains(&filter)
+                                                        {
+                                                            continue;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    RichText::new(format!(
+                                                                        "{} · {} ({})",
+                                                                        ix.table_name,
+                                                                        ix.name,
+                                                                        ix.columns.join(",")
+                                                                    ))
+                                                                    .monospace()
+                                                                    .size(10.0)
+                                                                    .color(p.text_secondary),
+                                                                )
+                                                                .truncate()
+                                                                .sense(Sense::click()),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            open_table = Some((
+                                                                cid.clone(),
+                                                                ix.table_schema.clone(),
+                                                                ix.table_name.clone(),
+                                                                TableBrowserSubTab::Indexes,
+                                                            ));
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
                                     }
                                 });
-                            }
-                        });
-
-                        // Views Folder
-                        if !views_only.is_empty() {
-                            ui.add_space(4.0);
-                            egui::CollapsingHeader::new(
-                                RichText::new(format!("Views ({})", views_only.len()))
-                                    .strong()
-                                    .size(12.5)
-                                    .color(p.purple),
-                            )
-                            .id_salt("nav_views_folder")
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for vw in &views_only {
-                                    if !filter.is_empty()
-                                        && !vw.name.to_lowercase().contains(&filter)
-                                    {
-                                        continue;
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(&vw.name)
-                                                    .size(12.5)
-                                                    .color(p.purple),
-                                            )
-                                            .truncate()
-                                            .sense(Sense::click()),
-                                        )
-                                        .clicked()
-                                    {
-                                        browse_table =
-                                            Some((vw.schema.clone(), vw.name.clone()));
-                                    }
-                                }
-                            });
-                        }
-
-                        // Foreign Keys Folder
-                        if !self.schema.foreign_keys.is_empty() {
-                            ui.add_space(4.0);
-                            egui::CollapsingHeader::new(
-                                RichText::new(format!(
-                                    "Relationships ({})",
-                                    self.schema.foreign_keys.len()
-                                ))
-                                .strong()
-                                .size(12.0)
-                                .color(p.text_secondary),
-                            )
-                            .id_salt("nav_fks_folder")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                for fk in &self.schema.foreign_keys {
-                                    let txt = format!(
-                                        "{}.{} -> {}",
-                                        fk.from_table, fk.from_column, fk.to_table
-                                    );
-                                    if ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(txt)
-                                                    .size(11.0)
-                                                    .color(p.text_muted),
-                                            )
-                                            .truncate()
-                                            .sense(Sense::click()),
-                                        )
-                                        .clicked()
-                                    {
-                                        focus_er_table = Some(if fk.from_schema.is_empty() {
-                                            fk.from_table.clone()
-                                        } else {
-                                            format!("{}.{}", fk.from_schema, fk.from_table)
-                                        });
-                                    }
-                                }
-                            });
+                            ui.add_space(7.0);
                         }
                     });
             });
 
-        if let Some(prof) = connect_target {
+        if let Some(prof) = connect_prof {
             self.connect_profile(prof);
         }
-        if let Some(prof) = edit_target {
+        if let Some(cid) = disconnect_id {
+            self.disconnect_conn(&cid);
+        }
+        if let Some(cid) = refresh_id {
+            let _ = self.cmd_tx.send(DbCommand::RefreshSchema { conn_id: cid });
+        }
+        if let Some(prof) = edit_prof {
             self.editing_profile = prof;
             self.show_conn_modal = true;
             self.conn_form_tab = ConnFormTab::General;
             self.test_result = None;
         }
-        if let Some((schema, table)) = browse_table {
-            self.open_table_browser(schema, table);
+        if let Some((cid, schema, table, subtab)) = open_table {
+            self.open_table_browser(cid, schema, table, subtab);
         }
-        if let Some(key) = focus_er_table {
-            self.workspace_mode = CenterWorkspaceMode::ErDiagram;
-            self.er_diagram.focus_table(&key, Vec2::new(780.0, 520.0));
+        if let Some((cid, focus_tbl)) = open_er_for {
+            self.focused_conn_id = Some(cid.clone());
+            self.screen_mode = MainScreenMode::ErDiagram;
+            if let (Some(key), Some(sess)) = (focus_tbl, self.connected.get_mut(&cid)) {
+                sess.er_state.focus_table(&key, Vec2::new(760.0, 500.0));
+            }
         }
     }
 
-    // ==================== CENTER WORKBENCH (MULTI-TAB SQL + TABLE BROWSER) ====================
+    // ==================== 4. MAIN RIGHT PANEL: CONNECTIONS HUB ====================
+
+    fn render_connections_hub(&mut self, ui: &mut Ui, p: &StudioPalette) {
+        let mut connect_prof: Option<ConnectionProfile> = None;
+        let mut disconnect_id: Option<String> = None;
+        let mut edit_prof: Option<ConnectionProfile> = None;
+        let mut browse_conn: Option<String> = None;
+
+        ScrollArea::vertical().show(ui, |ui| {
+            // Header strip
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Connections Hub — {} Active / {} Saved",
+                            self.connected.len(),
+                            self.profiles.len()
+                        ))
+                        .size(18.0)
+                        .strong()
+                        .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Connect multiple databases simultaneously (PostgreSQL, MySQL, SQL Server, SQLite). All active connections stay expandable in the left panel.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if accent_button(ui, p, "+ New Connection").clicked() {
+                        self.show_conn_modal = true;
+                        self.conn_form_tab = ConnFormTab::General;
+                        self.test_result = None;
+                    }
+                    if ui.button("Load Docker Dev DBs").clicked() {
+                        self.add_or_refresh_docker_profiles();
+                    }
+                    if ui.button("Connect All Saved").clicked() {
+                        let to_connect: Vec<_> = self
+                            .profiles
+                            .iter()
+                            .filter(|pr| {
+                                !self.connected.contains_key(&pr.id)
+                                    && !self.connecting_ids.contains(&pr.id)
+                            })
+                            .cloned()
+                            .collect();
+                        for pr in to_connect {
+                            self.connect_profile(pr);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // Crisp 2-Column Bordered Connection Tiles
+            let profiles_snapshot = self.profiles.clone();
+            for chunk in profiles_snapshot.chunks(2) {
+                ui.columns(2, |cols| {
+                    for (idx, prof) in chunk.iter().enumerate() {
+                        let is_conn = self.connected.contains_key(&prof.id);
+                        let is_connecting = self.connecting_ids.contains(&prof.id);
+                        let ec = p.engine_color(prof.engine);
+
+                        tile_frame(p, if is_conn { Some(ec) } else { None }).show(
+                            &mut cols[idx],
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    pill_badge(
+                                        ui,
+                                        prof.engine.short_badge(),
+                                        ec.gamma_multiply(0.22),
+                                        ec,
+                                    );
+                                    ui.label(
+                                        RichText::new(&prof.name)
+                                            .size(14.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            let (eb, ef) = p.env_colors(prof.environment);
+                                            pill_badge(ui, prof.environment.label(), eb, ef);
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(prof.summary_endpoint())
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(p.text_muted),
+                                );
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+
+                                ui.horizontal(|ui| {
+                                    if is_connecting {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Connecting...").color(p.accent),
+                                        );
+                                    } else if let Some(sess) = self.connected.get(&prof.id) {
+                                        pill_badge(
+                                            ui,
+                                            &format!("ACTIVE · {} ms", sess.latency_ms),
+                                            p.success_soft,
+                                            p.success,
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} tables · {} indexes · {} FKs",
+                                                sess.schema.tables.len(),
+                                                sess.schema.indexes.len(),
+                                                sess.schema.foreign_keys.len()
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Disconnected")
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                        );
+                                    }
+
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if is_conn {
+                                                if accent_button(ui, p, "Open Workbench").clicked()
+                                                {
+                                                    browse_conn = Some(prof.id.clone());
+                                                }
+                                                if danger_button(ui, p, "Disconnect").clicked() {
+                                                    disconnect_id = Some(prof.id.clone());
+                                                }
+                                            } else if !is_connecting
+                                                && accent_button(ui, p, "Connect").clicked()
+                                            {
+                                                connect_prof = Some(prof.clone());
+                                            }
+                                            if ui.small_button("Edit").clicked() {
+                                                edit_prof = Some(prof.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            },
+                        );
+                    }
+                });
+                ui.add_space(10.0);
+            }
+        });
+
+        if let Some(pr) = connect_prof {
+            self.connect_profile(pr);
+        }
+        if let Some(cid) = disconnect_id {
+            self.disconnect_conn(&cid);
+        }
+        if let Some(pr) = edit_prof {
+            self.editing_profile = pr;
+            self.show_conn_modal = true;
+            self.conn_form_tab = ConnFormTab::General;
+            self.test_result = None;
+        }
+        if let Some(cid) = browse_conn {
+            self.focused_conn_id = Some(cid.clone());
+            self.expanded_conns.insert(cid);
+            self.screen_mode = MainScreenMode::Workbench;
+        }
+    }
+
+    // ==================== 5. MAIN RIGHT PANEL: WORKBENCH (SQL + TABLE BROWSER) ====================
 
     fn render_workbench(&mut self, ctx: &Context, ui: &mut Ui, p: &StudioPalette) {
-        // Keyboard shortcuts
         let run_shortcut = ui.input(|i| {
             i.key_pressed(egui::Key::F5)
                 || (i.modifiers.ctrl && i.key_pressed(egui::Key::Enter))
@@ -1319,8 +1912,13 @@ impl DataForgeApp {
         let ac_shortcut = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Space));
 
         if new_tab_shortcut {
+            let cid = self
+                .focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+                .unwrap_or_default();
             let n = self.next_tab_id;
-            self.open_sql_tab(format!("Query {}.sql", n), String::new(), false);
+            self.open_sql_tab(cid, format!("Query {}.sql", n), String::new(), false);
         }
         if fmt_shortcut {
             if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
@@ -1338,23 +1936,31 @@ impl DataForgeApp {
             self.run_active_tab_query();
         }
 
-        // 1. Unified Document Tab Bar (SQL Scripts + Table Browsers, like DBeaver)
+        // Connection-Tagged Document Tab Bar
         let mut close_idx: Option<usize> = None;
         let mut add_sql_tab = false;
         ui.horizontal_wrapped(|ui| {
             for (idx, tab) in self.tabs.iter().enumerate() {
                 let selected = idx == self.active_tab_idx;
-                let (prefix, accent_col) = match &tab.kind {
-                    TabKind::SqlScript => ("SQL", p.accent),
-                    TabKind::TableBrowser { .. } => ("TBL", p.teal),
-                };
+                let (eng_badge, badge_col) = self
+                    .connected
+                    .get(&tab.conn_id)
+                    .map(|s| (s.profile.engine.short_badge(), p.engine_color(s.profile.engine)))
+                    .or_else(|| {
+                        self.profiles
+                            .iter()
+                            .find(|pr| pr.id == tab.conn_id)
+                            .map(|pr| (pr.engine.short_badge(), p.engine_color(pr.engine)))
+                    })
+                    .unwrap_or(("SQL", p.accent));
+
                 egui::Frame::NONE
                     .fill(if selected { p.card_bg } else { p.subtle_bg })
                     .stroke(Stroke::new(
-                        1.0_f32,
-                        if selected { accent_col } else { p.card_border },
+                        if selected { 1.6_f32 } else { 1.0_f32 },
+                        if selected { badge_col } else { p.card_border },
                     ))
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(CornerRadius::same(7))
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1362,11 +1968,11 @@ impl DataForgeApp {
                                 ui.spinner();
                             } else {
                                 ui.label(
-                                    RichText::new(prefix)
+                                    RichText::new(eng_badge)
                                         .monospace()
                                         .size(10.0)
                                         .strong()
-                                        .color(accent_col),
+                                        .color(badge_col),
                                 );
                             }
                             if ui
@@ -1386,6 +1992,7 @@ impl DataForgeApp {
                                 .clicked()
                             {
                                 self.active_tab_idx = idx;
+                                self.focused_conn_id = Some(tab.conn_id.clone());
                             }
                             if self.tabs.len() > 1 && ui.small_button("x").clicked() {
                                 close_idx = Some(idx);
@@ -1405,8 +2012,13 @@ impl DataForgeApp {
             }
         }
         if add_sql_tab {
+            let cid = self
+                .focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+                .unwrap_or_default();
             let n = self.next_tab_id;
-            self.open_sql_tab(format!("Query {}.sql", n), String::new(), false);
+            self.open_sql_tab(cid, format!("Query {}.sql", n), String::new(), false);
         }
 
         ui.add_space(6.0);
@@ -1423,19 +2035,14 @@ impl DataForgeApp {
         }
     }
 
-    /// DBeaver-style Table Viewer: Data (with visual WHERE filter & limit) | Columns & Keys | Charts | Profiler | JSON
     fn render_table_browser_tab(&mut self, ctx: &Context, ui: &mut Ui, p: &StudioPalette) {
         let Some(tab_idx) = (self.active_tab_idx < self.tabs.len()).then_some(self.active_tab_idx)
         else {
             return;
         };
 
-        let mut requery_sql: Option<String> = None;
-        let mut open_in_sql: Option<(String, String)> = None;
-        let mut jump_to_table: Option<(String, String)> = None;
-
-        // Top Table Header + DBeaver Sub-Tabs
-        let (schema_name, table_name, subtab) = match &mut self.tabs[tab_idx].kind {
+        let conn_id = self.tabs[tab_idx].conn_id.clone();
+        let (schema_name, table_name, subtab) = match &self.tabs[tab_idx].kind {
             TabKind::TableBrowser {
                 schema,
                 table,
@@ -1445,49 +2052,108 @@ impl DataForgeApp {
             _ => return,
         };
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(if schema_name.is_empty() {
-                    table_name.clone()
-                } else {
-                    format!("{}.{}", schema_name, table_name)
-                })
-                .size(15.5)
-                .strong()
-                .color(p.text_primary),
-            );
-            ui.separator();
+        let (conn_badge, conn_col, conn_name, tbl_meta, tbl_idxs, tbl_fks) = self
+            .connected
+            .get(&conn_id)
+            .map(|s| {
+                let tm = s
+                    .schema
+                    .tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(&table_name))
+                    .cloned();
+                let idxs: Vec<_> = s
+                    .schema
+                    .indexes
+                    .iter()
+                    .filter(|ix| ix.table_name.eq_ignore_ascii_case(&table_name))
+                    .cloned()
+                    .collect();
+                let fks: Vec<_> = s
+                    .schema
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| {
+                        fk.from_table.eq_ignore_ascii_case(&table_name)
+                            || fk.to_table.eq_ignore_ascii_case(&table_name)
+                    })
+                    .cloned()
+                    .collect();
+                (
+                    s.profile.engine.short_badge(),
+                    p.engine_color(s.profile.engine),
+                    s.profile.name.clone(),
+                    tm,
+                    idxs,
+                    fks,
+                )
+            })
+            .unwrap_or(("DB", p.accent, "Disconnected".into(), None, vec![], vec![]));
 
-            if let TabKind::TableBrowser { active_subtab, .. } = &mut self.tabs[tab_idx].kind {
-                for (st, lbl) in [
-                    (TableBrowserSubTab::Data, "Data"),
-                    (TableBrowserSubTab::Structure, "Columns & Keys"),
-                    (TableBrowserSubTab::Charts, "Auto-Charts"),
-                    (TableBrowserSubTab::Profiler, "Profiler"),
-                    (TableBrowserSubTab::Json, "JSON"),
-                ] {
-                    if ui.selectable_label(*active_subtab == st, lbl).clicked() {
-                        *active_subtab = st;
-                    }
-                }
-            }
+        let mut requery_sql: Option<String> = None;
+        let mut open_in_sql: Option<(String, String)> = None;
+        let mut jump_to_table: Option<(String, String)> = None;
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Open SQL").clicked() {
-                    open_in_sql = Some((
-                        format!("{}.sql", table_name),
-                        self.tabs[tab_idx].sql.clone(),
-                    ));
-                }
-                if ui.small_button("Show in ER").clicked() {
-                    self.workspace_mode = CenterWorkspaceMode::ErDiagram;
-                    let key = if schema_name.is_empty() {
+        // Crisp Bordered Table Header Tile with Sub-Tabs (Data | Columns | Indexes | FKs | DDL | Charts | Profiler | JSON)
+        tile_frame(p, Some(conn_col)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                pill_badge(ui, conn_badge, conn_col.gamma_multiply(0.22), conn_col);
+                ui.label(
+                    RichText::new(if schema_name.is_empty() {
                         table_name.clone()
                     } else {
                         format!("{}.{}", schema_name, table_name)
-                    };
-                    self.er_diagram.focus_table(&key, Vec2::new(780.0, 520.0));
+                    })
+                    .size(14.5)
+                    .strong()
+                    .color(p.text_primary),
+                );
+                ui.label(RichText::new(format!("({})", conn_name)).size(11.0).color(p.text_muted));
+                ui.separator();
+
+                if let TabKind::TableBrowser { active_subtab, .. } = &mut self.tabs[tab_idx].kind {
+                    let col_n = tbl_meta.as_ref().map(|t| t.columns.len()).unwrap_or(0);
+                    let tabs_spec = [
+                        (TableBrowserSubTab::Data, "Data".to_string()),
+                        (TableBrowserSubTab::Columns, format!("Columns ({})", col_n)),
+                        (
+                            TableBrowserSubTab::Indexes,
+                            format!("Indexes ({})", tbl_idxs.len()),
+                        ),
+                        (
+                            TableBrowserSubTab::ForeignKeys,
+                            format!("FKs ({})", tbl_fks.len()),
+                        ),
+                        (TableBrowserSubTab::Ddl, "DDL".to_string()),
+                        (TableBrowserSubTab::Charts, "Charts".to_string()),
+                        (TableBrowserSubTab::Profiler, "Profiler".to_string()),
+                        (TableBrowserSubTab::Json, "JSON".to_string()),
+                    ];
+                    for (st, lbl) in tabs_spec {
+                        if ui.selectable_label(*active_subtab == st, lbl).clicked() {
+                            *active_subtab = st;
+                        }
+                    }
                 }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Open SQL").clicked() {
+                        open_in_sql =
+                            Some((format!("{}.sql", table_name), self.tabs[tab_idx].sql.clone()));
+                    }
+                    if ui.small_button("ER View").clicked() {
+                        self.focused_conn_id = Some(conn_id.clone());
+                        self.screen_mode = MainScreenMode::ErDiagram;
+                        if let Some(sess) = self.connected.get_mut(&conn_id) {
+                            let key = if schema_name.is_empty() {
+                                table_name.clone()
+                            } else {
+                                format!("{}.{}", schema_name, table_name)
+                            };
+                            sess.er_state.focus_table(&key, Vec2::new(760.0, 500.0));
+                        }
+                    }
+                });
             });
         });
 
@@ -1495,50 +2161,51 @@ impl DataForgeApp {
 
         match subtab {
             TableBrowserSubTab::Data => {
-                // Visual WHERE Filter + Row Limit bar (no SQL editor clutter!)
                 let mut run_filter = false;
                 let mut current_where = String::new();
                 let mut current_limit = 200usize;
-
                 let tab_id = self.tabs[tab_idx].id;
+
                 if let TabKind::TableBrowser {
                     where_clause,
                     row_limit,
                     ..
                 } = &mut self.tabs[tab_idx].kind
                 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("WHERE").monospace().strong().color(p.accent));
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(where_clause)
-                                .hint_text("Optional SQL filter (e.g. status = 'Delivered' AND total_amount > 500)")
-                                .desired_width((ui.available_width() - 260.0).max(180.0)),
-                        );
-                        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            run_filter = true;
-                        }
-                        egui::ComboBox::from_id_salt(("tbl_limit", tab_id))
-                            .selected_text(if *row_limit == 0 {
-                                "All rows".into()
-                            } else {
-                                format!("Limit {}", row_limit)
-                            })
-                            .width(90.0)
-                            .show_ui(ui, |ui| {
-                                for n in [100usize, 200, 500, 1000, 0] {
-                                    let lbl = if n == 0 {
-                                        "All rows".into()
-                                    } else {
-                                        format!("Limit {}", n)
-                                    };
-                                    if ui.selectable_value(row_limit, n, lbl).changed() {
-                                        run_filter = true;
+                    tile_frame(p, None).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("WHERE").monospace().strong().color(p.accent));
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(where_clause)
+                                    .hint_text("Filter clause (e.g. status = 'Paid' OR salary > 150000)")
+                                    .desired_width((ui.available_width() - 250.0).max(160.0)),
+                            );
+                            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                run_filter = true;
+                            }
+                            egui::ComboBox::from_id_salt(("tbl_limit", tab_id))
+                                .selected_text(if *row_limit == 0 {
+                                    "All rows".into()
+                                } else {
+                                    format!("Limit {}", row_limit)
+                                })
+                                .width(90.0)
+                                .show_ui(ui, |ui| {
+                                    for n in [100usize, 200, 500, 1000, 0] {
+                                        let lbl = if n == 0 {
+                                            "All rows".into()
+                                        } else {
+                                            format!("Limit {}", n)
+                                        };
+                                        if ui.selectable_value(row_limit, n, lbl).changed() {
+                                            run_filter = true;
+                                        }
                                     }
-                                }
-                            });
-                        if accent_button(ui, p, "Apply / Refresh").clicked() {
-                            run_filter = true;
-                        }
+                                });
+                            if accent_button(ui, p, "Apply / Refresh").clicked() {
+                                run_filter = true;
+                            }
+                        });
                     });
                     current_where = where_clause.clone();
                     current_limit = *row_limit;
@@ -1546,6 +2213,7 @@ impl DataForgeApp {
 
                 if run_filter {
                     requery_sql = Some(self.build_table_browse_sql(
+                        &conn_id,
                         &schema_name,
                         &table_name,
                         &current_where,
@@ -1558,16 +2226,9 @@ impl DataForgeApp {
                 self.render_results_pane(ctx, ui, p, false);
             }
 
-            TableBrowserSubTab::Structure => {
-                let tbl_opt = self
-                    .schema
-                    .tables
-                    .iter()
-                    .find(|t| t.name.eq_ignore_ascii_case(&table_name))
-                    .cloned();
-
+            TableBrowserSubTab::Columns => {
                 ScrollArea::vertical().show(ui, |ui| {
-                    if let Some(tbl) = tbl_opt {
+                    if let Some(tbl) = tbl_meta {
                         card_frame(p).show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!("Columns ({})", tbl.columns.len()))
@@ -1575,16 +2236,15 @@ impl DataForgeApp {
                                     .size(14.0),
                             );
                             ui.add_space(6.0);
-                            egui::Grid::new("tbl_structure_grid")
+                            egui::Grid::new("cols_struct_grid")
                                 .striped(true)
-                                .spacing([18.0, 6.0])
+                                .spacing([18.0, 7.0])
                                 .show(ui, |ui| {
                                     for h in ["Key", "Column Name", "Data Type", "Nullable", "Default"]
                                     {
                                         ui.label(RichText::new(h).strong().color(p.text_muted));
                                     }
                                     ui.end_row();
-
                                     for col in &tbl.columns {
                                         ui.horizontal(|ui| {
                                             if col.is_primary_key {
@@ -1625,71 +2285,161 @@ impl DataForgeApp {
                                     }
                                 });
                         });
+                    }
+                });
+            }
 
-                        ui.add_space(10.0);
-
-                        // Relationships referencing or referenced by this table
-                        let rels: Vec<_> = self
-                            .schema
-                            .foreign_keys
-                            .iter()
-                            .filter(|fk| {
-                                fk.from_table.eq_ignore_ascii_case(&tbl.name)
-                                    || fk.to_table.eq_ignore_ascii_case(&tbl.name)
-                            })
-                            .cloned()
-                            .collect();
-
-                        card_frame(p).show(ui, |ui| {
+            TableBrowserSubTab::Indexes => {
+                ScrollArea::vertical().show(ui, |ui| {
+                    card_frame(p).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Indexes on {} ({})", table_name, tbl_idxs.len()))
+                                .strong()
+                                .size(14.0),
+                        );
+                        ui.add_space(8.0);
+                        if tbl_idxs.is_empty() {
                             ui.label(
-                                RichText::new(format!("Foreign Key Relationships ({})", rels.len()))
-                                    .strong()
-                                    .size(14.0),
+                                RichText::new("No indexes reported for this table/view.")
+                                    .color(p.text_muted),
                             );
-                            ui.add_space(6.0);
-                            if rels.is_empty() {
-                                ui.label(
-                                    RichText::new("No foreign key constraints on this table.")
-                                        .color(p.text_muted),
-                                );
-                            } else {
-                                for fk in rels {
-                                    ui.horizontal(|ui| {
-                                        let is_outgoing =
-                                            fk.from_table.eq_ignore_ascii_case(&tbl.name);
-                                        pill_badge(
-                                            ui,
-                                            if is_outgoing { "OUTGOING" } else { "INCOMING" },
-                                            if is_outgoing { p.accent_soft } else { p.purple_soft },
-                                            if is_outgoing { p.accent } else { p.purple },
+                        } else {
+                            egui::Grid::new("tbl_indexes_grid")
+                                .striped(true)
+                                .spacing([16.0, 8.0])
+                                .show(ui, |ui| {
+                                    for h in ["Type", "Index Name", "Columns", "Method", "Definition"]
+                                    {
+                                        ui.label(RichText::new(h).strong().color(p.text_muted));
+                                    }
+                                    ui.end_row();
+                                    for ix in &tbl_idxs {
+                                        let (bg, fg) = if ix.is_primary {
+                                            (p.warning_soft, p.gold)
+                                        } else if ix.is_unique {
+                                            (p.success_soft, p.success)
+                                        } else {
+                                            (p.accent_soft, p.accent)
+                                        };
+                                        pill_badge(ui, ix.kind_badge(), bg, fg);
+                                        ui.label(
+                                            RichText::new(&ix.name)
+                                                .monospace()
+                                                .strong()
+                                                .color(p.text_primary),
                                         );
                                         ui.label(
-                                            RichText::new(format!(
-                                                "{}.{}  -->  {}.{}",
-                                                fk.from_table,
-                                                fk.from_column,
-                                                fk.to_table,
-                                                fk.to_column
-                                            ))
-                                            .monospace()
-                                            .size(12.0),
+                                            RichText::new(format!("({})", ix.columns.join(", ")))
+                                                .monospace()
+                                                .color(p.accent),
                                         );
-                                        let target_tbl = if is_outgoing {
-                                            (fk.to_schema.clone(), fk.to_table.clone())
-                                        } else {
-                                            (fk.from_schema.clone(), fk.from_table.clone())
-                                        };
-                                        if ui
-                                            .small_button(format!("Open {}", target_tbl.1))
-                                            .clicked()
-                                        {
-                                            jump_to_table = Some(target_tbl);
-                                        }
-                                    });
-                                }
+                                        ui.label(
+                                            RichText::new(&ix.method)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.text_secondary),
+                                        );
+                                        ui.label(
+                                            RichText::new(&ix.definition)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                    });
+                });
+            }
+
+            TableBrowserSubTab::ForeignKeys => {
+                ScrollArea::vertical().show(ui, |ui| {
+                    card_frame(p).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Foreign Key Relationships ({})",
+                                tbl_fks.len()
+                            ))
+                            .strong()
+                            .size(14.0),
+                        );
+                        ui.add_space(8.0);
+                        if tbl_fks.is_empty() {
+                            ui.label(
+                                RichText::new("No foreign key constraints on this table.")
+                                    .color(p.text_muted),
+                            );
+                        } else {
+                            for fk in &tbl_fks {
+                                ui.horizontal(|ui| {
+                                    let is_out = fk.from_table.eq_ignore_ascii_case(&table_name);
+                                    pill_badge(
+                                        ui,
+                                        if is_out { "OUTGOING" } else { "INCOMING" },
+                                        if is_out { p.accent_soft } else { p.purple_soft },
+                                        if is_out { p.accent } else { p.purple },
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}.{}  -->  {}.{}   [{}]",
+                                            fk.from_table,
+                                            fk.from_column,
+                                            fk.to_table,
+                                            fk.to_column,
+                                            fk.name
+                                        ))
+                                        .monospace()
+                                        .size(12.0),
+                                    );
+                                    let target = if is_out {
+                                        (fk.to_schema.clone(), fk.to_table.clone())
+                                    } else {
+                                        (fk.from_schema.clone(), fk.from_table.clone())
+                                    };
+                                    if ui
+                                        .small_button(format!("Open {}", target.1))
+                                        .clicked()
+                                    {
+                                        jump_to_table = Some(target);
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        }
+                    });
+                });
+            }
+
+            TableBrowserSubTab::Ddl => {
+                let engine = self
+                    .connected
+                    .get(&conn_id)
+                    .map(|s| s.profile.engine)
+                    .unwrap_or(EngineKind::Sqlite);
+                let ddl_text = tbl_meta
+                    .as_ref()
+                    .map(|t| t.ddl_preview(engine, &tbl_fks, &tbl_idxs))
+                    .unwrap_or_else(|| "-- DDL unavailable".into());
+                card_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Table & Index DDL").strong().size(14.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Open in SQL Tab").clicked() {
+                                open_in_sql =
+                                    Some((format!("{}_ddl.sql", table_name), ddl_text.clone()));
+                            }
+                            if ui.small_button("Copy DDL").clicked() {
+                                ctx.copy_text(ddl_text.clone());
+                                self.status_toast = Some(("Copied DDL to clipboard.".into(), false));
                             }
                         });
-                    }
+                    });
+                    ui.separator();
+                    ScrollArea::vertical().show(ui, |ui| {
+                        let job = highlight_sql(&ddl_text, p, ui.available_width());
+                        ui.label(job);
+                    });
                 });
             }
 
@@ -1712,47 +2462,77 @@ impl DataForgeApp {
             self.run_active_tab_query();
         }
         if let Some((title, sql)) = open_in_sql {
-            self.open_sql_tab(title, sql, false);
+            self.open_sql_tab(conn_id.clone(), title, sql, false);
         }
         if let Some((s, t)) = jump_to_table {
-            self.open_table_browser(s, t);
+            self.open_table_browser(conn_id, s, t, TableBrowserSubTab::Data);
         }
     }
 
-    /// Rich SQL Script Editor Tab with draggable splitter between Editor and Results.
     fn render_sql_script_tab(&mut self, ctx: &Context, ui: &mut Ui, p: &StudioPalette) {
         let mut trigger_run = false;
         let mut trigger_explain = false;
         let mut save_snippet_sql: Option<String> = None;
 
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
-            ui.horizontal_wrapped(|ui| {
-                if accent_button(ui, p, "Run (Ctrl+Enter)").clicked() {
-                    trigger_run = true;
-                }
-                if ui.button("Explain").clicked() {
-                    trigger_explain = true;
-                }
-                if ui.button("Format SQL").clicked() {
-                    tab.sql = format_sql(&tab.sql);
-                }
-                if ui
-                    .selectable_label(tab.show_autocomplete, "Autocomplete")
-                    .clicked()
-                {
-                    tab.show_autocomplete = !tab.show_autocomplete;
-                }
-                if ui.button("Save Snippet").clicked() && !tab.sql.trim().is_empty() {
-                    save_snippet_sql = Some(tab.sql.clone());
-                }
-                if ui.button("Clear").clicked() {
-                    tab.sql.clear();
-                }
+        // Gather active connection list for target dropdown
+        let active_conn_choices: Vec<(String, String)> = self
+            .connected
+            .iter()
+            .map(|(id, s)| {
+                (
+                    id.clone(),
+                    format!("[{}] {}", s.profile.engine.short_badge(), s.profile.name),
+                )
+            })
+            .collect();
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(res) = &tab.result {
-                        ui.label(RichText::new(&res.message).size(11.5).color(p.success));
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            // Crisp bordered editor toolbar tile
+            tile_frame(p, None).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if accent_button(ui, p, "▶ Run (Ctrl+Enter)").clicked() {
+                        trigger_run = true;
                     }
+                    if ui.button("Explain").clicked() {
+                        trigger_explain = true;
+                    }
+                    if ui.button("Format").clicked() {
+                        tab.sql = format_sql(&tab.sql);
+                    }
+                    if ui
+                        .selectable_label(tab.show_autocomplete, "Autocomplete")
+                        .clicked()
+                    {
+                        tab.show_autocomplete = !tab.show_autocomplete;
+                    }
+                    if ui.button("Save Snippet").clicked() && !tab.sql.trim().is_empty() {
+                        save_snippet_sql = Some(tab.sql.clone());
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("Target DB:").size(11.5).color(p.text_muted));
+                    let cur_lbl = active_conn_choices
+                        .iter()
+                        .find(|(id, _)| id == &tab.conn_id)
+                        .map(|(_, l)| l.clone())
+                        .unwrap_or_else(|| "Select active DB...".into());
+                    egui::ComboBox::from_id_salt(("sql_target_db", tab.id))
+                        .selected_text(cur_lbl)
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for (cid, lbl) in &active_conn_choices {
+                                if ui.selectable_value(&mut tab.conn_id, cid.clone(), lbl).changed()
+                                {
+                                    self.focused_conn_id = Some(cid.clone());
+                                }
+                            }
+                        });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(res) = &tab.result {
+                            ui.label(RichText::new(&res.message).size(11.5).color(p.success));
+                        }
+                    });
                 });
             });
         }
@@ -1779,19 +2559,23 @@ impl DataForgeApp {
             self.status_toast = Some(("Saved query to Snippets.".into(), false));
         }
 
-        ui.add_space(5.0);
+        ui.add_space(6.0);
 
-        let max_editor_h = (ui.available_height() - 190.0).max(120.0);
+        let max_editor_h = (ui.available_height() - 190.0).max(115.0);
         let palette_copy = *p;
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            let tab_schema = self
+                .connected
+                .get(&tab.conn_id)
+                .map(|s| &s.schema);
             tab.editor_height = tab.editor_height.clamp(95.0, max_editor_h);
             let editor_h = tab.editor_height;
 
             egui::Frame::NONE
                 .fill(p.editor_bg)
-                .stroke(Stroke::new(1.0_f32, p.card_border))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::same(8))
+                .stroke(Stroke::new(1.5_f32, p.card_border_strong))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ScrollArea::vertical()
                         .id_salt(("sql_editor_scroll", tab.id))
@@ -1815,14 +2599,15 @@ impl DataForgeApp {
                         });
                 });
 
-            // Interactive autocomplete strip
             if tab.show_autocomplete {
-                let (prefix, suggestions) = autocomplete_suggestions(&tab.sql, &self.schema);
+                let empty_schema = SchemaGraph::default();
+                let schema_ref = tab_schema.unwrap_or(&empty_schema);
+                let (prefix, suggestions) = autocomplete_suggestions(&tab.sql, schema_ref);
                 if !suggestions.is_empty() {
                     ui.add_space(3.0);
                     egui::Frame::NONE
                         .fill(p.subtle_bg)
-                        .stroke(Stroke::new(1.0_f32, p.card_border))
+                        .stroke(Stroke::new(1.2_f32, p.card_border))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
@@ -1852,23 +2637,21 @@ impl DataForgeApp {
                 }
             }
 
-            // Draggable horizontal splitter handle between SQL Editor & Results Grid!
-            let (split_rect, split_resp) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), 8.0),
-                Sense::drag(),
-            );
+            // Draggable horizontal splitter handle
+            let (split_rect, split_resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 9.0), Sense::drag());
             let hovered = split_resp.hovered() || split_resp.dragged();
             if hovered {
                 ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
-            let handle_rect = egui::Rect::from_center_size(
+            let handle = egui::Rect::from_center_size(
                 split_rect.center(),
-                Vec2::new(if hovered { 80.0 } else { 44.0 }, 3.0),
+                Vec2::new(if hovered { 84.0 } else { 48.0 }, 3.5),
             );
             ui.painter().rect_filled(
-                handle_rect,
+                handle,
                 CornerRadius::same(2),
-                if hovered { p.accent } else { p.card_border },
+                if hovered { p.accent } else { p.card_border_strong },
             );
             if split_resp.dragged() {
                 tab.editor_height =
@@ -1886,7 +2669,7 @@ impl DataForgeApp {
         p: &StudioPalette,
         show_mode_tabs: bool,
     ) {
-        let mut preview_commit_tab: Option<u64> = None;
+        let mut preview_commit: Option<(String, u64)> = None;
         let mut export_action: Option<(&'static str, bool)> = None;
 
         let Some(tab_idx) = (self.active_tab_idx < self.tabs.len()).then_some(self.active_tab_idx)
@@ -1894,11 +2677,13 @@ impl DataForgeApp {
             return;
         };
 
+        let conn_id = self.tabs[tab_idx].conn_id.clone();
+
         if let Some(err) = self.tabs[tab_idx].error.clone() {
             egui::Frame::NONE
                 .fill(p.danger_soft)
-                .stroke(Stroke::new(1.0_f32, p.danger.gamma_multiply(0.6)))
-                .corner_radius(CornerRadius::same(7))
+                .stroke(Stroke::new(1.5_f32, p.danger))
+                .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(RichText::new("Query Error").strong().color(p.danger));
@@ -1913,9 +2698,9 @@ impl DataForgeApp {
         }
 
         let is_read_only = self
-            .active_profile
-            .as_ref()
-            .is_some_and(|prof| prof.read_only);
+            .connected
+            .get(&conn_id)
+            .is_some_and(|s| s.profile.read_only);
         {
             let tab = &mut self.tabs[tab_idx];
             ui.horizontal_wrapped(|ui| {
@@ -1956,7 +2741,7 @@ impl DataForgeApp {
                     let staged = tab.staged_count();
                     if staged > 0 {
                         if accent_button(ui, p, &format!("Commit ({})", staged)).clicked() {
-                            preview_commit_tab = Some(tab.id);
+                            preview_commit = Some((tab.conn_id.clone(), tab.id));
                         }
                         if ui.small_button("Discard").clicked() {
                             tab.clear_staged();
@@ -1966,7 +2751,7 @@ impl DataForgeApp {
 
                 if let Some(res) = &tab.result {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.menu_button("Export", |ui| {
+                        ui.menu_button("Export ▾", |ui| {
                             if ui.button("Save CSV...").clicked() {
                                 export_action = Some(("csv", true));
                                 ui.close_menu();
@@ -2009,10 +2794,10 @@ impl DataForgeApp {
             });
         }
 
-        if let Some(tid) = preview_commit_tab {
+        if let Some((cid, tid)) = preview_commit {
             match self.build_staged_sql(&self.tabs[tab_idx]) {
                 Ok(stmts) if !stmts.is_empty() => {
-                    self.pending_sql_preview = Some((tid, stmts));
+                    self.pending_sql_preview = Some((cid, tid, stmts));
                 }
                 Ok(_) => {
                     self.status_toast = Some(("No valid SQL mutations to commit.".into(), true));
@@ -2026,9 +2811,9 @@ impl DataForgeApp {
         if let Some((fmt, save_file)) = export_action {
             if let Some(res) = &self.tabs[tab_idx].result {
                 let engine = self
-                    .active_profile
-                    .as_ref()
-                    .map(|p| p.engine)
+                    .connected
+                    .get(&conn_id)
+                    .map(|s| s.profile.engine)
                     .unwrap_or(EngineKind::Sqlite);
                 let tbl_name = res.source_table.as_deref().unwrap_or("query_results");
                 let (content, ext) = match fmt {
@@ -2076,7 +2861,7 @@ impl DataForgeApp {
                         ui.vertical_centered(|ui| {
                             ui.add_space(28.0);
                             ui.label(
-                                RichText::new("Run a query or click any table on the left to inspect data")
+                                RichText::new("Run a query or click any table in the left panel to inspect data")
                                     .color(p.text_muted),
                             );
                             ui.add_space(28.0);
@@ -2359,7 +3144,64 @@ impl DataForgeApp {
         }
     }
 
-    // ==================== RIGHT DRAWER (INSPECTOR / SNIPPETS / HISTORY) ====================
+    // ==================== 6. BOTTOM STATUS BAR & RIGHT DRAWER ====================
+
+    fn render_status_bar(&mut self, ctx: &Context, p: &StudioPalette) {
+        egui::TopBottomPanel::bottom("studio_status_bar")
+            .exact_height(26.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.chrome_bg)
+                    .stroke(Stroke::new(1.2_f32, p.card_border))
+                    .inner_margin(Margin::symmetric(12, 3)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_r.center(),
+                        3.8,
+                        if self.connected.is_empty() {
+                            p.text_muted
+                        } else {
+                            p.success
+                        },
+                    );
+                    let summary = if self.connected.is_empty() {
+                        "No active connections".to_string()
+                    } else if let Some(sess) = self.focused_session() {
+                        format!(
+                            "{} Active DB(s)  |  Focused: {} / {} ({} · {} ms)",
+                            self.connected.len(),
+                            sess.profile.name,
+                            sess.schema.database_name,
+                            sess.schema.server_version,
+                            sess.latency_ms
+                        )
+                    } else {
+                        format!("{} Active DB(s)", self.connected.len())
+                    };
+                    ui.label(RichText::new(summary).size(11.5).color(p.text_secondary));
+
+                    if let Some((msg, is_err)) = &self.status_toast {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(msg)
+                                .size(11.5)
+                                .color(if *is_err { p.danger } else { p.accent }),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Ctrl+Enter Run  •  Ctrl+Shift+F Format  •  Ctrl+T New Tab")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    });
+                });
+            });
+    }
 
     fn render_right_drawer(&mut self, ctx: &Context, p: &StudioPalette) {
         if !self.show_right_drawer {
@@ -2376,7 +3218,7 @@ impl DataForgeApp {
             .frame(
                 egui::Frame::NONE
                     .fill(p.sidebar_bg)
-                    .stroke(Stroke::new(1.0_f32, p.card_border))
+                    .stroke(Stroke::new(1.2_f32, p.card_border))
                     .inner_margin(Margin::same(12)),
             )
             .show(ctx, |ui| {
@@ -2400,8 +3242,7 @@ impl DataForgeApp {
 
                 match self.right_drawer_tab {
                     RightDrawerTab::CellInspector => {
-                        let tab = self.tabs.get(self.active_tab_idx);
-                        let cell_info = tab.and_then(|t| {
+                        let cell_info = self.tabs.get(self.active_tab_idx).and_then(|t| {
                             let (r, c) = t.selected_cell?;
                             let res = t.result.as_ref()?;
                             let col_name = res.columns.get(c)?.clone();
@@ -2461,11 +3302,9 @@ impl DataForgeApp {
                             });
                         } else {
                             ui.label(
-                                RichText::new(
-                                    "Click any cell in the Data Grid to inspect long text or pretty-print JSON payloads.",
-                                )
-                                .size(12.0)
-                                .color(p.text_muted),
+                                RichText::new("Click any cell in the Data Grid to inspect long text or pretty-print JSON payloads.")
+                                    .size(12.0)
+                                    .color(p.text_muted),
                             );
                         }
                     }
@@ -2473,7 +3312,7 @@ impl DataForgeApp {
                     RightDrawerTab::Snippets => {
                         ScrollArea::vertical().show(ui, |ui| {
                             for snip in &self.snippets {
-                                card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                                tile_frame(p, None).show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(&snip.title)
@@ -2534,7 +3373,7 @@ impl DataForgeApp {
                                 if !q.is_empty() && !entry.sql.to_lowercase().contains(&q) {
                                     continue;
                                 }
-                                card_frame(p).inner_margin(Margin::same(8)).show(ui, |ui| {
+                                tile_frame(p, None).inner_margin(Margin::same(8)).show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let (bg, fg, lbl) = if entry.success {
                                             (p.success_soft, p.success, "OK")
@@ -2544,8 +3383,10 @@ impl DataForgeApp {
                                         pill_badge(ui, lbl, bg, fg);
                                         ui.label(
                                             RichText::new(format!(
-                                                "{}  •  {} ms  •  {} rows",
-                                                entry.timestamp, entry.elapsed_ms, entry.row_count
+                                                "{} · {} · {} ms",
+                                                entry.timestamp,
+                                                entry.connection_name,
+                                                entry.elapsed_ms
                                             ))
                                             .size(10.5)
                                             .color(p.text_muted),
@@ -2576,11 +3417,16 @@ impl DataForgeApp {
             });
 
         if let Some((title, sql, run_now)) = load_sql {
-            self.open_sql_tab(title, sql, run_now);
+            let cid = self
+                .focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+                .unwrap_or_default();
+            self.open_sql_tab(cid, title, sql, run_now);
         }
     }
 
-    // ==================== DBEAVER-STYLE VISUAL CONNECTION WIZARD ====================
+    // ==================== 7. VISUAL CONNECTION MANAGER WIZARD & COMMIT MODAL ====================
 
     fn render_modals(&mut self, ctx: &Context, p: &StudioPalette) {
         if self.show_conn_modal {
@@ -2593,9 +3439,8 @@ impl DataForgeApp {
                 .resizable(true)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .default_width(820.0)
-                .default_height(570.0)
+                .default_height(575.0)
                 .show(ctx, |ui| {
-                    // Top: Visual Database Engine Cards (DBeaver-style picker!)
                     ui.label(
                         RichText::new("Select Database Engine (New Connection)")
                             .size(12.0)
@@ -2616,10 +3461,10 @@ impl DataForgeApp {
                             let resp = egui::Frame::NONE
                                 .fill(if active { p.card_hover_bg } else { p.subtle_bg })
                                 .stroke(Stroke::new(
-                                    if active { 1.6_f32 } else { 1.0_f32 },
+                                    if active { 1.8_f32 } else { 1.2_f32 },
                                     if active { ec } else { p.card_border },
                                 ))
-                                .corner_radius(CornerRadius::same(7))
+                                .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(10, 7))
                                 .show(&mut cols[i], |ui| {
                                     ui.horizontal(|ui| {
@@ -2648,14 +3493,9 @@ impl DataForgeApp {
                     ui.add_space(6.0);
 
                     ui.columns(2, |cols| {
-                        // Left: Saved Profiles + Quick Docker / Sample / Import / Export actions
                         cols[0].vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .small_button("Load Docker Dev DBs")
-                                    .on_hover_text("Add local Docker Postgres (:5439), MySQL (:3309), and MSSQL (:1439)")
-                                    .clicked()
-                                {
+                                if ui.small_button("Load Docker Dev DBs").clicked() {
                                     self.add_or_refresh_docker_profiles();
                                 }
                                 if ui.small_button("Reset Sample SQLite").clicked() {
@@ -2686,7 +3526,7 @@ impl DataForgeApp {
                                             Ok(()) => {
                                                 self.test_result = Some((
                                                     true,
-                                                    format!("Exported profiles to {}", path.display()),
+                                                    format!("Exported to {}", path.display()),
                                                 ));
                                             }
                                             Err(e) => self.test_result = Some((false, e)),
@@ -2729,10 +3569,10 @@ impl DataForgeApp {
                                         let resp = egui::Frame::NONE
                                             .fill(if sel { p.card_hover_bg } else { p.subtle_bg })
                                             .stroke(Stroke::new(
-                                                1.0_f32,
+                                                if sel { 1.6_f32 } else { 1.0_f32 },
                                                 if sel { p.accent } else { p.card_border },
                                             ))
-                                            .corner_radius(CornerRadius::same(6))
+                                            .corner_radius(CornerRadius::same(7))
                                             .inner_margin(Margin::same(8))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
@@ -2764,7 +3604,6 @@ impl DataForgeApp {
                                 });
                         });
 
-                        // Right: Clean Tabbed Configuration Form
                         cols[1].vertical(|ui| {
                             ui.horizontal(|ui| {
                                 for (ft, lbl) in [
@@ -2880,7 +3719,7 @@ impl DataForgeApp {
                                     ConnFormTab::Security => {
                                         ui.checkbox(
                                             &mut self.editing_profile.read_only,
-                                            "Enable Read-Only Guard (block INSERT/UPDATE/DELETE/DROP)",
+                                            "Enable Read-Only Guard (block writes & DDL)",
                                         );
                                         ui.add_space(6.0);
                                         ui.checkbox(
@@ -2908,7 +3747,7 @@ impl DataForgeApp {
                                             ui.add_space(6.0);
                                             ui.checkbox(
                                                 &mut self.editing_profile.trust_server_cert,
-                                                "Trust self-signed server certificate (recommended for local Docker/Dev)",
+                                                "Trust self-signed server certificate",
                                             );
                                         }
                                     }
@@ -2916,10 +3755,8 @@ impl DataForgeApp {
                                     ConnFormTab::SshTunnel => {
                                         if self.editing_profile.engine == EngineKind::Sqlite {
                                             ui.label(
-                                                RichText::new(
-                                                    "SSH tunneling applies to network engines (PostgreSQL, MySQL, MSSQL).",
-                                                )
-                                                .color(p.text_muted),
+                                                RichText::new("SSH tunneling applies to network engines.")
+                                                    .color(p.text_muted),
                                             );
                                         } else {
                                             ui.checkbox(
@@ -2940,7 +3777,6 @@ impl DataForgeApp {
                                                                 .ssh_host,
                                                         );
                                                         ui.end_row();
-
                                                         ui.label("SSH Port:");
                                                         let mut sp = self
                                                             .editing_profile
@@ -2956,7 +3792,6 @@ impl DataForgeApp {
                                                             }
                                                         }
                                                         ui.end_row();
-
                                                         ui.label("SSH User:");
                                                         ui.text_edit_singleline(
                                                             &mut self
@@ -2965,7 +3800,6 @@ impl DataForgeApp {
                                                                 .ssh_user,
                                                         );
                                                         ui.end_row();
-
                                                         ui.label("Private Key:");
                                                         ui.horizontal(|ui| {
                                                             ui.text_edit_singleline(
@@ -2988,7 +3822,6 @@ impl DataForgeApp {
                                                             }
                                                         });
                                                         ui.end_row();
-
                                                         ui.label("Local Port:");
                                                         let mut lp = self
                                                             .editing_profile
@@ -3011,18 +3844,14 @@ impl DataForgeApp {
 
                                     ConnFormTab::PasteUri => {
                                         ui.label(
-                                            RichText::new(
-                                                "Paste any database connection URI to auto-fill all fields:",
-                                            )
-                                            .size(12.0)
-                                            .color(p.text_secondary),
+                                            RichText::new("Paste a connection URI to auto-fill all fields:")
+                                                .size(12.0)
+                                                .color(p.text_secondary),
                                         );
                                         ui.add_space(6.0);
                                         ui.add(
                                             egui::TextEdit::multiline(&mut self.uri_input)
-                                                .hint_text(
-                                                    "postgres://forge:ForgePass123!@127.0.0.1:5439/dataforge_demo?sslmode=prefer",
-                                                )
+                                                .hint_text("postgres://forge:ForgePass123!@127.0.0.1:5439/dataforge_demo?sslmode=prefer")
                                                 .desired_rows(3)
                                                 .desired_width(ui.available_width()),
                                         );
@@ -3107,8 +3936,7 @@ impl DataForgeApp {
             }
         }
 
-        // 2. Staged Grid Mutation SQL Preview & Commit Confirmation Modal
-        if let Some((tab_id, statements)) = self.pending_sql_preview.clone() {
+        if let Some((conn_id, tab_id, statements)) = self.pending_sql_preview.clone() {
             let mut commit_now = false;
             let mut cancel = false;
 
@@ -3120,7 +3948,7 @@ impl DataForgeApp {
                 .show(ctx, |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "The following {} SQL statement(s) will be executed:",
+                            "Execute {} SQL statement(s)?",
                             statements.len()
                         ))
                         .strong(),
@@ -3158,6 +3986,7 @@ impl DataForgeApp {
                     .find(|t| t.id == tab_id)
                     .and_then(|t| t.result.as_ref().map(|r| r.sql.clone()));
                 let _ = self.cmd_tx.send(DbCommand::CommitSqlBatch {
+                    conn_id,
                     tab_id,
                     statements,
                     refresh_sql,
@@ -3188,33 +4017,70 @@ impl eframe::App for DataForgeApp {
         self.process_db_events();
         let palette = StudioPalette::for_mode(self.dark_mode);
 
+        // Option A Fluent Studio Frame:
+        // 1. Clean Top Bar (active connection chips)
+        // 2. Bottom Status Bar
+        // 3. Far-Left Activity Rail (DB / SQL / ER / LOG / Theme)
+        // 4. ALWAYS-VISIBLE Left Panel (Multi-Connection Object Tree: Tables, Views, Columns, Indexes, FKs, Triggers)
+        // 5. Optional Right Drawer (Cell Inspector / Snippets / History)
+        // 6. Main Right Canvas (Connections Hub | Multi-Connection Workbench | High-Contrast ER Diagram)
         self.render_top_bar(ctx, &palette);
         self.render_status_bar(ctx, &palette);
-        self.render_database_navigator(ctx, &palette);
+        self.render_activity_rail(ctx, &palette);
+        self.render_persistent_left_panel(ctx, &palette);
         self.render_right_drawer(ctx, &palette);
 
-        let mut er_open_table: Option<(String, String)> = None;
+        let mut er_open_table: Option<(String, String, String)> = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(palette.canvas_bg)
                     .inner_margin(Margin::same(12)),
             )
-            .show(ctx, |ui| match self.workspace_mode {
-                CenterWorkspaceMode::SqlWorkbench => {
+            .show(ctx, |ui| match self.screen_mode {
+                MainScreenMode::ConnectionsHub => {
+                    self.render_connections_hub(ui, &palette);
+                }
+                MainScreenMode::Workbench => {
                     self.render_workbench(ctx, ui, &palette);
                 }
-                CenterWorkspaceMode::ErDiagram => {
-                    if let ErDiagramAction::OpenTableQuery { schema, table } =
-                        self.er_diagram.render(ui, &self.schema, &palette)
-                    {
-                        er_open_table = Some((schema, table));
+                MainScreenMode::ErDiagram => {
+                    let target_id = self
+                        .focused_conn_id
+                        .clone()
+                        .or_else(|| self.connected.keys().next().cloned());
+
+                    if let Some(cid) = target_id {
+                        if let Some(sess) = self.connected.get_mut(&cid) {
+                            let label = format!(
+                                "[{}] {}",
+                                sess.profile.engine.short_badge(),
+                                sess.profile.name
+                            );
+                            if let ErDiagramAction::OpenTableQuery { schema, table } =
+                                sess.er_state.render(ui, &sess.schema, &label, &palette)
+                            {
+                                er_open_table = Some((cid, schema, table));
+                            }
+                        }
+                    } else {
+                        card_frame(&palette).show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(40.0);
+                                ui.label(
+                                    RichText::new("Connect to any database in the left panel to view its ER Diagram")
+                                        .size(14.5)
+                                        .color(palette.text_muted),
+                                );
+                                ui.add_space(40.0);
+                            });
+                        });
                     }
                 }
             });
 
-        if let Some((schema, table)) = er_open_table {
-            self.open_table_browser(schema, table);
+        if let Some((cid, schema, table)) = er_open_table {
+            self.open_table_browser(cid, schema, table, TableBrowserSubTab::Data);
         }
 
         self.render_modals(ctx, &palette);

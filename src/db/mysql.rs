@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 use crate::models::{
-    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, QueryResult, SchemaGraph, SslMode,
-    TableMeta,
+    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, IndexMeta, QueryResult, SchemaGraph,
+    SslMode, TableMeta, TriggerMeta,
 };
 use mysql::prelude::Queryable;
 use mysql::{Conn, OptsBuilder, SslOpts, Value};
@@ -122,6 +122,7 @@ pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, S
                 is_view,
                 row_count_estimate: if is_view { None } else { Some(est_rows) },
                 columns: Vec::new(),
+                ddl: None,
             },
         );
     }
@@ -152,11 +153,84 @@ pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, S
         }
     }
 
+    // Indexes via information_schema.STATISTICS
+    type MysqlIdxRow = (String, String, String, i64, String, String);
+    let idx_sql = format!(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE
+         FROM information_schema.STATISTICS
+         WHERE {}
+         ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+        schema_filter
+    );
+    let idx_rows: Vec<MysqlIdxRow> = conn.query(idx_sql).unwrap_or_default();
+    let mut idx_map: BTreeMap<(String, String, String), IndexMeta> = BTreeMap::new();
+    for (schema, table, idx_name, non_unique, col_name, idx_type) in idx_rows {
+        let is_primary = idx_name.eq_ignore_ascii_case("PRIMARY");
+        let is_unique = non_unique == 0;
+        let entry = idx_map
+            .entry((schema.clone(), table.clone(), idx_name.clone()))
+            .or_insert_with(|| IndexMeta {
+                name: idx_name,
+                table_schema: schema,
+                table_name: table,
+                columns: Vec::new(),
+                is_primary,
+                is_unique,
+                method: idx_type,
+                definition: String::new(),
+            });
+        entry.columns.push(col_name);
+    }
+    let indexes: Vec<IndexMeta> = idx_map
+        .into_values()
+        .map(|mut ix| {
+            ix.definition = if ix.is_primary {
+                format!("PRIMARY KEY ({})", ix.columns.join(", "))
+            } else {
+                format!(
+                    "CREATE {}INDEX `{}` ON `{}` ({}) USING {}",
+                    if ix.is_unique { "UNIQUE " } else { "" },
+                    ix.name,
+                    ix.table_name,
+                    ix.columns.join(", "),
+                    ix.method
+                )
+            };
+            ix
+        })
+        .collect();
+
+    // Triggers
+    let trig_sql = if db_name.trim().is_empty() {
+        "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, CONCAT(ACTION_TIMING, ' ', EVENT_MANIPULATION)
+         FROM information_schema.TRIGGERS
+         WHERE TRIGGER_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')"
+            .to_string()
+    } else {
+        format!(
+            "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, CONCAT(ACTION_TIMING, ' ', EVENT_MANIPULATION)
+             FROM information_schema.TRIGGERS
+             WHERE TRIGGER_SCHEMA = '{}'",
+            db_name.replace('\'', "''")
+        )
+    };
+    let trig_rows: Vec<(String, String, String)> = conn.query(trig_sql).unwrap_or_default();
+    let triggers: Vec<TriggerMeta> = trig_rows
+        .into_iter()
+        .map(|(name, table_name, timing_event)| TriggerMeta {
+            name,
+            table_name,
+            timing_event,
+        })
+        .collect();
+
     Ok(SchemaGraph {
         database_name: db_name.to_string(),
         server_version: format!("MySQL {}", version),
         tables: table_map.into_values().collect(),
         foreign_keys,
+        indexes,
+        triggers,
     })
 }
 

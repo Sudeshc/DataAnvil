@@ -141,11 +141,7 @@ pub struct ConnectionProfile {
     pub engine: EngineKind,
     pub environment: EnvironmentTag,
     pub read_only: bool,
-
-    // SQLite file path
     pub file_path: String,
-
-    // Network database fields
     pub host: String,
     pub port: u16,
     pub database: String,
@@ -228,6 +224,39 @@ pub struct ColumnMeta {
     pub default_value: Option<String>,
 }
 
+/// Introspected index metadata across SQLite, PostgreSQL, MySQL, and MSSQL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexMeta {
+    pub name: String,
+    pub table_schema: String,
+    pub table_name: String,
+    pub columns: Vec<String>,
+    pub is_primary: bool,
+    pub is_unique: bool,
+    pub method: String,
+    pub definition: String,
+}
+
+impl IndexMeta {
+    pub fn kind_badge(&self) -> &'static str {
+        if self.is_primary {
+            "PRIMARY"
+        } else if self.is_unique {
+            "UNIQUE"
+        } else {
+            "INDEX"
+        }
+    }
+}
+
+/// Introspected trigger metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerMeta {
+    pub name: String,
+    pub table_name: String,
+    pub timing_event: String,
+}
+
 /// Introspected foreign-key relationship for ER diagrams and navigation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignKeyMeta {
@@ -248,6 +277,7 @@ pub struct TableMeta {
     pub is_view: bool,
     pub row_count_estimate: Option<i64>,
     pub columns: Vec<ColumnMeta>,
+    pub ddl: Option<String>,
 }
 
 impl TableMeta {
@@ -266,6 +296,84 @@ impl TableMeta {
             .map(|c| c.name.as_str())
             .collect()
     }
+
+    /// Returns native DDL when available, or synthesizes a clean `CREATE TABLE` preview from metadata.
+    pub fn ddl_preview(&self, engine: EngineKind, fks: &[ForeignKeyMeta], idxs: &[IndexMeta]) -> String {
+        if let Some(raw) = &self.ddl {
+            if !raw.trim().is_empty() {
+                let mut out = raw.trim().to_string();
+                if !out.ends_with(';') {
+                    out.push(';');
+                }
+                for ix in idxs {
+                    if !ix.definition.trim().is_empty() && !out.contains(&ix.name) {
+                        out.push_str("\n\n");
+                        out.push_str(ix.definition.trim());
+                        if !out.ends_with(';') {
+                            out.push(';');
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+
+        let qual = if self.schema.is_empty() || engine == EngineKind::Sqlite {
+            engine.quote_ident(&self.name)
+        } else {
+            format!("{}.{}", engine.quote_ident(&self.schema), engine.quote_ident(&self.name))
+        };
+        let mut lines = Vec::new();
+        for col in &self.columns {
+            let mut l = format!("  {} {}", engine.quote_ident(&col.name), col.data_type);
+            if !col.nullable {
+                l.push_str(" NOT NULL");
+            }
+            if let Some(d) = &col.default_value {
+                if !d.trim().is_empty() {
+                    l.push_str(&format!(" DEFAULT {}", d.trim()));
+                }
+            }
+            lines.push(l);
+        }
+        let pks = self.primary_key_columns();
+        if !pks.is_empty() {
+            let pk_list = pks
+                .iter()
+                .map(|c| engine.quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("  PRIMARY KEY ({})", pk_list));
+        }
+        for fk in fks {
+            if fk.from_table.eq_ignore_ascii_case(&self.name) {
+                lines.push(format!(
+                    "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                    engine.quote_ident(&fk.name),
+                    engine.quote_ident(&fk.from_column),
+                    engine.quote_ident(&fk.to_table),
+                    engine.quote_ident(&fk.to_column)
+                ));
+            }
+        }
+
+        let mut ddl = format!(
+            "CREATE {} {} (\n{}\n);",
+            if self.is_view { "VIEW" } else { "TABLE" },
+            qual,
+            lines.join(",\n")
+        );
+        for ix in idxs {
+            if !ix.is_primary && !ix.definition.trim().is_empty() {
+                ddl.push_str("\n\n");
+                ddl.push_str(ix.definition.trim());
+                if !ddl.ends_with(';') {
+                    ddl.push(';');
+                }
+            }
+        }
+        ddl
+    }
 }
 
 /// Full introspected schema graph for an active database connection.
@@ -275,6 +383,8 @@ pub struct SchemaGraph {
     pub server_version: String,
     pub tables: Vec<TableMeta>,
     pub foreign_keys: Vec<ForeignKeyMeta>,
+    pub indexes: Vec<IndexMeta>,
+    pub triggers: Vec<TriggerMeta>,
 }
 
 /// Typed cell value displayed in the Data Grid, Profiler, and Charts.
@@ -322,7 +432,6 @@ impl CellValue {
         matches!(self, CellValue::Null)
     }
 
-    /// Formats a value safely as a SQL literal for export and staged edits.
     pub fn to_sql_literal(&self) -> String {
         match self {
             CellValue::Null => "NULL".to_string(),
@@ -373,8 +482,9 @@ pub struct SqlSnippet {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CenterWorkspaceMode {
-    SqlWorkbench,
+pub enum MainScreenMode {
+    ConnectionsHub,
+    Workbench,
     ErDiagram,
 }
 

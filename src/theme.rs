@@ -8,19 +8,24 @@ use egui::{
 };
 use std::sync::Arc;
 
+/// High-contrast 3-step elevated palette (Canvas -> Panel -> Crisp Bordered Tile).
 #[derive(Debug, Clone, Copy)]
 pub struct StudioPalette {
     pub canvas_bg: Color32,
+    pub chrome_bg: Color32,
     pub sidebar_bg: Color32,
     pub editor_bg: Color32,
     pub card_bg: Color32,
     pub card_hover_bg: Color32,
     pub card_border: Color32,
+    pub card_border_strong: Color32,
+    pub grid_line: Color32,
     pub subtle_bg: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
     pub accent: Color32,
+    pub accent_solid: Color32,
     pub accent_text: Color32,
     pub accent_soft: Color32,
     pub success: Color32,
@@ -46,71 +51,79 @@ pub struct StudioPalette {
 impl StudioPalette {
     pub fn dark() -> Self {
         Self {
-            canvas_bg: Color32::from_rgb(22, 24, 29),
-            sidebar_bg: Color32::from_rgb(28, 31, 38),
-            editor_bg: Color32::from_rgb(18, 20, 25),
-            card_bg: Color32::from_rgb(34, 37, 46),
-            card_hover_bg: Color32::from_rgb(44, 48, 59),
-            card_border: Color32::from_rgb(54, 59, 72),
-            subtle_bg: Color32::from_rgb(29, 32, 40),
-            text_primary: Color32::from_rgb(241, 244, 249),
-            text_secondary: Color32::from_rgb(186, 194, 210),
-            text_muted: Color32::from_rgb(126, 134, 152),
-            accent: Color32::from_rgb(96, 196, 255),
-            accent_text: Color32::from_rgb(10, 20, 30),
-            accent_soft: Color32::from_rgba_unmultiplied(96, 196, 255, 30),
-            success: Color32::from_rgb(92, 214, 141),
-            success_soft: Color32::from_rgba_unmultiplied(92, 214, 141, 28),
-            warning: Color32::from_rgb(255, 196, 77),
-            warning_soft: Color32::from_rgba_unmultiplied(255, 196, 77, 28),
-            danger: Color32::from_rgb(255, 118, 134),
-            danger_soft: Color32::from_rgba_unmultiplied(255, 118, 134, 30),
-            purple: Color32::from_rgb(188, 148, 255),
-            purple_soft: Color32::from_rgba_unmultiplied(188, 148, 255, 28),
-            teal: Color32::from_rgb(78, 212, 198),
-            gold: Color32::from_rgb(255, 214, 102),
-            syn_keyword: Color32::from_rgb(112, 184, 255),
-            syn_function: Color32::from_rgb(220, 205, 130),
-            syn_string: Color32::from_rgb(152, 224, 142),
-            syn_number: Color32::from_rgb(255, 176, 120),
-            syn_comment: Color32::from_rgb(110, 122, 140),
-            syn_ident: Color32::from_rgb(232, 236, 244),
-            syn_operator: Color32::from_rgb(176, 150, 255),
+            canvas_bg: Color32::from_rgb(13, 17, 23),
+            chrome_bg: Color32::from_rgb(20, 25, 35),
+            sidebar_bg: Color32::from_rgb(24, 30, 43),
+            editor_bg: Color32::from_rgb(15, 21, 32),
+            card_bg: Color32::from_rgb(31, 39, 54),
+            card_hover_bg: Color32::from_rgb(40, 50, 68),
+            card_border: Color32::from_rgb(56, 70, 92),
+            card_border_strong: Color32::from_rgb(78, 96, 122),
+            grid_line: Color32::from_rgb(44, 55, 74),
+            subtle_bg: Color32::from_rgb(22, 28, 40),
+            text_primary: Color32::from_rgb(241, 245, 249),
+            text_secondary: Color32::from_rgb(203, 213, 225),
+            text_muted: Color32::from_rgb(148, 163, 184),
+            accent: Color32::from_rgb(56, 189, 248),
+            accent_solid: Color32::from_rgb(2, 132, 199),
+            accent_text: Color32::WHITE,
+            accent_soft: Color32::from_rgba_unmultiplied(56, 189, 248, 34),
+            success: Color32::from_rgb(52, 211, 153),
+            success_soft: Color32::from_rgba_unmultiplied(52, 211, 153, 30),
+            warning: Color32::from_rgb(251, 191, 36),
+            warning_soft: Color32::from_rgba_unmultiplied(251, 191, 36, 30),
+            danger: Color32::from_rgb(248, 113, 113),
+            danger_soft: Color32::from_rgba_unmultiplied(248, 113, 113, 32),
+            purple: Color32::from_rgb(167, 139, 250),
+            purple_soft: Color32::from_rgba_unmultiplied(167, 139, 250, 32),
+            teal: Color32::from_rgb(45, 212, 191),
+            gold: Color32::from_rgb(251, 191, 36),
+            syn_keyword: Color32::from_rgb(56, 189, 248),
+            syn_function: Color32::from_rgb(250, 204, 21),
+            syn_string: Color32::from_rgb(110, 231, 183),
+            syn_number: Color32::from_rgb(251, 146, 60),
+            syn_comment: Color32::from_rgb(115, 132, 156),
+            syn_ident: Color32::from_rgb(241, 245, 249),
+            syn_operator: Color32::from_rgb(192, 132, 252),
         }
     }
 
     pub fn light() -> Self {
         Self {
-            canvas_bg: Color32::from_rgb(244, 246, 250),
-            sidebar_bg: Color32::from_rgb(237, 240, 246),
+            canvas_bg: Color32::from_rgb(235, 240, 246),
+            chrome_bg: Color32::from_rgb(226, 232, 240),
+            sidebar_bg: Color32::from_rgb(244, 247, 251),
             editor_bg: Color32::from_rgb(255, 255, 255),
             card_bg: Color32::from_rgb(255, 255, 255),
-            card_hover_bg: Color32::from_rgb(245, 248, 254),
-            card_border: Color32::from_rgb(218, 224, 234),
-            subtle_bg: Color32::from_rgb(241, 244, 249),
-            text_primary: Color32::from_rgb(22, 26, 34),
-            text_secondary: Color32::from_rgb(76, 84, 99),
-            text_muted: Color32::from_rgb(122, 131, 148),
-            accent: Color32::from_rgb(0, 103, 192),
+            card_hover_bg: Color32::from_rgb(241, 245, 249),
+            card_border: Color32::from_rgb(196, 206, 220),
+            card_border_strong: Color32::from_rgb(148, 163, 184),
+            grid_line: Color32::from_rgb(221, 228, 236),
+            subtle_bg: Color32::from_rgb(241, 245, 249),
+            text_primary: Color32::from_rgb(15, 23, 42),
+            text_secondary: Color32::from_rgb(51, 65, 85),
+            text_muted: Color32::from_rgb(100, 116, 139),
+            accent: Color32::from_rgb(2, 132, 199),
+            accent_solid: Color32::from_rgb(3, 105, 161),
             accent_text: Color32::WHITE,
-            accent_soft: Color32::from_rgba_unmultiplied(0, 103, 192, 24),
-            success: Color32::from_rgb(16, 130, 68),
-            success_soft: Color32::from_rgba_unmultiplied(16, 130, 68, 22),
-            warning: Color32::from_rgb(178, 104, 0),
-            warning_soft: Color32::from_rgba_unmultiplied(178, 104, 0, 22),
-            danger: Color32::from_rgb(198, 40, 40),
-            danger_soft: Color32::from_rgba_unmultiplied(198, 40, 40, 22),
-            purple: Color32::from_rgb(112, 68, 192),
-            purple_soft: Color32::from_rgba_unmultiplied(112, 68, 192, 22),
-            teal: Color32::from_rgb(0, 132, 122),
-            gold: Color32::from_rgb(176, 124, 0),
-            syn_keyword: Color32::from_rgb(0, 92, 197),
-            syn_function: Color32::from_rgb(121, 74, 184),
-            syn_string: Color32::from_rgb(22, 128, 56),
-            syn_number: Color32::from_rgb(186, 84, 0),
-            syn_comment: Color32::from_rgb(126, 136, 150),
-            syn_ident: Color32::from_rgb(26, 31, 41),
-            syn_operator: Color32::from_rgb(154, 48, 126),
+            accent_soft: Color32::from_rgba_unmultiplied(2, 132, 199, 26),
+            success: Color32::from_rgb(5, 150, 105),
+            success_soft: Color32::from_rgba_unmultiplied(5, 150, 105, 24),
+            warning: Color32::from_rgb(180, 83, 9),
+            warning_soft: Color32::from_rgba_unmultiplied(180, 83, 9, 24),
+            danger: Color32::from_rgb(220, 38, 38),
+            danger_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 22),
+            purple: Color32::from_rgb(124, 58, 237),
+            purple_soft: Color32::from_rgba_unmultiplied(124, 58, 237, 22),
+            teal: Color32::from_rgb(13, 148, 136),
+            gold: Color32::from_rgb(180, 83, 9),
+            syn_keyword: Color32::from_rgb(3, 105, 161),
+            syn_function: Color32::from_rgb(124, 58, 237),
+            syn_string: Color32::from_rgb(5, 150, 105),
+            syn_number: Color32::from_rgb(194, 65, 12),
+            syn_comment: Color32::from_rgb(120, 134, 152),
+            syn_ident: Color32::from_rgb(15, 23, 42),
+            syn_operator: Color32::from_rgb(147, 51, 234),
         }
     }
 
@@ -203,11 +216,11 @@ pub fn apply_studio_theme(ctx: &Context, dark_mode: bool) -> StudioPalette {
     visuals.extreme_bg_color = p.editor_bg;
     visuals.override_text_color = Some(p.text_primary);
     visuals.selection.bg_fill = p.accent_soft;
-    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.selection.stroke = Stroke::new(1.2_f32, p.accent);
     visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.window_stroke = Stroke::new(1.0_f32, p.card_border);
+    visuals.window_stroke = Stroke::new(1.5_f32, p.card_border_strong);
 
-    let r = CornerRadius::same(6);
+    let r = CornerRadius::same(7);
     visuals.widgets.noninteractive.bg_fill = p.card_bg;
     visuals.widgets.noninteractive.weak_bg_fill = p.subtle_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.card_border);
@@ -215,22 +228,22 @@ pub fn apply_studio_theme(ctx: &Context, dark_mode: bool) -> StudioPalette {
 
     visuals.widgets.inactive.bg_fill = p.card_bg;
     visuals.widgets.inactive.weak_bg_fill = p.card_bg;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.card_border);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.2_f32, p.card_border);
     visuals.widgets.inactive.corner_radius = r;
 
     visuals.widgets.hovered.bg_fill = p.card_hover_bg;
     visuals.widgets.hovered.weak_bg_fill = p.card_hover_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, p.accent);
     visuals.widgets.hovered.corner_radius = r;
 
     visuals.widgets.active.bg_fill = p.accent_soft;
     visuals.widgets.active.weak_bg_fill = p.accent_soft;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, p.accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.accent);
     visuals.widgets.active.corner_radius = r;
 
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
+    style.spacing.item_spacing = egui::vec2(7.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 26.0;
     style.text_styles.insert(
@@ -257,38 +270,52 @@ pub fn apply_studio_theme(ctx: &Context, dark_mode: bool) -> StudioPalette {
     p
 }
 
+/// Elevated crisp bordered tile container (1.5px stroke, clear separation from canvas).
 pub fn card_frame(p: &StudioPalette) -> egui::Frame {
     egui::Frame::NONE
         .fill(p.card_bg)
-        .stroke(Stroke::new(1.0_f32, p.card_border))
-        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.5_f32, p.card_border_strong))
+        .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::same(12))
+}
+
+/// Secondary subtle bordered tile container.
+pub fn tile_frame(p: &StudioPalette, accent_border: Option<Color32>) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(p.card_bg)
+        .stroke(Stroke::new(
+            if accent_border.is_some() { 1.6_f32 } else { 1.2_f32 },
+            accent_border.unwrap_or(p.card_border),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
 }
 
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     egui::Frame::NONE
         .fill(bg)
-        .corner_radius(CornerRadius::same(9))
+        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).strong().color(fg));
+            ui.label(egui::RichText::new(text).size(10.5).strong().color(fg));
         });
 }
 
 pub fn accent_button(ui: &mut egui::Ui, p: &StudioPalette, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(egui::RichText::new(label).strong().color(p.accent_text))
-            .fill(p.accent)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(6)),
+            .fill(p.accent_solid)
+            .stroke(Stroke::new(1.0_f32, p.accent))
+            .corner_radius(CornerRadius::same(7)),
     )
 }
 
 pub fn danger_button(ui: &mut egui::Ui, p: &StudioPalette, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(egui::RichText::new(label).color(p.danger))
+        egui::Button::new(egui::RichText::new(label).strong().color(p.danger))
             .fill(p.danger_soft)
-            .stroke(Stroke::new(1.0_f32, p.danger.gamma_multiply(0.5)))
-            .corner_radius(CornerRadius::same(6)),
+            .stroke(Stroke::new(1.2_f32, p.danger.gamma_multiply(0.6)))
+            .corner_radius(CornerRadius::same(7)),
     )
 }
