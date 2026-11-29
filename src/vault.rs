@@ -11,7 +11,7 @@
 use base64::Engine;
 
 const DPAPI_PREFIX: &str = "enc:dpapi:";
-const ENTROPY_BYTES: &[u8] = b"DataForge-Studio-Vault-v1";
+const ENTROPY_BYTES: &[u8] = b"DataAnvil-Studio-Vault-v1";
 
 pub fn is_encrypted_secret(value: &str) -> bool {
     value.starts_with(DPAPI_PREFIX)

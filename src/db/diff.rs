@@ -76,7 +76,7 @@ pub fn compare_schemas(
     };
 
     let mut sql_lines = vec![
-        format!("-- DataForge Schema Migration: {} -> {}", source_label, target_label),
+        format!("-- DataAnvil Schema Migration: {} -> {}", source_label, target_label),
         format!("-- Target Dialect: {}", target_engine.label()),
         String::new(),
     ];
@@ -466,7 +466,7 @@ pub fn compare_table_data(
     let mut only_dst = 0usize;
     let mut modified = 0usize;
     let mut sync_lines = vec![
-        format!("-- DataForge Data Sync SQL for `{}` (key: `{}`)", table_name, key_col_name),
+        format!("-- DataAnvil Data Sync SQL for `{}` (key: `{}`)", table_name, key_col_name),
         String::new(),
     ];
 

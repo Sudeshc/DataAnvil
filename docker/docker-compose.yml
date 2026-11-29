@@ -1,17 +1,17 @@
 # Copyright (c) 2026 Sudesh
 # SPDX-License-Identifier: MIT
 #
-# Local real database test stack for DataForge:
-#   - PostgreSQL 16 : 127.0.0.1:5439  (db: dataforge_demo, user: forge, pass: ForgePass123!)
-#   - MySQL 8.4     : 127.0.0.1:3309  (db: dataforge_demo, user: forge, pass: ForgePass123!)
-#   - SQL Server 22 : 127.0.0.1:1439  (db: dataforge_demo, user: sa,    pass: ForgePass123!)
+# Local real database test stack for DataAnvil:
+#   - PostgreSQL 16 : 127.0.0.1:5439  (db: dataanvil_demo, user: forge, pass: ForgePass123!)
+#   - MySQL 8.4     : 127.0.0.1:3309  (db: dataanvil_demo, user: forge, pass: ForgePass123!)
+#   - SQL Server 22 : 127.0.0.1:1439  (db: dataanvil_demo, user: sa,    pass: ForgePass123!)
 
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: dataforge-postgres
+    container_name: dataanvil-postgres
     environment:
-      POSTGRES_DB: dataforge_demo
+      POSTGRES_DB: dataanvil_demo
       POSTGRES_USER: forge
       POSTGRES_PASSWORD: ForgePass123!
     ports:
@@ -19,17 +19,17 @@ services:
     volumes:
       - ./init-postgres.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U forge -d dataforge_demo"]
+      test: ["CMD-SHELL", "pg_isready -U forge -d dataanvil_demo"]
       interval: 3s
       timeout: 3s
       retries: 20
 
   mysql:
     image: mysql:8.4
-    container_name: dataforge-mysql
+    container_name: dataanvil-mysql
     environment:
       MYSQL_ROOT_PASSWORD: ForgePass123!
-      MYSQL_DATABASE: dataforge_demo
+      MYSQL_DATABASE: dataanvil_demo
       MYSQL_USER: forge
       MYSQL_PASSWORD: ForgePass123!
     ports:
@@ -44,7 +44,7 @@ services:
 
   mssql:
     image: mcr.microsoft.com/mssql/server:2022-latest
-    container_name: dataforge-mssql
+    container_name: dataanvil-mssql
     environment:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: ForgePass123!
@@ -59,11 +59,11 @@ services:
 
   mongodb:
     image: mongo:7
-    container_name: dataforge-mongo
+    container_name: dataanvil-mongo
     environment:
       MONGO_INITDB_ROOT_USERNAME: forge
       MONGO_INITDB_ROOT_PASSWORD: ForgePass123!
-      MONGO_INITDB_DATABASE: dataforge_demo
+      MONGO_INITDB_DATABASE: dataanvil_demo
     ports:
       - "127.0.0.1:27019:27017"
     volumes:

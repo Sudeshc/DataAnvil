@@ -1,12 +1,12 @@
 [package]
-name = "data_forge"
+name = "data_anvil"
 version = "0.1.0"
 edition = "2021"
 authors = ["Sudesh"]
 license = "MIT"
-repository = "https://github.com/Sudeshc/DataForge"
-description = "Modern, ultra-fast universal database GUI client in Rust for SQLite, PostgreSQL, MySQL/MariaDB, and SQL Server with visual ER diagrams, instant charts, data profiling, and pro connection management"
-keywords = ["database", "sql", "gui", "sqlite", "postgres", "mysql", "mssql", "dbeaver"]
+repository = "https://github.com/Sudeshc/DataAnvil"
+description = "Blazing-fast native universal database studio in Rust supporting 36 SQL, NoSQL, analytical, and cloud engines with ER diagrams, Schema/Data Diff, Visual Table Designer, Live Server Monitor, Backup/Restore, Mock Data Generator, and Windows DPAPI Vault"
+keywords = ["database", "sql", "nosql", "gui", "postgres", "mysql", "mongodb", "dbeaver"]
 categories = ["database", "gui"]
 
 [dependencies]

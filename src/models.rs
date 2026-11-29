@@ -464,7 +464,7 @@ impl ConnectionProfile {
                 EngineKind::Oracle => "FREEPDB1".to_string(),
                 EngineKind::Trino => "memory/default".to_string(),
                 EngineKind::Neo4j => "neo4j".to_string(),
-                EngineKind::MongoDb | EngineKind::DocumentDb => "dataforge_demo".to_string(),
+                EngineKind::MongoDb | EngineKind::DocumentDb => "dataanvil_demo".to_string(),
                 EngineKind::Redis => "0".to_string(),
                 EngineKind::DynamoDb => "us-east-1".to_string(),
                 _ => String::new(),
@@ -854,7 +854,7 @@ pub struct DataTransferSpec {
     pub row_limit_per_table: usize, // 0 = all rows
 }
 
-/// Reusable saved Data Transfer job template persisted in `%APPDATA%\DataForge\transfer_jobs.json`.
+/// Reusable saved Data Transfer job template persisted in `%APPDATA%\DataAnvil\transfer_jobs.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTransferJob {
     pub id: String,

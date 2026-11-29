@@ -18,7 +18,7 @@ mod sql_editor;
 mod theme;
 mod vault;
 
-use app::DataForgeApp;
+use app::DataAnvilApp;
 use egui::{IconData, ViewportBuilder};
 
 fn build_app_icon() -> IconData {
@@ -64,7 +64,7 @@ fn build_app_icon() -> IconData {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("DataForge — Universal Database Studio")
+            .with_title("DataAnvil — Universal Database Studio")
             .with_inner_size([1400.0, 860.0])
             .with_min_inner_size([1024.0, 660.0])
             .with_icon(build_app_icon()),
@@ -72,8 +72,8 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "DataForge",
+        "DataAnvil",
         options,
-        Box::new(|cc| Ok(Box::new(DataForgeApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(DataAnvilApp::new(cc)))),
     )
 }

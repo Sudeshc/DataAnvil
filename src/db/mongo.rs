@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn roundtrips_bson_documents_and_parses_mongo_shell() {
         let doc = serde_json::json!({
-            "name": "DataForge",
+            "name": "DataAnvil",
             "version": 2,
             "rating": 4.95,
             "active": true,
@@ -977,7 +977,7 @@ mod tests {
         let encoded = encode_bson_document(&doc).expect("encode bson");
         let (decoded, len) = decode_bson_document(&encoded).expect("decode bson");
         assert_eq!(len, encoded.len());
-        assert_eq!(decoded["name"], "DataForge");
+        assert_eq!(decoded["name"], "DataAnvil");
         assert_eq!(decoded["tags"][1], "mongodb");
         assert_eq!(decoded["meta"]["author"], "Sudesh");
 

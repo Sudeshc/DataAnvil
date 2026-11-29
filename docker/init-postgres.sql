@@ -48,15 +48,15 @@ INSERT INTO departments (name, budget, active) VALUES
     ('Cloud Security', 980000.00, TRUE);
 
 INSERT INTO employees (department_id, full_name, email, role_title, salary, hired_on, metadata) VALUES
-    (1, 'Aarav Patel', 'aarav@dataforge.dev', 'Principal Rust Engineer', 195000.00, '2023-03-15', '{"level":"L6","remote":true,"skills":["rust","postgres"]}'),
-    (1, 'Maya Lin', 'maya@dataforge.dev', 'Staff Systems Engineer', 182000.00, '2023-07-01', '{"level":"L6","remote":false,"skills":["tokio","tls"]}'),
-    (2, 'Liam O''Connor', 'liam@dataforge.dev', 'Lead Data Architect', 176000.00, '2024-01-10', '{"level":"L5","remote":true,"skills":["sql","analytics"]}'),
-    (2, 'Sofia Rossi', 'sofia@dataforge.dev', 'Analytics Engineer', 148000.00, '2024-06-18', '{"level":"L4","remote":true}'),
-    (3, 'Elena Novak', 'elena@dataforge.dev', 'Design Systems Lead', 162000.00, '2023-11-05', '{"level":"L5","tools":["figma","fluent"]}'),
-    (4, 'Priya Nair', 'priya@dataforge.dev', 'Security Architect', 188000.00, '2024-02-20', '{"level":"L6","certifications":["CISSP"]}');
+    (1, 'Aarav Patel', 'aarav@dataanvil.dev', 'Principal Rust Engineer', 195000.00, '2023-03-15', '{"level":"L6","remote":true,"skills":["rust","postgres"]}'),
+    (1, 'Maya Lin', 'maya@dataanvil.dev', 'Staff Systems Engineer', 182000.00, '2023-07-01', '{"level":"L6","remote":false,"skills":["tokio","tls"]}'),
+    (2, 'Liam O''Connor', 'liam@dataanvil.dev', 'Lead Data Architect', 176000.00, '2024-01-10', '{"level":"L5","remote":true,"skills":["sql","analytics"]}'),
+    (2, 'Sofia Rossi', 'sofia@dataanvil.dev', 'Analytics Engineer', 148000.00, '2024-06-18', '{"level":"L4","remote":true}'),
+    (3, 'Elena Novak', 'elena@dataanvil.dev', 'Design Systems Lead', 162000.00, '2023-11-05', '{"level":"L5","tools":["figma","fluent"]}'),
+    (4, 'Priya Nair', 'priya@dataanvil.dev', 'Security Architect', 188000.00, '2024-02-20', '{"level":"L6","certifications":["CISSP"]}');
 
 INSERT INTO projects (department_id, lead_employee_id, project_name, status, allocated_budget) VALUES
-    (1, 1, 'DataForge Core Engine', 'Active', 420000.00),
+    (1, 1, 'DataAnvil Core Engine', 'Active', 420000.00),
     (1, 2, 'Zero-Copy Grid Renderer', 'Active', 290000.00),
     (2, 3, 'Auto-Charting & Profiler', 'Active', 310000.00),
     (3, 5, 'Fluent Studio Redesign', 'Completed', 185000.00),

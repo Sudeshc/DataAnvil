@@ -613,7 +613,7 @@ impl WorkspaceTab {
     }
 }
 
-pub struct DataForgeApp {
+pub struct DataAnvilApp {
     cmd_tx: Sender<DbCommand>,
     evt_rx: Receiver<DbEvent>,
 
@@ -757,7 +757,7 @@ pub struct DataForgeApp {
     pwd_change_target: Option<(String, String, String)>,
 }
 
-impl DataForgeApp {
+impl DataAnvilApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_studio_fonts(&cc.egui_ctx);
         let dark_mode = cc
@@ -798,7 +798,7 @@ impl DataForgeApp {
             .map(|p| p.id.clone())
             .unwrap_or_default();
 
-        let starter_sql = "-- DataForge Studio — Press Ctrl+Enter to run, Ctrl+K to jump to any table or index\nSELECT category, orders_count, units_sold, net_revenue\nFROM v_category_revenue\nORDER BY net_revenue DESC;";
+        let starter_sql = "-- DataAnvil Studio — Press Ctrl+Enter to run, Ctrl+K to jump to any table or index\nSELECT category, orders_count, units_sold, net_revenue\nFROM v_category_revenue\nORDER BY net_revenue DESC;";
 
         let editing_profile = profiles
             .first()
@@ -1779,12 +1779,12 @@ impl DataForgeApp {
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "DF",
+                        "DA",
                         egui::FontId::proportional(10.0),
                         Color32::WHITE,
                     );
                     ui.label(
-                        RichText::new("DataForge")
+                        RichText::new("DataAnvil")
                             .size(13.0)
                             .strong()
                             .color(p.text_primary),
@@ -3225,7 +3225,7 @@ impl DataForgeApp {
                         }
                         if ui.button("Export Connections JSON...").clicked() {
                             if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name("dataforge-connections.json")
+                                .set_file_name("DataAnvil-connections.json")
                                 .add_filter("JSON", &["json"])
                                 .save_file()
                             {
@@ -6470,7 +6470,7 @@ impl DataForgeApp {
                                         ui.add_space(4.0);
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.uri_input)
-                                                .hint_text("postgres://forge:ForgePass123!@127.0.0.1:5439/dataforge_demo")
+                                                .hint_text("postgres://forge:ForgePass123!@127.0.0.1:5439/dataanvil_demo")
                                                 .desired_width(ui.available_width()),
                                         );
                                         ui.add_space(8.0);
@@ -7704,7 +7704,7 @@ impl DataForgeApp {
                                         "sql"
                                     };
                                     if let Some(path) = rfd::FileDialog::new()
-                                        .set_file_name(format!("dataforge_backup.{}", ext))
+                                        .set_file_name(format!("dataanvil_backup.{}", ext))
                                         .add_filter(ext.to_uppercase(), &[ext])
                                         .save_file()
                                     {
@@ -9925,7 +9925,7 @@ impl DataForgeApp {
     }
 }
 
-impl eframe::App for DataForgeApp {
+impl eframe::App for DataAnvilApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.process_db_events();
 

@@ -429,7 +429,7 @@ pub fn generate_mock_rows(
                     CellValue::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string())
                 }
                 MockGeneratorKind::JsonObject => CellValue::Text(format!(
-                    "{{\"source\":\"dataforge\",\"score\":{},\"verified\":{}}}",
+                    "{{\"source\":\"DataAnvil\",\"score\":{},\"verified\":{}}}",
                     rng.range_i64(50, 100),
                     rng.next_u64().is_multiple_of(2)
                 )),

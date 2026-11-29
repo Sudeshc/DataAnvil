@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 //
-// Seeded MongoDB 7 demo collections for DataForge (rich nested JSON documents + indexes).
+// Seeded MongoDB 7 demo collections for DataAnvil (rich nested JSON documents + indexes).
 
-db = db.getSiblingDB("dataforge_demo");
+db = db.getSiblingDB("dataanvil_demo");
 
 db.customers.insertMany([
   {
@@ -47,8 +47,8 @@ db.orders.insertMany([
     status: "delivered",
     total_usd: 1299.00,
     items: [
-      { sku: "DF-PRO-1Y", name: "DataForge Pro Seat", qty: 3, price: 299.00 },
-      { sku: "DF-SUP-24", name: "Priority Support", qty: 1, price: 402.00 }
+      { sku: "DA-PRO-1Y", name: "DataAnvil Pro Seat", qty: 3, price: 299.00 },
+      { sku: "DA-SUP-24", name: "Priority Support", qty: 1, price: 402.00 }
     ],
     shipping: { carrier: "FedEx", priority: "Express" }
   },
@@ -58,7 +58,7 @@ db.orders.insertMany([
     status: "processing",
     total_usd: 598.00,
     items: [
-      { sku: "DF-PRO-1Y", name: "DataForge Pro Seat", qty: 2, price: 299.00 }
+      { sku: "DA-PRO-1Y", name: "DataAnvil Pro Seat", qty: 2, price: 299.00 }
     ],
     shipping: { carrier: "UPS", priority: "Standard" }
   },
@@ -68,7 +68,7 @@ db.orders.insertMany([
     status: "delivered",
     total_usd: 3490.00,
     items: [
-      { sku: "DF-ENT-SITE", name: "DataForge Enterprise Cluster", qty: 1, price: 3490.00 }
+      { sku: "DA-ENT-SITE", name: "DataAnvil Enterprise Cluster", qty: 1, price: 3490.00 }
     ],
     shipping: { carrier: "Digital", priority: "Instant" }
   }

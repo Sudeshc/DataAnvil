@@ -335,14 +335,14 @@ mod tests {
             password: "StrongPass123!".into(),
             preset: UserPrivilegePreset::ReadOnly,
         };
-        let pg = build_user_manage_sql(EngineKind::Postgres, "dataforge_demo", &op).expect("pg");
+        let pg = build_user_manage_sql(EngineKind::Postgres, "dataanvil_demo", &op).expect("pg");
         assert!(pg[0].contains("CREATE ROLE \"analyst_ro\" LOGIN PASSWORD"));
         assert!(pg.iter().any(|s| s.contains("GRANT SELECT ON ALL TABLES")));
 
-        let my = build_user_manage_sql(EngineKind::MySql, "dataforge_demo", &op).expect("mysql");
+        let my = build_user_manage_sql(EngineKind::MySql, "dataanvil_demo", &op).expect("mysql");
         assert!(my[0].contains("CREATE USER IF NOT EXISTS 'analyst_ro'@'%'"));
 
-        let ms = build_user_manage_sql(EngineKind::MsSql, "dataforge_demo", &op).expect("mssql");
+        let ms = build_user_manage_sql(EngineKind::MsSql, "dataanvil_demo", &op).expect("mssql");
         assert!(ms[0].contains("CREATE LOGIN [analyst_ro]"));
         assert!(ms.iter().any(|s| s.contains("db_datareader")));
     }

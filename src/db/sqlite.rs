@@ -468,7 +468,7 @@ INSERT INTO products (category_id, sku, product_name, unit_price, stock_qty, act
     (3, 'KB-LOW-65', 'AeroType Low-Profile 65%', 149.00, 64, 1, '{"switches":"Linear","battery_hr":120}'),
     (4, 'AUD-ANC-01', 'StudioWave ANC Headphones', 329.00, 51, 1, '{"anc":true,"codecs":["LDAC","aptX"],"weight_g":255}'),
     (4, 'AUD-MIC-02', 'PodCast Pro USB-C Mic', 159.00, 38, 1, '{"pattern":"Cardioid","sample_rate":"96kHz"}'),
-    (5, 'SW-CLD-YR', 'DataForge Team Annual Seat', 240.00, 999, 1, '{"seats":1,"sso":true,"audit_log":true}'),
+    (5, 'SW-CLD-YR', 'DataAnvil Team Annual Seat', 240.00, 999, 1, '{"seats":1,"sso":true,"audit_log":true}'),
     (6, 'ACC-DOCK-TB4', 'Thunderbolt 4 Pro Dock', 279.00, 45, 1, '{"ports":14,"power_w":100}');
 
 INSERT INTO orders (customer_id, order_date, status, payment_method, total_amount) VALUES
@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn creates_and_introspects_sample_sqlite_database() {
-        let tmp = std::env::temp_dir().join("dataforge_unit_test_sample.sqlite");
+        let tmp = std::env::temp_dir().join("DataAnvil_unit_test_sample.sqlite");
         create_sample_database(&tmp).expect("create sample db");
         let conn = open_sqlite(&tmp.to_string_lossy()).expect("open sample db");
         let graph = introspect_sqlite(&conn, "sample").expect("introspect");

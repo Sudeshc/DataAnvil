@@ -1,4 +1,4 @@
-# DataForge
+# DataAnvil
 
 A blazing-fast, native **Universal Database GUI Studio** built in **Rust** (`egui` / `eframe`) for Windows 11 — designed as a lightweight, visually enhanced alternative to DBeaver with zero JVM overhead.
 
@@ -50,7 +50,7 @@ A blazing-fast, native **Universal Database GUI Studio** built in **Rust** (`egu
 Spin up real seeded **PostgreSQL 16** (`:5439`), **MySQL 8.4** (`:3309`), and **SQL Server 2022** (`:1439`) containers to test all 4 engines end-to-end:
 
 ```powershell
-cd DataForge\docker
+cd DataAnvil\docker
 docker compose up -d --wait
 
 # Run live Rust driver integration tests against all 3 Docker databases
@@ -71,7 +71,7 @@ cargo test live_docker_all_three_engines -- --ignored --nocapture
 ## Building & Running
 
 ```powershell
-cd DataForge
+cd DataAnvil
 
 # Run tests
 cargo test
@@ -83,7 +83,7 @@ cargo run
 cargo build --release
 ```
 
-The standalone executable is generated at `target\release\data_forge.exe`.
+The standalone executable is generated at `target\release\data_anvil.exe`.
 
 ## License & Copyright
 

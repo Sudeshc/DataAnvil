@@ -486,8 +486,8 @@ mod tests {
             "*3\r\n$3\r\nSET\r\n$6\r\nuser:1\r\n$6\r\nSudesh\r\n"
         );
 
-        let mut wire = Cursor::new(b"*2\r\n$4\r\nname\r\n$9\r\nDataForge\r\n");
+        let mut wire = Cursor::new(b"*2\r\n$4\r\nname\r\n$9\r\nDataAnvil\r\n");
         let parsed = read_resp_value(&mut wire).expect("resp array");
-        assert_eq!(parsed.as_text(), "name, DataForge");
+        assert_eq!(parsed.as_text(), "name, DataAnvil");
     }
 }

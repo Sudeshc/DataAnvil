@@ -85,7 +85,7 @@ impl ExtraEngineClient {
             EngineKind::Oracle => {
                 if client.port == 1521 {
                     client.tcp_probe("Oracle TNS")?;
-                    return Err("Oracle TCP port 1521 is reachable! For native zero-client SQL execution in DataForge, connect via Oracle ORDS REST-Enabled SQL (HTTPS port 443 / 8443 / 8080) or enable ORDS on your Oracle instance.".into());
+                    return Err("Oracle TCP port 1521 is reachable! For native zero-client SQL execution in DataAnvil, connect via Oracle ORDS REST-Enabled SQL (HTTPS port 443 / 8443 / 8080) or enable ORDS on your Oracle instance.".into());
                 } else {
                     let _ = client.run_oracle_ords_query("SELECT 1 FROM DUAL")?;
                 }
@@ -164,7 +164,7 @@ impl ExtraEngineClient {
         };
 
         let mut req = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nUser-Agent: DataForge/0.1\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nUser-Agent: DataAnvil/0.1\r\n",
             method, path, host_hdr
         );
         for (k, v) in extra_headers {
@@ -248,7 +248,7 @@ impl ExtraEngineClient {
         };
 
         let mut req = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nUser-Agent: DataForge/0.1\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nUser-Agent: DataAnvil/0.1\r\n",
             method, path, host_hdr
         );
         for (k, v) in extra_headers {
@@ -315,7 +315,7 @@ impl ExtraEngineClient {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let out = cmd.output().map_err(|_| {
-            "DuckDB CLI (`duckdb`) was not found in PATH. Install via `winget install DuckDB.cli` to query local `.duckdb` files directly in DataForge.".to_string()
+            "DuckDB CLI (`duckdb`) was not found in PATH. Install via `winget install DuckDB.cli` to query local `.duckdb` files directly in DataAnvil.".to_string()
         })?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         if !out.status.success() {

@@ -17,15 +17,15 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Returns the persistent DataForge config directory (`%APPDATA%\DataForge` on Windows).
+/// Returns the persistent DataAnvil config directory (`%APPDATA%\DataAnvil` on Windows).
 pub fn config_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("DataForge");
+        let dir = PathBuf::from(appdata).join("DataAnvil");
         if std::fs::create_dir_all(&dir).is_ok() {
             return dir;
         }
     }
-    let fallback = std::env::temp_dir().join("DataForge");
+    let fallback = std::env::temp_dir().join("DataAnvil");
     let _ = std::fs::create_dir_all(&fallback);
     fallback
 }
@@ -43,7 +43,7 @@ pub fn transfer_jobs_file_path() -> PathBuf {
 }
 
 pub fn sample_db_path() -> PathBuf {
-    config_dir().join("dataforge_sample_ecommerce.sqlite")
+    config_dir().join("dataanvil_sample_ecommerce.sqlite")
 }
 
 /// Ready-to-use local Docker Compose profiles matching `docker/docker-compose.yml`.
@@ -54,7 +54,7 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     pg.environment = EnvironmentTag::Development;
     pg.host = "127.0.0.1".into();
     pg.port = 5439;
-    pg.database = "dataforge_demo".into();
+    pg.database = "dataanvil_demo".into();
     pg.username = "forge".into();
     pg.password = "ForgePass123!".into();
     pg.ssl_mode = SslMode::Prefer;
@@ -66,7 +66,7 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     my.environment = EnvironmentTag::Development;
     my.host = "127.0.0.1".into();
     my.port = 3309;
-    my.database = "dataforge_demo".into();
+    my.database = "dataanvil_demo".into();
     my.username = "forge".into();
     my.password = "ForgePass123!".into();
     my.ssl_mode = SslMode::Prefer;
@@ -78,7 +78,7 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     ms.environment = EnvironmentTag::Development;
     ms.host = "127.0.0.1".into();
     ms.port = 1439;
-    ms.database = "dataforge_demo".into();
+    ms.database = "dataanvil_demo".into();
     ms.username = "sa".into();
     ms.password = "ForgePass123!".into();
     ms.ssl_mode = SslMode::Prefer;
@@ -91,7 +91,7 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     mg.environment = EnvironmentTag::Development;
     mg.host = "127.0.0.1".into();
     mg.port = 27019;
-    mg.database = "dataforge_demo".into();
+    mg.database = "dataanvil_demo".into();
     mg.username = "forge".into();
     mg.password = "ForgePass123!".into();
     mg.ssl_mode = SslMode::Disable;

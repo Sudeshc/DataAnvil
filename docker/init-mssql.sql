@@ -1,10 +1,10 @@
 -- Copyright (c) 2026 Sudesh
 -- SPDX-License-Identifier: MIT
 
-IF DB_ID('dataforge_demo') IS NULL
-    CREATE DATABASE dataforge_demo;
+IF DB_ID('dataanvil_demo') IS NULL
+    CREATE DATABASE dataanvil_demo;
 GO
-USE dataforge_demo;
+USE dataanvil_demo;
 GO
 
 IF OBJECT_ID('dbo.v_region_sales', 'V') IS NOT NULL DROP VIEW dbo.v_region_sales;

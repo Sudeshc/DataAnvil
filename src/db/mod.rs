@@ -1206,7 +1206,7 @@ async fn execute_backup(
     // SQL Script Dump (.sql)
     let mut dump = String::new();
     dump.push_str(&format!(
-        "-- DataForge SQL Backup\n-- Source: {} ({})\n-- Generated: {}\n\n",
+        "-- DataAnvil SQL Backup\n-- Source: {} ({})\n-- Generated: {}\n\n",
         sess.profile.name,
         eng.label(),
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
@@ -2535,7 +2535,7 @@ mod tests {
                 source_conn_id: pg_prof.id.clone(),
                 target_conn_id: my_prof.id.clone(),
                 tables: vec![("public".into(), "departments".into())],
-                target_schema: "dataforge_demo".into(),
+                target_schema: "dataanvil_demo".into(),
                 target_prefix: "pg_".into(),
                 target_suffix: "_copy".into(),
                 create_if_missing: true,
@@ -2553,7 +2553,7 @@ mod tests {
             let my_sess = sessions.get_mut(&my_prof.id).unwrap();
             execute_table_maintenance(
                 my_sess,
-                "dataforge_demo",
+                "dataanvil_demo",
                 "pg_departments_copy",
                 TableMaintenanceOp::DropTable,
             )
@@ -2745,7 +2745,7 @@ mod tests {
             assert_eq!(mock_rep.rows_inserted, 5);
 
             // 4. Backup SQL dump -> Drop -> Restore -> Verify 5 rows restored!
-            let tmp_sql = std::env::temp_dir().join("dataforge_live_pro_backup.sql");
+            let tmp_sql = std::env::temp_dir().join("dataanvil_live_pro_backup.sql");
             let b_rep = execute_backup(
                 &mut sessions,
                 &BackupSpec {
@@ -2800,7 +2800,7 @@ mod tests {
             let _ = std::fs::remove_file(&tmp_sql);
 
             // 5. Exhaustive Mock Data Generator test across real tables on SQLite, Postgres, MySQL, MSSQL & MongoDB!
-            let tmp_sq = std::env::temp_dir().join("dataforge_mock_all_tables.sqlite");
+            let tmp_sq = std::env::temp_dir().join("dataanvil_mock_all_tables.sqlite");
             sqlite::create_sample_database(&tmp_sq).expect("create sample sqlite");
             let mut sq_prof = ConnectionProfile::new_default(EngineKind::Sqlite);
             sq_prof.id = "tmp_sq_mock".into();
@@ -2896,11 +2896,11 @@ mod tests {
             .await;
             if let ActiveBackend::Mongo(client) = &mut sessions.get_mut(&mg_prof.id).unwrap().backend {
                 let _ = client.run_command(
-                    "dataforge_demo",
+                    "dataanvil_demo",
                     serde_json::json!({ "delete": "customers", "deletes": [{ "q": { "email": { "$regex": "@example\\.io$" } }, "limit": 0 }] }),
                 );
                 let _ = client.run_command(
-                    "dataforge_demo",
+                    "dataanvil_demo",
                     serde_json::json!({ "delete": "orders", "deletes": [{ "q": { "order_no": { "$regex": "^ORD-[0-9]{5}-" } }, "limit": 0 }] }),
                 );
             }
