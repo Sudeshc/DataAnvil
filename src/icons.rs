@@ -224,17 +224,18 @@ pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/data_anvil_logo.png");
 pub fn ui_app_logo(ui: &mut Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let cache_id = Id::new("dataanvil_brand_logo_tex_v1");
-    let tex_opt: Option<TextureHandle> = ui.ctx().data_mut(|d| {
-        if let Some(existing) = d.get_temp::<TextureHandle>(cache_id) {
-            return Some(existing);
-        }
-        let img = decode_png_to_color_image(APP_LOGO_PNG)?;
-        let handle = ui
-            .ctx()
-            .load_texture("dataanvil_brand_logo", img, TextureOptions::LINEAR);
-        d.insert_temp(cache_id, handle.clone());
-        Some(handle)
-    });
+    let ctx = ui.ctx();
+    let tex_opt: Option<TextureHandle> =
+        if let Some(existing) = ctx.data(|d| d.get_temp::<TextureHandle>(cache_id)) {
+            Some(existing)
+        } else {
+            decode_png_to_color_image(APP_LOGO_PNG).map(|img| {
+                let handle =
+                    ctx.load_texture("dataanvil_brand_logo", img, TextureOptions::LINEAR);
+                ctx.data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+                handle
+            })
+        };
     if let Some(tex) = tex_opt {
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
