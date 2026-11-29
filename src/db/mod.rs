@@ -32,9 +32,49 @@ use crate::models::{
     TransferReport, TransferWriteMode, UserManageOp, UserPrivilegePreset,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+type CancelEntry = (Arc<AtomicBool>, Arc<tokio::sync::Notify>);
+
+/// Thread-safe cooperative cancellation hub shared between the UI thread and the DB worker.
+/// Calling `cancel(tab_id)` immediately wakes up the worker's `tokio::select!` branch and
+/// fires server-side cancellation (e.g. PostgreSQL `CancelToken`) when supported.
+#[derive(Clone, Default)]
+pub struct QueryCancelHub {
+    active: Arc<Mutex<HashMap<u64, CancelEntry>>>,
+}
+
+impl QueryCancelHub {
+    pub fn register(&self, tab_id: u64) -> (Arc<AtomicBool>, Arc<tokio::sync::Notify>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut map) = self.active.lock() {
+            map.insert(tab_id, (flag.clone(), notify.clone()));
+        }
+        (flag, notify)
+    }
+
+    pub fn cancel(&self, tab_id: u64) -> bool {
+        if let Ok(map) = self.active.lock() {
+            if let Some((flag, notify)) = map.get(&tab_id) {
+                flag.store(true, Ordering::SeqCst);
+                notify.notify_waiters();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn clear(&self, tab_id: u64) {
+        if let Ok(mut map) = self.active.lock() {
+            map.remove(&tab_id);
+        }
+    }
+}
 
 /// Commands sent from the UI thread to the multi-connection background database worker.
 #[derive(Debug)]
@@ -60,6 +100,7 @@ pub enum DbCommand {
         tab_id: u64,
         sql: String,
         allow_mutations: bool,
+        timeout_secs: Option<u64>,
     },
     ExplainQuery {
         conn_id: String,
@@ -119,6 +160,9 @@ pub enum DbCommand {
     },
     GenerateMockData {
         spec: MockGenSpec,
+    },
+    StartBrowserOAuth {
+        profile: ConnectionProfile,
     },
 }
 
@@ -197,6 +241,9 @@ pub enum DbEvent {
     },
     MockDataFinished {
         report: MockGenReport,
+    },
+    OAuthTokenReady {
+        result: Result<String, String>,
     },
 }
 
@@ -279,10 +326,15 @@ pub fn detect_source_table(sql: &str) -> (Option<String>, Option<String>) {
     }
 }
 
-/// Spawns the multi-connection database worker thread (supports 2-4+ simultaneous live DBs).
-pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEvent>) {
+/// Spawns the multi-connection database worker thread (supports 2-4+ simultaneous live DBs)
+/// along with a thread-safe `QueryCancelHub` for instant query cancellation.
+pub fn spawn_db_worker(
+    ctx: egui::Context,
+) -> (Sender<DbCommand>, Receiver<DbEvent>, QueryCancelHub) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<DbCommand>();
     let (evt_tx, evt_rx) = mpsc::channel::<DbEvent>();
+    let cancel_hub = QueryCancelHub::default();
+    let worker_cancel_hub = cancel_hub.clone();
 
     thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -296,11 +348,82 @@ pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEve
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 DbCommand::TestConnection { profile } => {
-                    let started = Instant::now();
-                    let res = rt.block_on(open_session(&profile));
-                    let latency_ms = started.elapsed().as_millis() as u64;
-                    match res {
+                    let mut steps: Vec<String> = Vec::new();
+                    let total_started = Instant::now();
+
+                    // Step 1: SSH Tunnel pre-check (if enabled)
+                    if profile.ssh_tunnel.enabled {
+                        let ssh_started = Instant::now();
+                        match open_ssh_tunnel(&profile) {
+                            Ok(tun) => {
+                                steps.push(format!(
+                                    "[PASS] SSH Tunnel: 127.0.0.1:{} -> {}:{} ({} ms)",
+                                    tun.local_port,
+                                    profile.host,
+                                    profile.port,
+                                    ssh_started.elapsed().as_millis()
+                                ));
+                                drop(tun);
+                            }
+                            Err(e) => {
+                                steps.push(format!("[FAIL] SSH Tunnel: {}", e));
+                                let _ = evt_tx.send(DbEvent::TestResult {
+                                    ok: false,
+                                    message: steps.join("\n"),
+                                });
+                                ctx.request_repaint();
+                                continue;
+                            }
+                        }
+                    } else {
+                        steps.push("[SKIP] SSH Tunnel: Direct connection".into());
+                    }
+
+                    // Step 2: TLS & Certificate pre-check
+                    if !profile.engine.is_file_based()
+                        && profile.ssl_mode != crate::models::SslMode::Disable
+                    {
+                        match auth::build_tls_connector(&profile) {
+                            Ok(_) => {
+                                let ca_tag = if profile.auth.ca_cert_path.trim().is_empty() {
+                                    "OS trust store"
+                                } else {
+                                    "Custom CA loaded"
+                                };
+                                let mtls_tag = if profile.auth.client_cert_path.trim().is_empty() {
+                                    ""
+                                } else {
+                                    " + mTLS client cert"
+                                };
+                                steps.push(format!(
+                                    "[PASS] TLS/Cert: {:?} ({}{})",
+                                    profile.ssl_mode, ca_tag, mtls_tag
+                                ));
+                            }
+                            Err(e) => {
+                                steps.push(format!("[FAIL] TLS/Cert: {}", e));
+                                let _ = evt_tx.send(DbEvent::TestResult {
+                                    ok: false,
+                                    message: steps.join("\n"),
+                                });
+                                ctx.request_repaint();
+                                continue;
+                            }
+                        }
+                    } else {
+                        steps.push("[SKIP] TLS/Cert: Disabled or local file".into());
+                    }
+
+                    // Step 3 & 4: Authentication + Server Handshake + Schema Introspection
+                    let auth_started = Instant::now();
+                    match rt.block_on(open_session(&profile)) {
                         Ok(mut sess) => {
+                            let auth_ms = auth_started.elapsed().as_millis() as u64;
+                            steps.push(format!(
+                                "[PASS] Auth & Handshake ({}): {} ms",
+                                profile.auth.mode.label(),
+                                auth_ms
+                            ));
                             let ver = rt
                                 .block_on(introspect_session(&mut sess))
                                 .map(|s| {
@@ -312,15 +435,25 @@ pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEve
                                     )
                                 })
                                 .unwrap_or_else(|_| "Connected".into());
+                            steps.push(format!(
+                                "[PASS] Server: {} · Total {} ms",
+                                ver,
+                                total_started.elapsed().as_millis()
+                            ));
                             let _ = evt_tx.send(DbEvent::TestResult {
                                 ok: true,
-                                message: format!("Connected in {} ms — {}", latency_ms, ver),
+                                message: steps.join("\n"),
                             });
                         }
                         Err(err) => {
+                            steps.push(format!(
+                                "[FAIL] Auth & Handshake ({}): {}",
+                                profile.auth.mode.label(),
+                                err
+                            ));
                             let _ = evt_tx.send(DbEvent::TestResult {
                                 ok: false,
-                                message: err,
+                                message: steps.join("\n"),
                             });
                         }
                     }
@@ -388,6 +521,7 @@ pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEve
                     tab_id,
                     sql,
                     allow_mutations,
+                    timeout_secs,
                 } => {
                     let result = match sessions.get_mut(&conn_id) {
                         None => Err(
@@ -398,7 +532,60 @@ pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEve
                             if !allow_mutations && sess.profile.read_only && is_mutating_sql(&sql) {
                                 Err("Blocked by Read-Only Guard: this connection is set to Read-Only mode. Disable Read-Only in the top bar to run write/DDL statements.".into())
                             } else {
-                                let res = rt.block_on(run_script_or_query_on_session(sess, &sql));
+                                let effective_timeout = timeout_secs
+                                    .unwrap_or(sess.profile.query_timeout_secs);
+                                let (cancel_flag, cancel_notify) =
+                                    worker_cancel_hub.register(tab_id);
+                                let pg_cancel = if let ActiveBackend::Postgres(c) = &sess.backend {
+                                    Some(c.cancel_token())
+                                } else {
+                                    None
+                                };
+                                let res = rt.block_on(async {
+                                    let exec_fut = run_script_or_query_on_session_cancellable(
+                                        sess,
+                                        &sql,
+                                        &cancel_flag,
+                                    );
+                                    if effective_timeout > 0 {
+                                        tokio::select! {
+                                            r = exec_fut => r,
+                                            _ = cancel_notify.notified() => {
+                                                if let Some(tok) = pg_cancel {
+                                                    tokio::spawn(async move {
+                                                        let _ = tok.cancel_query(tokio_postgres::NoTls).await;
+                                                    });
+                                                }
+                                                Err("Query cancelled by user.".into())
+                                            }
+                                            _ = tokio::time::sleep(Duration::from_secs(effective_timeout)) => {
+                                                cancel_flag.store(true, Ordering::SeqCst);
+                                                if let Some(tok) = pg_cancel {
+                                                    tokio::spawn(async move {
+                                                        let _ = tok.cancel_query(tokio_postgres::NoTls).await;
+                                                    });
+                                                }
+                                                Err(format!(
+                                                    "Query timed out after {}s (adjust timeout in Connection Settings or Toolbar).",
+                                                    effective_timeout
+                                                ))
+                                            }
+                                        }
+                                    } else {
+                                        tokio::select! {
+                                            r = exec_fut => r,
+                                            _ = cancel_notify.notified() => {
+                                                if let Some(tok) = pg_cancel {
+                                                    tokio::spawn(async move {
+                                                        let _ = tok.cancel_query(tokio_postgres::NoTls).await;
+                                                    });
+                                                }
+                                                Err("Query cancelled by user.".into())
+                                            }
+                                        }
+                                    }
+                                });
+                                worker_cancel_hub.clear(tab_id);
                                 if res.is_ok() && is_ddl_sql(&sql) {
                                     if let Ok(schema) = rt.block_on(introspect_session(sess)) {
                                         let _ = evt_tx.send(DbEvent::SchemaRefreshed {
@@ -683,18 +870,43 @@ pub fn spawn_db_worker(ctx: egui::Context) -> (Sender<DbCommand>, Receiver<DbEve
                     let _ = evt_tx.send(DbEvent::MockDataFinished { report });
                     ctx.request_repaint();
                 }
+
+                DbCommand::StartBrowserOAuth { profile } => {
+                    let evt_tx_clone = evt_tx.clone();
+                    let ctx_clone = ctx.clone();
+                    thread::spawn(move || {
+                        let result = auth::run_interactive_browser_oauth(&profile);
+                        let _ = evt_tx_clone.send(DbEvent::OAuthTokenReady { result });
+                        ctx_clone.request_repaint();
+                    });
+                }
             }
         }
     });
 
-    (cmd_tx, evt_rx)
+    (cmd_tx, evt_rx, cancel_hub)
 }
 
 /// Executes either a single query or a multi-statement SQL script sequentially.
+#[allow(dead_code)]
 async fn run_script_or_query_on_session(
     sess: &mut LiveSession,
     sql: &str,
 ) -> Result<QueryResult, String> {
+    let never = AtomicBool::new(false);
+    run_script_or_query_on_session_cancellable(sess, sql, &never).await
+}
+
+/// Executes either a single query or a multi-statement SQL script sequentially,
+/// checking the cooperative `cancel_flag` between statements.
+async fn run_script_or_query_on_session_cancellable(
+    sess: &mut LiveSession,
+    sql: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<QueryResult, String> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err("Query cancelled by user.".into());
+    }
     let is_sql_engine = !matches!(
         &sess.backend,
         ActiveBackend::Mongo(_) | ActiveBackend::Redis(_) | ActiveBackend::Elasticsearch(_)
@@ -707,6 +919,12 @@ async fn run_script_or_query_on_session(
             let mut last_res: Option<QueryResult> = None;
             let mut summary_rows: Vec<Vec<CellValue>> = Vec::new();
             for (idx, stmt) in stmts.iter().enumerate() {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(format!(
+                        "Query cancelled by user after {}/{} statements.",
+                        idx, total
+                    ));
+                }
                 match run_query_on_session(sess, stmt).await {
                     Ok(r) => {
                         summary_rows.push(vec![
@@ -2905,6 +3123,42 @@ mod tests {
                     serde_json::json!({ "delete": "orders", "deletes": [{ "q": { "order_no": { "$regex": "^ORD-[0-9]{5}-" } }, "limit": 0 }] }),
                 );
             }
+        });
+    }
+
+    #[test]
+    #[ignore = "Requires running Docker Redis 7 container from docker/docker-compose.yml"]
+    fn live_docker_redis() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut rd_prof = ConnectionProfile::new_default(EngineKind::Redis);
+            rd_prof.host = "127.0.0.1".into();
+            rd_prof.port = 6379;
+            rd_prof.database = "0".into();
+            rd_prof.ssl_mode = crate::models::SslMode::Disable;
+            rd_prof.auth.mode = crate::models::AuthMode::None;
+
+            let mut sess = open_session(&rd_prof).await.expect("connect redis");
+            let set_res = run_query_on_session(&mut sess, "SET dataanvil:v1:smoke ok_v1")
+                .await
+                .expect("redis SET");
+            assert!(!set_res.rows.is_empty());
+
+            let get_res = run_query_on_session(&mut sess, "GET dataanvil:v1:smoke")
+                .await
+                .expect("redis GET");
+            assert_eq!(get_res.rows.len(), 1);
+            assert!(format!("{:?}", get_res.rows[0]).contains("ok_v1"));
+
+            let sch = introspect_session(&mut sess).await.expect("redis introspect");
+            println!(
+                "[Redis]    {} | {} key entries",
+                sch.server_version,
+                sch.tables.len()
+            );
+            assert!(sch.server_version.to_lowercase().contains("redis"));
+
+            let _ = run_query_on_session(&mut sess, "DEL dataanvil:v1:smoke").await;
         });
     }
 }

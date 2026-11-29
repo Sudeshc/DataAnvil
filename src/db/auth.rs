@@ -17,6 +17,7 @@ use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -422,48 +423,98 @@ pub struct ResolvedMongoSrv {
 /// Resolves `_mongodb._tcp.<srv_host>` SRV (and optional TXT) DNS records for MongoDB Atlas.
 pub fn resolve_mongodb_srv(srv_host: &str) -> Result<ResolvedMongoSrv, String> {
     let query = format!("_mongodb._tcp.{}", srv_host.trim());
-    let ps = format!(
-        "$r = Resolve-DnsName -Name '{}' -Type SRV -ErrorAction Stop | Sort-Object Priority, Weight | Select-Object -First 1; \
-         $txt = (Resolve-DnsName -Name '{}' -Type TXT -ErrorAction SilentlyContinue | Select-Object -First 1).Strings -join '&'; \
-         Write-Output \"$($r.NameTarget)|$($r.Port)|$txt\"",
-        query.replace('\'', ""),
-        srv_host.trim().replace('\'', "")
-    );
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
     #[cfg(windows)]
     {
+        let ps = format!(
+            "$r = Resolve-DnsName -Name '{}' -Type SRV -ErrorAction Stop | Sort-Object Priority, Weight | Select-Object -First 1; \
+             $txt = (Resolve-DnsName -Name '{}' -Type TXT -ErrorAction SilentlyContinue | Select-Object -First 1).Strings -join '&'; \
+             Write-Output \"$($r.NameTarget)|$($r.Port)|$txt\"",
+            query.replace('\'', ""),
+            srv_host.trim().replace('\'', "")
+        );
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
         cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to resolve MongoDB SRV record '{}': {}", query, e))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("MongoDB SRV lookup failed for '{}': {}", query, err));
-    }
-    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let parts: Vec<&str> = line.split('|').collect();
-    if parts.len() < 2 || parts[0].trim().is_empty() {
-        return Err(format!("No MongoDB SRV records found for '{}'", query));
-    }
-    let host = parts[0].trim().trim_end_matches('.').to_string();
-    let port = parts[1].trim().parse::<u16>().unwrap_or(27017);
-    let mut auth_source = None;
-    if let Some(txt) = parts.get(2) {
-        for pair in txt.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k.eq_ignore_ascii_case("authSource") && !v.trim().is_empty() {
-                    auth_source = Some(v.trim().to_string());
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to resolve MongoDB SRV record '{}': {}", query, e))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("MongoDB SRV lookup failed for '{}': {}", query, err));
+        }
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() < 2 || parts[0].trim().is_empty() {
+            return Err(format!("No MongoDB SRV records found for '{}'", query));
+        }
+        let host = parts[0].trim().trim_end_matches('.').to_string();
+        let port = parts[1].trim().parse::<u16>().unwrap_or(27017);
+        let mut auth_source = None;
+        if let Some(txt) = parts.get(2) {
+            for pair in txt.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k.eq_ignore_ascii_case("authSource") && !v.trim().is_empty() {
+                        auth_source = Some(v.trim().to_string());
+                    }
                 }
             }
         }
+        Ok(ResolvedMongoSrv {
+            host,
+            port,
+            auth_source,
+        })
     }
-    Ok(ResolvedMongoSrv {
-        host,
-        port,
-        auth_source,
-    })
+    #[cfg(not(windows))]
+    {
+        let out = Command::new("dig")
+            .args(["+short", "SRV", &query])
+            .output()
+            .map_err(|e| format!("Failed to run `dig` for MongoDB SRV '{}': {}", query, e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "MongoDB SRV lookup failed for '{}': {}",
+                query,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let first = stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .ok_or_else(|| format!("No MongoDB SRV records found for '{}'", query))?;
+        // dig +short SRV format: "priority weight port target."
+        let toks: Vec<&str> = first.split_whitespace().collect();
+        if toks.len() < 4 {
+            return Err(format!("Unexpected SRV record format for '{}': {}", query, first));
+        }
+        let port = toks[2].parse::<u16>().unwrap_or(27017);
+        let host = toks[3].trim_end_matches('.').to_string();
+        let mut auth_source = None;
+        if let Ok(txt_out) = Command::new("dig")
+            .args(["+short", "TXT", srv_host.trim()])
+            .output()
+        {
+            if txt_out.status.success() {
+                let txt = String::from_utf8_lossy(&txt_out.stdout)
+                    .replace('"', "")
+                    .replace('\n', "&");
+                for pair in txt.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("authSource") && !v.trim().is_empty() {
+                            auth_source = Some(v.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ResolvedMongoSrv {
+            host,
+            port,
+            auth_source,
+        })
+    }
 }
 
 // ==================== RS256 JWT SIGNING (GCP SERVICE ACCOUNT & SNOWFLAKE KEY-PAIR) ====================
@@ -476,37 +527,37 @@ fn b64url_encode(data: &[u8]) -> String {
 /// via Windows built-in .NET `System.Security.Cryptography.RSA` (zero external OpenSSL required!).
 /// Also returns the optional SHA-256 public-key SPKI fingerprint (used by Snowflake Key-Pair JWT).
 fn sign_rs256_pem_windows(pem_key: &str, signing_input: &str) -> Result<(String, String), String> {
-    let key_b64 = base64::engine::general_purpose::STANDARD.encode(pem_key.as_bytes());
-    let msg_b64 = base64::engine::general_purpose::STANDARD.encode(signing_input.as_bytes());
-
-    let ps = format!(
-        "$pem = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); \
-         $msg = [Convert]::FromBase64String('{}'); \
-         $rsa = [System.Security.Cryptography.RSA]::Create(); \
-         $rsa.ImportFromPem($pem.ToCharArray()); \
-         $sig = $rsa.SignData($msg, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1); \
-         $pub = $rsa.ExportSubjectPublicKeyInfo(); \
-         $fp = [Convert]::ToBase64String([System.Security.Cryptography.SHA256]::HashData($pub)); \
-         Write-Output (([Convert]::ToBase64String($sig)) + '|' + $fp)",
-        key_b64, msg_b64
-    );
-
-    let mut cmd = Command::new("pwsh");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(pem_key.as_bytes());
+        let msg_b64 = base64::engine::general_purpose::STANDARD.encode(signing_input.as_bytes());
 
-    // Fallback to openssl if pwsh (.NET 6+) isn't installed
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if let Some((sig_std_b64, fp)) = txt.split_once('|') {
-                let raw_sig = base64::engine::general_purpose::STANDARD
-                    .decode(sig_std_b64.trim())
-                    .map_err(|e| format!("Invalid RS256 signature base64: {}", e))?;
-                return Ok((b64url_encode(&raw_sig), fp.trim().to_string()));
+        let ps = format!(
+            "$pem = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); \
+             $msg = [Convert]::FromBase64String('{}'); \
+             $rsa = [System.Security.Cryptography.RSA]::Create(); \
+             $rsa.ImportFromPem($pem.ToCharArray()); \
+             $sig = $rsa.SignData($msg, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1); \
+             $pub = $rsa.ExportSubjectPublicKeyInfo(); \
+             $fp = [Convert]::ToBase64String([System.Security.Cryptography.SHA256]::HashData($pub)); \
+             Write-Output (([Convert]::ToBase64String($sig)) + '|' + $fp)",
+            key_b64, msg_b64
+        );
+
+        let mut cmd = Command::new("pwsh");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        // Fallback to openssl if pwsh (.NET 6+) isn't installed
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if let Some((sig_std_b64, fp)) = txt.split_once('|') {
+                    let raw_sig = base64::engine::general_purpose::STANDARD
+                        .decode(sig_std_b64.trim())
+                        .map_err(|e| format!("Invalid RS256 signature base64: {}", e))?;
+                    return Ok((b64url_encode(&raw_sig), fp.trim().to_string()));
+                }
             }
         }
     }
@@ -704,6 +755,326 @@ pub fn generate_snowflake_keypair_jwt(
     Ok(format!("{}.{}", signing_input, sig))
 }
 
+// ==================== INTERACTIVE BROWSER OAUTH 2.0 PKCE SSO ====================
+
+fn generate_pkce_pair() -> (String, String, String) {
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let pid = std::process::id();
+    let seed_a = format!("da-pkce-a-{}-{}-{:p}", nanos, pid, &nanos as *const i64);
+    let seed_b = format!("da-pkce-b-{}-{}-state", nanos.wrapping_mul(31), pid);
+    let mut verifier_bytes = Vec::with_capacity(48);
+    verifier_bytes.extend_from_slice(&Sha256::digest(seed_a.as_bytes()));
+    verifier_bytes.extend_from_slice(&Sha256::digest(seed_b.as_bytes())[..16]);
+    let verifier = b64url_encode(&verifier_bytes);
+    let challenge = b64url_encode(&Sha256::digest(verifier.as_bytes()));
+    let state = b64url_encode(&Sha256::digest(seed_b.as_bytes())[..18]);
+    (verifier, challenge, state)
+}
+
+fn open_system_browser(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {}", e))?;
+        Ok(())
+    }
+}
+
+fn parse_oauth_callback_query(http_request_line: &str) -> HashMap<String, String> {
+    let mut params = HashMap::new();
+    let target = http_request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("");
+    let Some((_, query)) = target.split_once('?') else {
+        return params;
+    };
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let decoded_k = url_percent_decode(k);
+            let decoded_v = url_percent_decode(v);
+            params.insert(decoded_k, decoded_v);
+        }
+    }
+    params
+}
+
+fn url_percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn https_post_form(token_url: &str, form_body: &str, label: &str) -> Result<serde_json::Value, String> {
+    let parsed = url::Url::parse(token_url)
+        .map_err(|e| format!("Invalid {} URL: {}", label, e))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("{} URL missing host", label))?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let path = parsed.path().to_string();
+
+    let sock = format!("{}:{}", host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS error for {}: {}", host, e))?
+        .next()
+        .ok_or_else(|| format!("Cannot resolve {}", host))?;
+    let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(12))
+        .map_err(|e| format!("{} TCP connect failed: {}", label, e))?;
+    let connector = native_tls::TlsConnector::new()
+        .map_err(|e| format!("TLS init error for {}: {}", label, e))?;
+    let mut tls = connector
+        .connect(&host, tcp)
+        .map_err(|e| format!("TLS handshake failed for {}: {}", label, e))?;
+
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+        path,
+        host,
+        form_body.len(),
+        form_body
+    );
+    tls.write_all(req.as_bytes())
+        .map_err(|e| format!("{} write failed: {}", label, e))?;
+    let mut resp_bytes = Vec::new();
+    tls.read_to_end(&mut resp_bytes)
+        .map_err(|e| format!("{} read failed: {}", label, e))?;
+    parse_http_json_response(&resp_bytes, label)
+}
+
+/// Runs an interactive OAuth 2.0 PKCE (`S256`) browser sign-in flow using a loopback
+/// `http://localhost:<port>/callback` listener.
+///
+/// Supports:
+/// - **Microsoft Entra ID (Azure AD)**: Azure SQL, SQL Server, PostgreSQL, MySQL
+/// - **Google Cloud / BigQuery**: Uses `gcloud auth print-access-token` or browser OAuth PKCE
+/// - **Snowflake**: OAuth2 PKCE against `https://<account>.snowflakecomputing.com/oauth/authorize`
+pub fn run_interactive_browser_oauth(profile: &ConnectionProfile) -> Result<String, String> {
+    // BigQuery fast path: if gcloud CLI is already authenticated, grab fresh token directly
+    if profile.engine == EngineKind::BigQuery && profile.auth.azure_tenant_id.trim().is_empty() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "gcloud", "auth", "print-access-token"]);
+            c
+        } else {
+            let mut c = Command::new("gcloud");
+            c.args(["auth", "print-access-token"]);
+            c
+        };
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !tok.is_empty() {
+                    return Ok(tok);
+                }
+            }
+        }
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed to bind localhost OAuth callback listener: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed reading OAuth listener port: {}", e))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Failed configuring OAuth listener: {}", e))?;
+
+    let redirect_uri = format!("http://localhost:{}", port);
+    let (verifier, challenge, expected_state) = generate_pkce_pair();
+
+    let (auth_url, token_url, client_id, scope) = match profile.engine {
+        EngineKind::BigQuery => {
+            let cid = profile.auth.azure_tenant_id.trim();
+            if cid.is_empty() {
+                return Err(
+                    "For BigQuery Browser SSO, either sign in with `gcloud auth login` or enter a Google OAuth Client ID in the Tenant / Client ID field (or use Service Account JSON)."
+                        .into(),
+                );
+            }
+            (
+                "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+                "https://oauth2.googleapis.com/token".to_string(),
+                cid.to_string(),
+                "https://www.googleapis.com/auth/bigquery".to_string(),
+            )
+        }
+        EngineKind::Snowflake => {
+            let host = profile.host.trim().trim_end_matches('/');
+            let cid = if profile.auth.azure_tenant_id.trim().is_empty() {
+                "DATAANVIL_LOCAL_CLIENT"
+            } else {
+                profile.auth.azure_tenant_id.trim()
+            };
+            (
+                format!("https://{}/oauth/authorize", host),
+                format!("https://{}/oauth/token-request", host),
+                cid.to_string(),
+                "session:role-any".to_string(),
+            )
+        }
+        _ => {
+            // Microsoft Entra ID (Azure AD) for SQL Server, Azure SQL, PostgreSQL, MySQL
+            let tenant = if profile.auth.azure_tenant_id.trim().is_empty() {
+                "organizations"
+            } else {
+                profile.auth.azure_tenant_id.trim()
+            };
+            let resource = if !profile.auth.azure_resource.trim().is_empty() {
+                profile.auth.azure_resource.trim().trim_end_matches('/')
+            } else if profile.engine.is_tds_wire() {
+                "https://database.windows.net"
+            } else {
+                "https://ossrdbms-aad.database.windows.net"
+            };
+            (
+                format!(
+                    "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
+                    tenant
+                ),
+                format!(
+                    "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+                    tenant
+                ),
+                // Well-known Microsoft Azure CLI public client ID supporting http://localhost redirects
+                "04b07795-8ddb-461a-bbee-02f9e1bf7b46".to_string(),
+                format!("{}/.default offline_access", resource),
+            )
+        }
+    };
+
+    let full_auth_url = format!(
+        "{}?client_id={}&response_type=code&redirect_uri={}&response_mode=query&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+        auth_url,
+        aws_percent_encode(&client_id),
+        aws_percent_encode(&redirect_uri),
+        aws_percent_encode(&scope),
+        aws_percent_encode(&expected_state),
+        aws_percent_encode(&challenge),
+    );
+
+    open_system_browser(&full_auth_url)?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let mut auth_code: Option<String> = None;
+
+    while std::time::Instant::now() < deadline {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let params = parse_oauth_callback_query(first_line);
+
+                if let Some(err) = params.get("error") {
+                    let desc = params
+                        .get("error_description")
+                        .cloned()
+                        .unwrap_or_default();
+                    let html = format!(
+                        "<html><body style='font-family:sans-serif;background:#141923;color:#e6edf3;padding:40px'><h2>DataAnvil Sign-In Failed</h2><p>{}: {}</p></body></html>",
+                        err, desc
+                    );
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        )
+                        .as_bytes(),
+                    );
+                    return Err(format!("OAuth sign-in declined: {} ({})", err, desc));
+                }
+
+                if let Some(code) = params.get("code") {
+                    let got_state = params.get("state").map(String::as_str).unwrap_or("");
+                    if got_state != expected_state {
+                        return Err("OAuth state mismatch (CSRF protection). Please retry.".into());
+                    }
+                    let html = "<html><body style='font-family:sans-serif;background:#141923;color:#e6edf3;padding:40px'><h2 style='color:#38bdf8'>DataAnvil Sign-In Complete</h2><p>Access token received. You can safely close this tab and return to DataAnvil.</p></body></html>";
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        )
+                        .as_bytes(),
+                    );
+                    auth_code = Some(code.clone());
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => {
+                return Err(format!("OAuth localhost listener error: {}", e));
+            }
+        }
+    }
+
+    let code = auth_code.ok_or_else(|| {
+        "Interactive browser sign-in timed out after 120 seconds. Please try again.".to_string()
+    })?;
+
+    let form_body = format!(
+        "grant_type=authorization_code&client_id={}&code={}&redirect_uri={}&code_verifier={}&scope={}",
+        aws_percent_encode(&client_id),
+        aws_percent_encode(&code),
+        aws_percent_encode(&redirect_uri),
+        aws_percent_encode(&verifier),
+        aws_percent_encode(&scope),
+    );
+    let resp = https_post_form(&token_url, &form_body, "OAuth Token Exchange")?;
+    resp.get("access_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("OAuth token exchange response missing access_token: {}", resp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,5 +1123,19 @@ aws_session_token = TOK222
         assert_eq!(blocks.len(), 2);
         assert!(blocks[0].contains("AAA"));
         assert!(blocks[1].contains("BBB"));
+    }
+
+    #[test]
+    fn generates_pkce_s256_and_parses_oauth_callback() {
+        let (verifier, challenge, state) = generate_pkce_pair();
+        assert!(verifier.len() >= 43);
+        assert_eq!(challenge, b64url_encode(&Sha256::digest(verifier.as_bytes())));
+        assert!(!state.is_empty());
+
+        let params = parse_oauth_callback_query(
+            "GET /?code=abc%2B123&state=xyz_99&session_state=ok HTTP/1.1",
+        );
+        assert_eq!(params.get("code").map(String::as_str), Some("abc+123"));
+        assert_eq!(params.get("state").map(String::as_str), Some("xyz_99"));
     }
 }

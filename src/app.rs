@@ -4,8 +4,8 @@
 use crate::charts::{render_column_profiler, render_result_charts, ChartConfig};
 use crate::connections::{
     docker_dev_profiles, export_connections_to, import_connections_from, load_connections,
-    load_history, load_transfer_jobs, parse_connection_uri, sample_db_path, save_connections,
-    save_history, save_transfer_jobs,
+    load_history, load_transfer_jobs, load_workspace_state, parse_connection_uri, sample_db_path,
+    save_connections, save_history, save_transfer_jobs, save_workspace_state,
 };
 use crate::db::datagen::{build_default_mock_rules, generate_mock_rows};
 use crate::db::designer::{
@@ -14,7 +14,7 @@ use crate::db::designer::{
 use crate::db::diff::compare_schemas;
 use crate::db::sqlite::create_sample_database;
 use crate::db::transfer::build_maintenance_sql;
-use crate::db::{spawn_db_worker, DbCommand, DbEvent};
+use crate::db::{spawn_db_worker, DbCommand, DbEvent, QueryCancelHub};
 use crate::doc_viewer::{render_document_explorer, DocViewerState};
 use crate::er_diagram::{ErDiagramAction, ErDiagramState};
 use crate::export::{to_csv, to_json, to_markdown, to_sql_inserts};
@@ -23,11 +23,12 @@ use crate::icons::{paint_chevron, ui_engine_icon, EngineIconKind};
 use crate::models::{
     AuthMode, BackupFormat, BackupReport, BackupSpec, CellValue, ConnectionProfile, DataDiffReport,
     DataDiffStatus, DataTransferSpec, DbUserInfo, DesignerColumn, DesignerFk, DesignerIndex,
-    DesignerMode, DiffKind, EngineKind, EnvironmentTag, FileImportSpec, MainScreenMode,
-    MockColumnRule, MockGenReport, MockGenSpec, MockGeneratorKind, QueryHistoryEntry, QueryResult,
-    RestoreReport, RestoreSpec, ResultViewTab, RightDrawerTab, SavedTransferJob, SchemaDiffReport,
-    SchemaGraph, ServerMonitorSnapshot, SqlSnippet, SslMode, TableDesignerDraft,
-    TableMaintenanceOp, TransferReport, TransferWriteMode, UserManageOp, UserPrivilegePreset,
+    DesignerMode, DiffKind, EngineKind, EnvironmentTag, FavoriteQuery, FileImportSpec,
+    MainScreenMode, MockColumnRule, MockGenReport, MockGenSpec, MockGeneratorKind,
+    QueryHistoryEntry, QueryResult, RestoreReport, RestoreSpec, ResultViewTab, RightDrawerTab,
+    SavedTabState, SavedTransferJob, SavedWorkspaceState, SchemaDiffReport, SchemaGraph,
+    ServerMonitorSnapshot, SqlSnippet, SslMode, TableDesignerDraft, TableMaintenanceOp,
+    TransferReport, TransferWriteMode, UserManageOp, UserPrivilegePreset,
 };
 use crate::query_builder::{
     extract_sql_parameters, substitute_sql_parameters, QbCondition, QbSelectColumn,
@@ -617,6 +618,13 @@ impl WorkspaceTab {
 pub struct DataAnvilApp {
     cmd_tx: Sender<DbCommand>,
     evt_rx: Receiver<DbEvent>,
+    cancel_hub: QueryCancelHub,
+    global_query_timeout_secs: u64,
+    oauth_running: bool,
+    show_about_modal: bool,
+    show_shortcuts_modal: bool,
+    favorites: Vec<FavoriteQuery>,
+    import_preview_lines: Vec<String>,
 
     // Theme & Option A Fluent Studio Layout
     dark_mode: bool,
@@ -761,14 +769,19 @@ pub struct DataAnvilApp {
 impl DataAnvilApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_studio_fonts(&cc.egui_ctx);
-        let dark_mode = cc
-            .egui_ctx
-            .system_theme()
-            .map(|t| t == egui::Theme::Dark)
-            .unwrap_or(true);
+        let saved_ws = load_workspace_state();
+        let has_saved_ws = crate::connections::workspace_file_path().exists();
+        let dark_mode = if has_saved_ws {
+            saved_ws.dark_mode
+        } else {
+            cc.egui_ctx
+                .system_theme()
+                .map(|t| t == egui::Theme::Dark)
+                .unwrap_or(true)
+        };
         apply_studio_theme(&cc.egui_ctx, dark_mode);
 
-        let (cmd_tx, evt_rx) = spawn_db_worker(cc.egui_ctx.clone());
+        let (cmd_tx, evt_rx, cancel_hub) = spawn_db_worker(cc.egui_ctx.clone());
         let mut profiles = load_connections();
         let history = load_history();
 
@@ -799,16 +812,71 @@ impl DataAnvilApp {
             .map(|p| p.id.clone())
             .unwrap_or_default();
 
-        let starter_sql = "-- DataAnvil Studio — Press Ctrl+Enter to run, Ctrl+K to jump to any table or index\nSELECT category, orders_count, units_sold, net_revenue\nFROM v_category_revenue\nORDER BY net_revenue DESC;";
+        let starter_sql = "-- DataAnvil Studio — Press Ctrl+Enter to run, Esc to cancel, Ctrl+K to jump to any table or index\nSELECT category, orders_count, units_sold, net_revenue\nFROM v_category_revenue\nORDER BY net_revenue DESC;";
 
         let editing_profile = profiles
             .first()
             .cloned()
             .unwrap_or_else(|| ConnectionProfile::new_default(EngineKind::Postgres));
 
+        // Restore persisted SQL tabs (if any) from previous session
+        let mut restored_tabs: Vec<WorkspaceTab> = Vec::new();
+        let mut next_tab_id: u64 = 1;
+        for st in &saved_ws.tabs {
+            let cid = if profiles.iter().any(|p| p.id == st.conn_id) {
+                st.conn_id.clone()
+            } else {
+                first_id.clone()
+            };
+            restored_tabs.push(WorkspaceTab::new_sql(
+                next_tab_id,
+                cid,
+                st.title.clone(),
+                st.sql.clone(),
+            ));
+            next_tab_id += 1;
+        }
+        if restored_tabs.is_empty() {
+            restored_tabs.push(WorkspaceTab::new_sql(
+                next_tab_id,
+                first_id,
+                "Analytics.sql".into(),
+                starter_sql.into(),
+            ));
+            next_tab_id += 1;
+        }
+        let active_tab_idx = saved_ws
+            .active_tab_index
+            .min(restored_tabs.len().saturating_sub(1));
+
+        // Merge persisted favorite queries at top of snippets list
+        let mut snippets = default_snippets();
+        for fav in saved_ws.favorites.iter().rev() {
+            snippets.insert(
+                0,
+                SqlSnippet {
+                    title: fav.name.clone(),
+                    category: "Favorite".into(),
+                    description: if fav.engine_hint.is_empty() {
+                        "Pinned Favorite Query".into()
+                    } else {
+                        format!("Favorite · {}", fav.engine_hint)
+                    },
+                    sql: fav.sql.clone(),
+                },
+            );
+        }
+
         let mut app = Self {
             cmd_tx,
             evt_rx,
+            cancel_hub,
+            global_query_timeout_secs: saved_ws.global_query_timeout_secs,
+            oauth_running: false,
+            show_about_modal: false,
+            show_shortcuts_modal: false,
+            favorites: saved_ws.favorites,
+            import_preview_lines: Vec::new(),
             dark_mode,
             screen_mode: MainScreenMode::Workbench,
             show_right_drawer: false,
@@ -820,17 +888,12 @@ impl DataAnvilApp {
             focused_conn_id: initial_conn.as_ref().map(|p| p.id.clone()),
             expanded_conns: HashSet::new(),
             explorer_filter: String::new(),
-            next_tab_id: 2,
-            tabs: vec![WorkspaceTab::new_sql(
-                1,
-                first_id,
-                "Analytics.sql".into(),
-                starter_sql.into(),
-            )],
-            active_tab_idx: 0,
+            next_tab_id,
+            tabs: restored_tabs,
+            active_tab_idx,
             history,
             history_filter: String::new(),
-            snippets: default_snippets(),
+            snippets,
             show_quick_search: false,
             quick_search_query: String::new(),
             hub_search: String::new(),
@@ -1168,6 +1231,74 @@ impl DataAnvilApp {
         self.open_table_browser_filtered(conn_id, schema, table, subtab, None);
     }
 
+    fn persist_workspace(&self) {
+        let tabs: Vec<SavedTabState> = self
+            .tabs
+            .iter()
+            .filter(|t| matches!(t.kind, TabKind::SqlScript))
+            .take(16)
+            .map(|t| SavedTabState {
+                title: t.title.clone(),
+                conn_id: t.conn_id.clone(),
+                sql: t.sql.clone(),
+                is_pinned: !t.pinned_results.is_empty(),
+            })
+            .collect();
+        let state = SavedWorkspaceState {
+            dark_mode: self.dark_mode,
+            global_query_timeout_secs: self.global_query_timeout_secs,
+            tabs,
+            active_tab_index: self.active_tab_idx,
+            favorites: self.favorites.clone(),
+            window_size: None,
+        };
+        let _ = save_workspace_state(&state);
+    }
+
+    fn save_active_sql_to_file(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab_idx) else {
+            return;
+        };
+        if tab.sql.trim().is_empty() {
+            self.status_toast = Some(("Active tab has no SQL to save.".into(), true));
+            return;
+        }
+        let default_name = if tab.title.ends_with(".sql") {
+            tab.title.clone()
+        } else {
+            format!("{}.sql", tab.title)
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("SQL Script", &["sql", "txt"])
+            .save_file()
+        {
+            match std::fs::write(&path, &tab.sql) {
+                Ok(_) => {
+                    self.status_toast = Some((
+                        format!("Saved SQL script to {}", path.display()),
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    self.status_toast = Some((format!("Failed to save SQL: {}", e), true));
+                }
+            }
+        }
+    }
+
+    fn cancel_active_tab_query(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab_idx) else {
+            return;
+        };
+        if tab.running {
+            let signalled = self.cancel_hub.cancel(tab.id);
+            if signalled {
+                self.status_toast = Some(("Cancelling active query...".into(), false));
+            }
+        }
+    }
+
     fn run_active_tab_query(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active_tab_idx) else {
             return;
@@ -1190,6 +1321,7 @@ impl DataAnvilApp {
             tab_id: tab.id,
             sql,
             allow_mutations: false,
+            timeout_secs: Some(self.global_query_timeout_secs),
         });
     }
 
@@ -1716,6 +1848,25 @@ impl DataAnvilApp {
                     ));
                     self.mock_report = Some(report);
                 }
+                DbEvent::OAuthTokenReady { result } => {
+                    self.oauth_running = false;
+                    match result {
+                        Ok(token) => {
+                            self.editing_profile.auth.api_key_or_token = token;
+                            self.test_result = Some((
+                                true,
+                                "[PASS] Browser OAuth 2.0 PKCE sign-in complete — Access Token populated (encrypted on save)."
+                                    .into(),
+                            ));
+                            self.status_toast =
+                                Some(("Browser OAuth sign-in succeeded!".into(), false));
+                        }
+                        Err(e) => {
+                            self.test_result = Some((false, format!("[FAIL] Browser OAuth: {}", e)));
+                            self.status_toast = Some((e, true));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1805,6 +1956,10 @@ impl DataAnvilApp {
                             ui.separator();
                             if ui.button("New SQL Script (Ctrl+T)").clicked() {
                                 open_new_sql = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Save Active SQL Script... (Ctrl+S)").clicked() {
+                                self.save_active_sql_to_file();
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -1912,8 +2067,25 @@ impl DataAnvilApp {
                             {
                                 self.dark_mode = !self.dark_mode;
                                 apply_studio_theme(ctx, self.dark_mode);
+                                self.persist_workspace();
                                 ui.close_menu();
                             }
+                        });
+
+                        ui.menu_button("Help", |ui| {
+                            if ui.button("Keyboard Shortcuts...").clicked() {
+                                self.show_shortcuts_modal = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("About DataAnvil v1.0.0...").clicked() {
+                                self.show_about_modal = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.hyperlink_to(
+                                "GitHub Repository (Sudeshc/DataAnvil)",
+                                "https://github.com/Sudeshc/DataAnvil",
+                            );
                         });
                     });
 
@@ -1927,6 +2099,7 @@ impl DataAnvilApp {
                         {
                             self.dark_mode = !self.dark_mode;
                             apply_studio_theme(ctx, self.dark_mode);
+                            self.persist_workspace();
                         }
 
                         let insp_btn = egui::Button::new(
@@ -3529,7 +3702,9 @@ impl DataAnvilApp {
             i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F)
         });
         let new_tab_shortcut = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::T));
+        let save_sql_shortcut = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
         let ac_shortcut = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Space));
+        let cancel_shortcut = ui.input(|i| i.key_pressed(egui::Key::Escape));
 
         if new_tab_shortcut {
             let cid = self
@@ -3539,6 +3714,17 @@ impl DataAnvilApp {
                 .unwrap_or_default();
             let n = self.next_tab_id;
             self.open_sql_tab(cid, format!("Query {}.sql", n), String::new(), false);
+        }
+        if save_sql_shortcut {
+            self.save_active_sql_to_file();
+        }
+        if cancel_shortcut
+            && self
+                .tabs
+                .get(self.active_tab_idx)
+                .is_some_and(|t| t.running)
+        {
+            self.cancel_active_tab_query();
         }
         if fmt_shortcut {
             if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
@@ -4392,8 +4578,10 @@ impl DataAnvilApp {
 
     fn render_sql_script_tab(&mut self, ctx: &Context, ui: &mut Ui, p: &StudioPalette) {
         let mut trigger_run = false;
+        let mut trigger_cancel = false;
         let mut trigger_explain = false;
         let mut save_snippet_sql: Option<String> = None;
+        let mut timeout_changed = false;
 
         let active_conn_choices: Vec<(String, String)> = self
             .connected
@@ -4411,7 +4599,19 @@ impl DataAnvilApp {
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if accent_button(ui, p, "▶ Run (Ctrl+Enter)").clicked() {
+                        if tab.running {
+                            let cancel_btn = egui::Button::new(
+                                RichText::new("■ Cancel (Esc)")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(p.danger)
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(cancel_btn).clicked() {
+                                trigger_cancel = true;
+                            }
+                            ui.spinner();
+                        } else if accent_button(ui, p, "▶ Run (Ctrl+Enter)").clicked() {
                             trigger_run = true;
                         }
                         if ui.button("Explain").clicked() {
@@ -4430,9 +4630,41 @@ impl DataAnvilApp {
                         {
                             tab.show_autocomplete = !tab.show_autocomplete;
                         }
-                        if ui.button("Save Snippet").clicked() && !tab.sql.trim().is_empty() {
+                        if ui.button("★ Save Favorite").clicked() && !tab.sql.trim().is_empty() {
                             save_snippet_sql = Some(tab.sql.clone());
                         }
+
+                        ui.separator();
+                        ui.label(RichText::new("Timeout:").size(11.5).color(p.text_muted));
+                        let t_lbl = if self.global_query_timeout_secs == 0 {
+                            "∞ None".to_string()
+                        } else {
+                            format!("{}s", self.global_query_timeout_secs)
+                        };
+                        egui::ComboBox::from_id_salt(("sql_timeout", tab.id))
+                            .selected_text(t_lbl)
+                            .width(72.0)
+                            .show_ui(ui, |ui| {
+                                for (secs, lbl) in [
+                                    (15u64, "15s"),
+                                    (30, "30s"),
+                                    (60, "60s"),
+                                    (120, "120s"),
+                                    (300, "300s"),
+                                    (0, "∞ None"),
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.global_query_timeout_secs,
+                                            secs,
+                                            lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        timeout_changed = true;
+                                    }
+                                }
+                            });
 
                         ui.separator();
                         ui.label(RichText::new("Target DB:").size(11.5).color(p.text_muted));
@@ -4490,6 +4722,12 @@ impl DataAnvilApp {
                 });
         }
 
+        if timeout_changed {
+            self.persist_workspace();
+        }
+        if trigger_cancel {
+            self.cancel_active_tab_query();
+        }
         if trigger_run {
             self.run_active_tab_query();
         }
@@ -4497,19 +4735,40 @@ impl DataAnvilApp {
             self.explain_active_tab_query();
         }
         if let Some(sql) = save_snippet_sql {
-            let n = self.snippets.len() + 1;
+            let n = self.favorites.len() + 1;
+            let title = format!("Favorite Query #{}", n);
+            let eng_hint = self
+                .focused_conn_id
+                .as_ref()
+                .and_then(|cid| self.connected.get(cid))
+                .map(|s| s.profile.engine.label().to_string())
+                .unwrap_or_default();
+            self.favorites.insert(
+                0,
+                FavoriteQuery {
+                    id: format!("fav_{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+                    name: title.clone(),
+                    sql: sql.clone(),
+                    engine_hint: eng_hint.clone(),
+                },
+            );
             self.snippets.insert(
                 0,
                 SqlSnippet {
-                    title: format!("Saved Query #{}", n),
-                    category: "Custom".into(),
-                    description: "Saved from SQL Workbench".into(),
+                    title,
+                    category: "Favorite".into(),
+                    description: if eng_hint.is_empty() {
+                        "Pinned Favorite Query".into()
+                    } else {
+                        format!("Favorite · {}", eng_hint)
+                    },
                     sql,
                 },
             );
+            self.persist_workspace();
             self.show_right_drawer = true;
             self.right_drawer_tab = RightDrawerTab::Snippets;
-            self.status_toast = Some(("Saved query to Snippets.".into(), false));
+            self.status_toast = Some(("Pinned query to Favorites (persisted across restarts).".into(), false));
         }
 
         ui.add_space(6.0);
@@ -6686,22 +6945,52 @@ impl DataAnvilApp {
                                         AuthMode::AzureEntraToken => {
                                             ui.label(
                                                 RichText::new(
-                                                    "Microsoft Entra ID (Azure AD). Paste an OAuth2 access token below, OR leave blank to automatically fetch a fresh token via Azure CLI (`az account get-access-token`).",
+                                                    "Microsoft Entra ID (Azure AD). Sign in interactively via Browser OAuth 2.0 PKCE, paste an access token, or leave blank to auto-fetch via Azure CLI (`az`).",
                                                 )
                                                 .size(11.5)
                                                 .color(p.text_muted),
                                             );
                                             ui.add_space(8.0);
+                                            egui::Grid::new("wiz_azure_grid")
+                                                .num_columns(2)
+                                                .spacing([12.0, 6.0])
+                                                .show(ui, |ui| {
+                                                    ui.label("Tenant ID (optional):");
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.azure_tenant_id,
+                                                        )
+                                                        .hint_text("organizations (or your Azure Tenant GUID)")
+                                                        .desired_width(340.0),
+                                                    );
+                                                    ui.end_row();
+                                                    ui.label("Access Token:");
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.api_key_or_token,
+                                                        )
+                                                        .password(true)
+                                                        .hint_text("Click Sign in with Browser or leave blank for `az` CLI...")
+                                                        .desired_width(340.0),
+                                                    );
+                                                    ui.end_row();
+                                                });
+                                            ui.add_space(8.0);
                                             ui.horizontal(|ui| {
-                                                ui.label("Access Token (optional):");
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.editing_profile.auth.api_key_or_token,
-                                                    )
-                                                    .password(true)
-                                                    .hint_text("Leave empty to auto-fetch via `az` CLI...")
-                                                    .desired_width(360.0),
-                                                );
+                                                if self.oauth_running {
+                                                    ui.spinner();
+                                                    ui.label(
+                                                        RichText::new("Waiting for browser sign-in (localhost OAuth callback)...")
+                                                            .size(11.5)
+                                                            .color(p.accent),
+                                                    );
+                                                } else if accent_button(ui, p, "Sign in with Browser (OAuth PKCE)").clicked() {
+                                                    self.oauth_running = true;
+                                                    self.test_result = None;
+                                                    let _ = self.cmd_tx.send(DbCommand::StartBrowserOAuth {
+                                                        profile: self.editing_profile.clone(),
+                                                    });
+                                                }
                                             });
                                         }
                                         AuthMode::AwsIam => {
@@ -6760,10 +7049,44 @@ impl DataAnvilApp {
                                                         &mut self.editing_profile.auth.api_key_or_token,
                                                     )
                                                     .password(true)
-                                                    .hint_text("Encrypted in Windows DPAPI Vault")
+                                                    .hint_text("Encrypted in OS Credential Vault")
                                                     .desired_width(390.0),
                                                 );
                                             });
+                                            if matches!(eng, EngineKind::BigQuery | EngineKind::Snowflake) {
+                                                ui.add_space(6.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label("OAuth Client ID (optional):");
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.azure_tenant_id,
+                                                        )
+                                                        .hint_text(if eng == EngineKind::BigQuery {
+                                                            "Blank = auto `gcloud`, or enter GCP OAuth Client ID"
+                                                        } else {
+                                                            "Snowflake OAuth Client ID"
+                                                        })
+                                                        .desired_width(310.0),
+                                                    );
+                                                });
+                                                ui.add_space(6.0);
+                                                ui.horizontal(|ui| {
+                                                    if self.oauth_running {
+                                                        ui.spinner();
+                                                        ui.label(
+                                                            RichText::new("Waiting for browser OAuth sign-in...")
+                                                                .size(11.5)
+                                                                .color(p.accent),
+                                                        );
+                                                    } else if ui.button("Sign in with Browser (OAuth PKCE)").clicked() {
+                                                        self.oauth_running = true;
+                                                        self.test_result = None;
+                                                        let _ = self.cmd_tx.send(DbCommand::StartBrowserOAuth {
+                                                            profile: self.editing_profile.clone(),
+                                                        });
+                                                    }
+                                                });
+                                            }
                                         }
                                         AuthMode::ClientCertMtls => {
                                             ui.label(
@@ -6868,9 +7191,20 @@ impl DataAnvilApp {
                                         );
                                         pill_badge(
                                             ui,
-                                            "Windows DPAPI Encrypted Vault",
+                                            "OS Encrypted Vault (DPAPI / Keyfile)",
                                             p.success_soft,
                                             p.success,
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Query Timeout (seconds, 0 = unlimited):");
+                                        ui.add(
+                                            egui::DragValue::new(
+                                                &mut self.editing_profile.query_timeout_secs,
+                                            )
+                                            .range(0..=3600)
+                                            .suffix(" s"),
                                         );
                                     });
                                     ui.add_space(10.0);
@@ -7126,19 +7460,48 @@ impl DataAnvilApp {
                                 }
                             });
 
-                        // Test Result Banner
+                        // Test Result Diagnostic Banner (SSH -> TLS -> Auth -> Server)
                         ui.add_space(6.0);
                         if self.testing_conn {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Testing connection...").color(p.accent));
+                                ui.label(
+                                    RichText::new("Running SSH / TLS / Auth diagnostics...")
+                                        .color(p.accent),
+                                );
                             });
                         } else if let Some((ok, msg)) = &self.test_result {
-                            ui.label(
-                                RichText::new(msg)
-                                    .size(12.0)
-                                    .color(if *ok { p.success } else { p.danger }),
-                            );
+                            egui::Frame::NONE
+                                .fill(if *ok { p.success_soft } else { p.danger_soft })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if *ok { p.success } else { p.danger },
+                                ))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ScrollArea::vertical().max_height(88.0).show(ui, |ui| {
+                                        for line in msg.lines() {
+                                            let line_col = if line.starts_with("[PASS]") {
+                                                p.success
+                                            } else if line.starts_with("[FAIL]") {
+                                                p.danger
+                                            } else if line.starts_with("[SKIP]") {
+                                                p.text_muted
+                                            } else if *ok {
+                                                p.success
+                                            } else {
+                                                p.danger
+                                            };
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(line_col),
+                                            );
+                                        }
+                                    });
+                                });
                         }
 
                         // DBeaver-style Connection Name + Environment Footer Strip
@@ -7871,6 +8234,14 @@ impl DataAnvilApp {
                                             }
                                         }
                                         self.import_file_path = f.to_string_lossy().to_string();
+                                        self.import_preview_lines = std::fs::read_to_string(&f)
+                                            .map(|txt| {
+                                                txt.lines()
+                                                    .take(6)
+                                                    .map(|l| l.chars().take(180).collect::<String>())
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
                                     }
                                 }
                             });
@@ -7922,6 +8293,32 @@ impl DataAnvilApp {
                         &mut self.import_replace,
                         "Import & Replace (clear/delete existing target rows before importing)",
                     );
+                    if !self.import_preview_lines.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("File Preview (first 6 lines):")
+                                .size(11.5)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        egui::Frame::NONE
+                            .fill(p.subtle_bg)
+                            .stroke(Stroke::new(1.0_f32, p.card_border))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ScrollArea::horizontal().max_height(100.0).show(ui, |ui| {
+                                    for line in &self.import_preview_lines {
+                                        ui.label(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.text_secondary),
+                                        );
+                                    }
+                                });
+                            });
+                    }
                     ui.add_space(10.0);
 
                     if self.transfer_running {
@@ -10319,5 +10716,115 @@ impl eframe::App for DataAnvilApp {
         }
 
         self.render_modals(ctx, &palette);
+
+        // Keyboard Shortcuts Cheat Sheet Modal
+        if self.show_shortcuts_modal {
+            let mut open = self.show_shortcuts_modal;
+            egui::Window::new("Keyboard Shortcuts — DataAnvil")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(480.0)
+                .show(ctx, |ui| {
+                    egui::Grid::new("shortcuts_help_grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .spacing([20.0, 8.0])
+                        .show(ui, |ui| {
+                            for (keys, desc) in [
+                                ("Ctrl + Enter / F5", "Execute active SQL / NoSQL query or script"),
+                                ("Escape", "Cancel currently running query"),
+                                ("Ctrl + T", "Open new SQL script tab"),
+                                ("Ctrl + S", "Save active SQL script to .sql file"),
+                                ("Ctrl + Shift + F", "Format SQL query"),
+                                ("Ctrl + Space", "Toggle SQL autocomplete popup"),
+                                ("Ctrl + K", "Open Quick Jump palette (tables, views, indexes)"),
+                            ] {
+                                pill_badge(ui, keys, palette.subtle_bg, palette.accent);
+                                ui.label(RichText::new(desc).color(palette.text_primary));
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(
+                            "Tip: Open tabs, theme preference, query timeout, and ★ Favorite queries persist automatically across restarts.",
+                        )
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    );
+                });
+            self.show_shortcuts_modal = open;
+        }
+
+        // About DataAnvil v1.0.0 Modal
+        if self.show_about_modal {
+            let mut open = self.show_about_modal;
+            egui::Window::new("About DataAnvil")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(9),
+                            palette.accent_solid,
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "DA",
+                            egui::FontId::proportional(18.0),
+                            Color32::WHITE,
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("DataAnvil v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(18.0)
+                                    .strong()
+                                    .color(palette.text_primary),
+                            );
+                            ui.label(
+                                RichText::new("Universal Native Database Studio in Rust")
+                                    .size(12.5)
+                                    .color(palette.text_muted),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "• 36 SQL, NoSQL, Analytical, Time-Series, Graph & Cloud engines\n\
+                             • Enterprise Auth: Windows SSPI/NTLM, Entra ID + Browser OAuth PKCE, AWS IAM RDS, Custom CA/mTLS, MongoDB Atlas SRV + SCRAM-SHA-1 + X.509, GCP SA JSON & Snowflake Key-Pair JWT\n\
+                             • Full Pro DBA Suite: Visual ER Diagram, Schema & Data Diff, Table Designer, Live Server Monitor, Backup/Restore, Mock Data Generator & Cross-Platform Encrypted Vault",
+                        )
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Copyright © 2026 Sudesh · MIT License")
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.hyperlink_to("GitHub", "https://github.com/Sudeshc/DataAnvil");
+                        });
+                    });
+                });
+            self.show_about_modal = open;
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_workspace();
     }
 }

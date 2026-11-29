@@ -1,0 +1,36 @@
+# Copyright (c) 2026 Sudesh
+# SPDX-License-Identifier: MIT
+#
+# Winget package manifest template for DataAnvil v1.0.0
+# Update InstallerSha256 from SHA256SUMS.txt after publishing v1.0.0 release.
+
+PackageIdentifier: Sudeshc.DataAnvil
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Sudesh
+PublisherUrl: https://github.com/Sudeshc/DataAnvil
+PublisherSupportUrl: https://github.com/Sudeshc/DataAnvil/issues
+Author: Sudesh
+PackageName: DataAnvil
+PackageUrl: https://github.com/Sudeshc/DataAnvil
+License: MIT
+LicenseUrl: https://github.com/Sudeshc/DataAnvil/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Sudesh
+ShortDescription: Blazing-fast native universal database studio in Rust supporting 36 SQL, NoSQL, analytical, and cloud engines.
+Tags:
+  - database
+  - sql
+  - nosql
+  - postgres
+  - mysql
+  - mongodb
+  - mssql
+  - sqlite
+  - gui
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    InstallerUrl: https://github.com/Sudeshc/DataAnvil/releases/download/v1.0.0/DataAnvil-v1.0.0-windows-x64-setup.exe
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

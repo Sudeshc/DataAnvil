@@ -18,12 +18,47 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Returns the persistent DataAnvil config directory (`%APPDATA%\DataAnvil` on Windows).
+/// Returns the persistent DataAnvil config directory:
+/// - Windows: `%APPDATA%\DataAnvil`
+/// - macOS:   `~/Library/Application Support/DataAnvil`
+/// - Linux:   `$XDG_CONFIG_HOME/DataAnvil` or `~/.config/DataAnvil`
 pub fn config_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("DataAnvil");
-        if std::fs::create_dir_all(&dir).is_ok() {
-            return dir;
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let dir = PathBuf::from(appdata).join("DataAnvil");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return dir;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let dir = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("DataAnvil");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return dir;
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                let dir = PathBuf::from(xdg).join("DataAnvil");
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    return dir;
+                }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let dir = PathBuf::from(home).join(".config").join("DataAnvil");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return dir;
+            }
         }
     }
     let fallback = std::env::temp_dir().join("DataAnvil");
@@ -41,6 +76,10 @@ pub fn history_file_path() -> PathBuf {
 
 pub fn transfer_jobs_file_path() -> PathBuf {
     config_dir().join("transfer_jobs.json")
+}
+
+pub fn workspace_file_path() -> PathBuf {
+    config_dir().join("workspace.json")
 }
 
 pub fn sample_db_path() -> PathBuf {
@@ -98,7 +137,18 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     mg.ssl_mode = SslMode::Disable;
     mg.folder = "Docker Local".into();
 
-    vec![pg, my, ms, mg]
+    let mut rd = ConnectionProfile::new_default(EngineKind::Redis);
+    rd.id = "docker_redis_demo".into();
+    rd.name = "Docker Redis 7".into();
+    rd.environment = EnvironmentTag::Development;
+    rd.host = "127.0.0.1".into();
+    rd.port = 6379;
+    rd.database = "0".into();
+    rd.ssl_mode = SslMode::Disable;
+    rd.auth.mode = AuthMode::None;
+    rd.folder = "Docker Local".into();
+
+    vec![pg, my, ms, mg, rd]
 }
 
 pub fn load_connections() -> Vec<ConnectionProfile> {
@@ -162,6 +212,20 @@ pub fn save_transfer_jobs(jobs: &[SavedTransferJob]) -> Result<(), String> {
         .map_err(|e| format!("Failed to serialize transfer jobs: {}", e))?;
     std::fs::write(transfer_jobs_file_path(), json)
         .map_err(|e| format!("Failed to save transfer jobs: {}", e))
+}
+
+pub fn load_workspace_state() -> crate::models::SavedWorkspaceState {
+    let Ok(content) = std::fs::read_to_string(workspace_file_path()) else {
+        return crate::models::SavedWorkspaceState::default();
+    };
+    serde_json::from_str(&content).unwrap_or_default()
+}
+
+pub fn save_workspace_state(state: &crate::models::SavedWorkspaceState) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("Failed to serialize workspace state: {}", e))?;
+    std::fs::write(workspace_file_path(), json)
+        .map_err(|e| format!("Failed to save workspace state: {}", e))
 }
 
 pub fn export_connections_to(path: &Path, profiles: &[ConnectionProfile]) -> Result<(), String> {

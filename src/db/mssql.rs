@@ -27,22 +27,32 @@ pub async fn connect_mssql(
     }
     match profile.auth.mode {
         AuthMode::WindowsIntegrated => {
-            if profile.username.trim().is_empty() {
-                config.authentication(AuthMethod::Integrated);
-            } else {
-                // Explicit Windows / AD NTLM credentials (`DOMAIN\user` or separate domain field)
-                let full_user = if profile.username.contains('\\')
-                    || profile.auth.windows_domain.trim().is_empty()
-                {
-                    profile.username.trim().to_string()
+            #[cfg(windows)]
+            {
+                if profile.username.trim().is_empty() {
+                    config.authentication(AuthMethod::Integrated);
                 } else {
-                    format!(
-                        "{}\\{}",
-                        profile.auth.windows_domain.trim(),
-                        profile.username.trim()
-                    )
-                };
-                config.authentication(AuthMethod::windows(full_user, profile.password.clone()));
+                    // Explicit Windows / AD NTLM credentials (`DOMAIN\user` or separate domain field)
+                    let full_user = if profile.username.contains('\\')
+                        || profile.auth.windows_domain.trim().is_empty()
+                    {
+                        profile.username.trim().to_string()
+                    } else {
+                        format!(
+                            "{}\\{}",
+                            profile.auth.windows_domain.trim(),
+                            profile.username.trim()
+                        )
+                    };
+                    config.authentication(AuthMethod::windows(full_user, profile.password.clone()));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(
+                    "Windows Integrated SSPI/NTLM authentication is only supported on Windows. Use SQL Server Login or Microsoft Entra ID on macOS/Linux."
+                        .into(),
+                );
             }
         }
         AuthMode::AzureEntraToken => {

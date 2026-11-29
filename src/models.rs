@@ -519,6 +519,12 @@ pub struct AuthConfig {
     /// Optional Windows AD domain (e.g. `CORP`) for SQL Server NTLM auth.
     #[serde(default)]
     pub windows_domain: String,
+    /// Optional Azure Entra Tenant ID or OAuth Client ID (for Interactive Browser OAuth PKCE).
+    #[serde(default)]
+    pub azure_tenant_id: String,
+    /// Optional custom Azure Entra resource URI override.
+    #[serde(default)]
+    pub azure_resource: String,
 }
 
 /// Optional SSH port-forwarding tunnel configuration (uses system OpenSSH `ssh -N -L`).
@@ -546,6 +552,10 @@ impl Default for SshTunnelConfig {
 }
 
 /// Persistent database connection profile.
+fn default_query_timeout_secs() -> u64 {
+    60
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionProfile {
     pub id: String,
@@ -573,6 +583,9 @@ pub struct ConnectionProfile {
     /// Optional custom RGB accent color for connection badges and open workbench tabs.
     #[serde(default)]
     pub tab_color: Option<[u8; 3]>,
+    /// Per-connection query execution timeout in seconds (0 = unlimited).
+    #[serde(default = "default_query_timeout_secs")]
+    pub query_timeout_secs: u64,
 }
 
 impl ConnectionProfile {
@@ -676,6 +689,7 @@ impl ConnectionProfile {
             },
             folder: String::new(),
             tab_color: None,
+            query_timeout_secs: default_query_timeout_secs(),
         }
     }
 
@@ -1465,4 +1479,57 @@ pub struct MockGenReport {
     pub rows_inserted: usize,
     pub elapsed_ms: u64,
     pub error: Option<String>,
+}
+
+// ==================== WORKSPACE SESSION PERSISTENCE & FAVORITES ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedTabState {
+    pub title: String,
+    pub conn_id: String,
+    pub sql: String,
+    #[serde(default)]
+    pub is_pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FavoriteQuery {
+    pub id: String,
+    pub name: String,
+    pub sql: String,
+    #[serde(default)]
+    pub engine_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedWorkspaceState {
+    #[serde(default = "default_true_ws")]
+    pub dark_mode: bool,
+    #[serde(default = "default_query_timeout_secs")]
+    pub global_query_timeout_secs: u64,
+    #[serde(default)]
+    pub tabs: Vec<SavedTabState>,
+    #[serde(default)]
+    pub active_tab_index: usize,
+    #[serde(default)]
+    pub favorites: Vec<FavoriteQuery>,
+    #[serde(default)]
+    pub window_size: Option<[f32; 2]>,
+}
+
+fn default_true_ws() -> bool {
+    true
+}
+
+impl Default for SavedWorkspaceState {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            global_query_timeout_secs: default_query_timeout_secs(),
+            tabs: Vec::new(),
+            active_tab_index: 0,
+            favorites: Vec::new(),
+            window_size: None,
+        }
+    }
 }

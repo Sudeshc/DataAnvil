@@ -5,6 +5,8 @@
 #   - PostgreSQL 16 : 127.0.0.1:5439  (db: dataanvil_demo, user: forge, pass: ForgePass123!)
 #   - MySQL 8.4     : 127.0.0.1:3309  (db: dataanvil_demo, user: forge, pass: ForgePass123!)
 #   - SQL Server 22 : 127.0.0.1:1439  (db: dataanvil_demo, user: sa,    pass: ForgePass123!)
+#   - MongoDB 7     : 127.0.0.1:27019 (db: dataanvil_demo, user: forge, pass: ForgePass123!)
+#   - Redis 7       : 127.0.0.1:6379  (db: 0, no auth)
 
 services:
   postgres:
@@ -72,4 +74,15 @@ services:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 4s
       timeout: 4s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: dataanvil-redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
       retries: 20
