@@ -183,15 +183,23 @@ pub fn render_result_charts(
         }
     }
 
+    let avail = ui.available_size();
+    let inner_w = (avail.x - 24.0).max(240.0);
+    let inner_h = (avail.y - 24.0).max(160.0);
+
     if series.is_empty() {
         card_frame(p).show(ui, |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Column '{}' does not contain numeric values. Pick a numeric Metric (Y) column above.",
-                    result.columns[cfg.value_col]
-                ))
-                .color(p.warning),
-            );
+            ui.set_min_size(Vec2::new(inner_w, inner_h));
+            ui.vertical_centered(|ui| {
+                ui.add_space(36.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Column '{}' does not contain numeric values. Pick a numeric Metric (Y) column above.",
+                        result.columns[cfg.value_col]
+                    ))
+                    .color(p.warning),
+                );
+            });
         });
         return;
     }
@@ -199,6 +207,7 @@ pub fn render_result_charts(
     let palette = [p.accent, p.teal, p.purple, p.success, p.warning, p.danger];
 
     card_frame(p).show(ui, |ui| {
+        ui.set_min_size(Vec2::new(inner_w, inner_h));
         let title = format!(
             "{} by {}",
             result.columns[cfg.value_col], result.columns[cfg.label_col]
@@ -229,7 +238,10 @@ fn format_compact_num(v: f64) -> String {
 }
 
 fn paint_vertical_bars(ui: &mut Ui, series: &[(String, f64)], p: &StudioPalette, colors: &[Color32]) {
-    let desired = Vec2::new(ui.available_width().max(300.0), (ui.available_height() - 12.0).clamp(170.0, 320.0));
+    let desired = Vec2::new(
+        ui.available_width().max(300.0),
+        (ui.available_height() - 12.0).max(200.0),
+    );
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -313,7 +325,11 @@ fn paint_horizontal_bars(ui: &mut Ui, series: &[(String, f64)], p: &StudioPalett
         .map(|(_, v)| v.max(0.0))
         .fold(0.0_f64, f64::max)
         .max(1.0);
-    ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+    ScrollArea::vertical()
+        .id_salt("chart_hbars_scroll")
+        .auto_shrink([false, false])
+        .max_height((ui.available_height() - 8.0).max(160.0))
+        .show(ui, |ui| {
         for (i, (label, val)) in series.iter().enumerate() {
             let color = colors[i % colors.len()];
             ui.horizontal(|ui| {
@@ -344,7 +360,10 @@ fn paint_horizontal_bars(ui: &mut Ui, series: &[(String, f64)], p: &StudioPalett
 }
 
 fn paint_line_chart(ui: &mut Ui, series: &[(String, f64)], p: &StudioPalette) {
-    let desired = Vec2::new(ui.available_width().max(300.0), (ui.available_height() - 12.0).clamp(170.0, 320.0));
+    let desired = Vec2::new(
+        ui.available_width().max(300.0),
+        (ui.available_height() - 12.0).max(200.0),
+    );
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 

@@ -4264,61 +4264,69 @@ impl DataForgeApp {
                     });
                 }
                 TableBrowserSubTab::ForeignKeys => {
-                    ScrollArea::vertical().show(ui, |ui| {
-                        card_frame(p).show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Foreign Key Relationships ({})",
-                                    tbl_fks.len()
-                                ))
-                                .strong()
-                                .size(14.0),
-                            );
-                            ui.add_space(8.0);
-                            if tbl_fks.is_empty() {
+                    let avail = ui.available_size();
+                    card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(
+                            (avail.x - 24.0).max(200.0),
+                            (avail.y - 24.0).max(140.0),
+                        ));
+                        ScrollArea::both()
+                            .id_salt(("tbl_fk_scroll", table_name.as_str()))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("No foreign key constraints on this table.")
-                                        .color(p.text_muted),
+                                    RichText::new(format!(
+                                        "Foreign Key Relationships ({})",
+                                        tbl_fks.len()
+                                    ))
+                                    .strong()
+                                    .size(14.0),
                                 );
-                            } else {
-                                for fk in &tbl_fks {
-                                    ui.horizontal(|ui| {
-                                        let is_out =
-                                            fk.from_table.eq_ignore_ascii_case(&table_name);
-                                        pill_badge(
-                                            ui,
-                                            if is_out { "OUTGOING" } else { "INCOMING" },
-                                            if is_out { p.accent_soft } else { p.purple_soft },
-                                            if is_out { p.accent } else { p.purple },
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}.{}  -->  {}.{}   [{}]",
-                                                fk.from_table,
-                                                fk.from_column,
-                                                fk.to_table,
-                                                fk.to_column,
-                                                fk.name
-                                            ))
-                                            .monospace()
-                                            .size(12.0),
-                                        );
-                                        let target = if is_out {
-                                            (fk.to_schema.clone(), fk.to_table.clone())
-                                        } else {
-                                            (fk.from_schema.clone(), fk.from_table.clone())
-                                        };
-                                        if ui
-                                            .small_button(format!("Open {}", target.1))
-                                            .clicked()
-                                        {
-                                            jump_to_table = Some(target);
-                                        }
-                                    });
-                                    ui.add_space(4.0);
+                                ui.add_space(8.0);
+                                if tbl_fks.is_empty() {
+                                    ui.label(
+                                        RichText::new("No foreign key constraints on this table.")
+                                            .color(p.text_muted),
+                                    );
+                                } else {
+                                    for fk in &tbl_fks {
+                                        ui.horizontal(|ui| {
+                                            let is_out =
+                                                fk.from_table.eq_ignore_ascii_case(&table_name);
+                                            pill_badge(
+                                                ui,
+                                                if is_out { "OUTGOING" } else { "INCOMING" },
+                                                if is_out { p.accent_soft } else { p.purple_soft },
+                                                if is_out { p.accent } else { p.purple },
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}.{}  -->  {}.{}   [{}]",
+                                                    fk.from_table,
+                                                    fk.from_column,
+                                                    fk.to_table,
+                                                    fk.to_column,
+                                                    fk.name
+                                                ))
+                                                .monospace()
+                                                .size(12.0),
+                                            );
+                                            let target = if is_out {
+                                                (fk.to_schema.clone(), fk.to_table.clone())
+                                            } else {
+                                                (fk.from_schema.clone(), fk.from_table.clone())
+                                            };
+                                            if ui
+                                                .small_button(format!("Open {}", target.1))
+                                                .clicked()
+                                            {
+                                                jump_to_table = Some(target);
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                    }
                                 }
-                            }
-                        });
+                            });
                     });
                 }
                 TableBrowserSubTab::Ddl => {
@@ -4326,7 +4334,11 @@ impl DataForgeApp {
                         .as_ref()
                         .map(|t| t.ddl_preview(engine, &tbl_fks, &tbl_idxs))
                         .unwrap_or_else(|| "-- DDL unavailable".into());
-                    card_frame(p).show(ui, |ui| {
+                    let avail = ui.available_size();
+                    card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                        let iw = (avail.x - 24.0).max(200.0);
+                        let ih = (avail.y - 24.0).max(140.0);
+                        ui.set_min_size(Vec2::new(iw, ih));
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Table & Index DDL").strong().size(14.0));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4342,9 +4354,12 @@ impl DataForgeApp {
                             });
                         });
                         ui.separator();
-                        ScrollArea::vertical().show(ui, |ui| {
-                            ui.label(highlight_sql(&ddl_text, p, ui.available_width()));
-                        });
+                        ScrollArea::both()
+                            .id_salt(("tbl_ddl_scroll", table_name.as_str()))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.label(highlight_sql(&ddl_text, p, (iw - 18.0).max(240.0)));
+                            });
                     });
                 }
                 TableBrowserSubTab::Charts => {
@@ -5262,7 +5277,20 @@ impl DataForgeApp {
                 if let Some(res) = &tab.result {
                     render_result_charts(ui, res, &mut tab.chart_cfg, p);
                 } else {
-                    ui.label(RichText::new("Run a query first to chart results.").color(p.text_muted));
+                    let avail = ui.available_size();
+                    card_frame(p).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(
+                            (avail.x - 24.0).max(200.0),
+                            (avail.y - 24.0).max(140.0),
+                        ));
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(36.0);
+                            ui.label(
+                                RichText::new("Run a query first to chart results.")
+                                    .color(p.text_muted),
+                            );
+                        });
+                    });
                 }
             }
 
@@ -5270,9 +5298,20 @@ impl DataForgeApp {
                 if let Some(res) = &self.tabs[tab_idx].result {
                     render_column_profiler(ui, res, p);
                 } else {
-                    ui.label(
-                        RichText::new("Run a query first to profile columns.").color(p.text_muted),
-                    );
+                    let avail = ui.available_size();
+                    card_frame(p).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(
+                            (avail.x - 24.0).max(200.0),
+                            (avail.y - 24.0).max(140.0),
+                        ));
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(36.0);
+                            ui.label(
+                                RichText::new("Run a query first to profile columns.")
+                                    .color(p.text_muted),
+                            );
+                        });
+                    });
                 }
             }
 
@@ -5283,44 +5322,68 @@ impl DataForgeApp {
                         render_document_explorer(ui, res, &mut tab.doc_viewer, p);
                     }
                 } else {
-                    ui.label(
-                        RichText::new("Run a query first to inspect Documents / JSON.")
-                            .color(p.text_muted),
-                    );
+                    let avail = ui.available_size();
+                    card_frame(p).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(
+                            (avail.x - 24.0).max(200.0),
+                            (avail.y - 24.0).max(140.0),
+                        ));
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(36.0);
+                            ui.label(
+                                RichText::new("Run a query first to inspect Documents / JSON.")
+                                    .color(p.text_muted),
+                            );
+                        });
+                    });
                 }
             }
 
             ResultViewTab::ExplainPlan => {
+                let avail = ui.available_size();
+                let iw = (avail.x - 24.0).max(200.0);
+                let ih = (avail.y - 24.0).max(140.0);
                 if let Some(plan) = &self.tabs[tab_idx].explain_result {
-                    card_frame(p).show(ui, |ui| {
+                    card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(iw, ih));
+                        ui.set_max_size(Vec2::new(iw, ih));
                         ui.label(
                             RichText::new(format!("Query Execution Plan ({} ms)", plan.elapsed_ms))
                                 .strong()
                                 .color(p.accent),
                         );
                         ui.separator();
-                        ScrollArea::vertical().show(ui, |ui| {
-                            for row in &plan.rows {
-                                let line = row
-                                    .iter()
-                                    .map(|c| c.display_text())
-                                    .collect::<Vec<_>>()
-                                    .join("  |  ");
-                                ui.label(
-                                    RichText::new(line)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(p.text_primary),
-                                );
-                            }
-                        });
+                        ScrollArea::both()
+                            .id_salt("explain_plan_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for row in &plan.rows {
+                                    let line = row
+                                        .iter()
+                                        .map(|c| c.display_text())
+                                        .collect::<Vec<_>>()
+                                        .join("  |  ");
+                                    ui.label(
+                                        RichText::new(line)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.text_primary),
+                                    );
+                                }
+                            });
                     });
                 } else {
-                    card_frame(p).show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Click 'Explain' to inspect the database query plan.")
+                    card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(iw, ih));
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(36.0);
+                            ui.label(
+                                RichText::new(
+                                    "Click 'Explain' to inspect the database query plan.",
+                                )
                                 .color(p.text_muted),
-                        );
+                            );
+                        });
                     });
                 }
             }
@@ -7112,9 +7175,15 @@ impl DataForgeApp {
             self.restore_target_conn = active_conns[0].0.clone();
         }
 
-        ScrollArea::vertical().show(ui, |ui| {
+        let full_w = (ui.available_width() - 16.0).max(320.0);
+        ScrollArea::vertical()
+            .id_salt("data_transfer_screen_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(full_w);
             // Header + 5-Mode Switcher
             card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_min_width((full_w - 22.0).max(280.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Data Transfer, Backup & Restore Studio")
@@ -7967,9 +8036,15 @@ impl DataForgeApp {
             .map(|s| s.profile.engine)
             .unwrap_or(EngineKind::Postgres);
 
-        ScrollArea::vertical().show(ui, |ui| {
+        let full_w = (ui.available_width() - 16.0).max(320.0);
+        ScrollArea::vertical()
+            .id_salt("user_mgmt_screen_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(full_w);
             // Header & Connection Picker
             card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_min_width((full_w - 22.0).max(280.0));
                 ui.horizontal_wrapped(|ui| {
                     ui_engine_icon(ui, EngineIconKind::from(cur_engine), 20.0, true);
                     ui.label(
@@ -8217,9 +8292,15 @@ impl DataForgeApp {
                 .unwrap_or_else(|| active_conns[0].0.clone());
         }
 
-        ScrollArea::vertical().show(ui, |ui| {
+        let full_w = (ui.available_width() - 16.0).max(320.0);
+        ScrollArea::vertical()
+            .id_salt("schema_diff_screen_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(full_w);
             // Header & mode switcher
             card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_min_width((full_w - 22.0).max(280.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Schema & Data Diff Studio")
@@ -8773,8 +8854,14 @@ impl DataForgeApp {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
 
-        ScrollArea::vertical().show(ui, |ui| {
+        let full_w = (ui.available_width() - 16.0).max(320.0);
+        ScrollArea::vertical()
+            .id_salt("server_monitor_screen_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(full_w);
             card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_min_width((full_w - 22.0).max(280.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Live Server Monitor & Session Manager")
