@@ -1044,6 +1044,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "hmac",
+ "image",
  "mysql",
  "native-tls",
  "postgres-native-tls",
