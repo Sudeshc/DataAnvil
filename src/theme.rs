@@ -287,6 +287,16 @@ pub fn apply_studio_theme(ctx: &Context, dark_mode: bool) -> StudioPalette {
     style.spacing.item_spacing = egui::vec2(7.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 26.0;
+
+    // Crisp, solid, easy-to-grab horizontal & vertical scrollbars everywhere
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = 11.0;
+    scroll.handle_min_length = 28.0;
+    scroll.bar_inner_margin = 3.0;
+    scroll.bar_outer_margin = 2.0;
+    scroll.floating = false;
+    scroll.foreground_color = true;
+    style.spacing.scroll = scroll;
     style.text_styles.insert(
         TextStyle::Heading,
         egui::FontId::new(18.0, FontFamily::Proportional),

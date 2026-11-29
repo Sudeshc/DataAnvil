@@ -3335,7 +3335,11 @@ impl DataForgeApp {
             .collect();
         rows.sort_by_key(|pr| !self.connected.contains_key(&pr.id));
 
+        let hub_avail = ui.available_size();
         card_frame(p).inner_margin(Margin::same(6)).show(ui, |ui| {
+            let inner_w = (hub_avail.x - 16.0).max(260.0);
+            let inner_h = (hub_avail.y - 16.0).max(160.0);
+            ui.set_min_size(Vec2::new(inner_w, inner_h));
             if rows.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(28.0);
@@ -3349,16 +3353,28 @@ impl DataForgeApp {
                 return;
             }
 
-            TableBuilder::new(ui)
-                .striped(true)
-                .resizable(true)
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::initial(92.0).at_least(80.0)) // Status
-                .column(Column::initial(220.0).at_least(150.0)) // Name
-                .column(Column::initial(110.0).at_least(85.0)) // Engine
-                .column(Column::remainder().at_least(160.0)) // Endpoint
-                .column(Column::initial(84.0).at_least(70.0)) // Env
-                .column(Column::initial(215.0).at_least(195.0)) // Actions
+            ScrollArea::horizontal()
+                .id_salt("hub_table_hscroll")
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    let tbl_h = (inner_h - 18.0).max(100.0);
+                    TableBuilder::new(ui)
+                        .striped(true)
+                        .resizable(true)
+                        .vscroll(true)
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .min_scrolled_height(tbl_h)
+                        .max_scroll_height(tbl_h)
+                        .cell_layout(Layout::left_to_right(Align::Center))
+                        .column(Column::initial(96.0).at_least(80.0)) // Status
+                        .column(Column::initial(220.0).at_least(150.0)) // Name
+                        .column(Column::initial(115.0).at_least(85.0)) // Engine
+                        .column(Column::remainder().at_least(180.0)) // Endpoint
+                        .column(Column::initial(88.0).at_least(70.0)) // Env
+                        .column(Column::initial(220.0).at_least(195.0)) // Actions
                 .header(26.0, |mut h| {
                     for title in ["Status", "Connection Name", "Engine", "Host / Endpoint", "Env", "Actions"] {
                         h.col(|ui| {
@@ -3475,6 +3491,7 @@ impl DataForgeApp {
                             });
                         });
                     }
+                });
                 });
         });
 
@@ -4069,145 +4086,181 @@ impl DataForgeApp {
                     self.render_results_pane(ctx, ui, p, false);
                 }
                 TableBrowserSubTab::Columns => {
-                    ScrollArea::vertical().show(ui, |ui| {
-                        if let Some(tbl) = &tbl_meta {
-                            card_frame(p).show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("Columns ({})", tbl.columns.len()))
-                                        .strong()
-                                        .size(14.0),
-                                );
-                                ui.add_space(6.0);
-                                egui::Grid::new("cols_struct_grid")
-                                    .striped(true)
-                                    .spacing([18.0, 7.0])
-                                    .show(ui, |ui| {
-                                        for h in
-                                            ["Key", "Column Name", "Data Type", "Nullable", "Default"]
-                                        {
-                                            ui.label(
-                                                RichText::new(h).strong().color(p.text_muted),
-                                            );
-                                        }
-                                        ui.end_row();
-                                        for col in &tbl.columns {
-                                            ui.horizontal(|ui| {
-                                                if col.is_primary_key {
-                                                    pill_badge(ui, "PK", p.warning_soft, p.gold);
-                                                }
-                                                if col.is_foreign_key {
-                                                    pill_badge(ui, "FK", p.accent_soft, p.accent);
-                                                }
-                                            });
-                                            ui.label(
-                                                RichText::new(&col.name)
-                                                    .strong()
-                                                    .color(p.text_primary),
-                                            );
-                                            ui.label(
-                                                RichText::new(&col.data_type)
-                                                    .monospace()
-                                                    .color(p.accent),
-                                            );
-                                            ui.label(
-                                                RichText::new(if col.nullable {
-                                                    "NULL"
-                                                } else {
-                                                    "NOT NULL"
-                                                })
-                                                .size(11.5)
-                                                .color(if col.nullable {
-                                                    p.text_muted
-                                                } else {
-                                                    p.text_primary
-                                                }),
-                                            );
-                                            ui.label(
-                                                RichText::new(
-                                                    col.default_value.as_deref().unwrap_or("—"),
-                                                )
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(p.text_secondary),
-                                            );
+                    let avail = ui.available_size();
+                    card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(
+                            (avail.x - 24.0).max(200.0),
+                            (avail.y - 24.0).max(140.0),
+                        ));
+                        ScrollArea::both()
+                            .id_salt(("cols_struct_scroll", table_name.as_str()))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if let Some(tbl) = &tbl_meta {
+                                    ui.label(
+                                        RichText::new(format!("Columns ({})", tbl.columns.len()))
+                                            .strong()
+                                            .size(14.0),
+                                    );
+                                    ui.add_space(6.0);
+                                    egui::Grid::new("cols_struct_grid")
+                                        .striped(true)
+                                        .spacing([18.0, 7.0])
+                                        .show(ui, |ui| {
+                                            for h in [
+                                                "Key",
+                                                "Column Name",
+                                                "Data Type",
+                                                "Nullable",
+                                                "Default",
+                                            ] {
+                                                ui.label(
+                                                    RichText::new(h).strong().color(p.text_muted),
+                                                );
+                                            }
                                             ui.end_row();
-                                        }
-                                    });
-                            });
-                        }
-                    });
-                }
-                TableBrowserSubTab::Indexes => {
-                    ScrollArea::vertical().show(ui, |ui| {
-                        card_frame(p).show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Indexes on {} ({})",
-                                    table_name,
-                                    tbl_idxs.len()
-                                ))
-                                .strong()
-                                .size(14.0),
-                            );
-                            ui.add_space(8.0);
-                            if tbl_idxs.is_empty() {
-                                ui.label(
-                                    RichText::new("No indexes reported for this table/view.")
-                                        .color(p.text_muted),
-                                );
-                            } else {
-                                egui::Grid::new("tbl_indexes_grid")
-                                    .striped(true)
-                                    .spacing([16.0, 8.0])
-                                    .show(ui, |ui| {
-                                        for h in
-                                            ["Type", "Index Name", "Columns", "Method", "Definition"]
-                                        {
-                                            ui.label(
-                                                RichText::new(h).strong().color(p.text_muted),
-                                            );
-                                        }
-                                        ui.end_row();
-                                        for ix in &tbl_idxs {
-                                            let (bg, fg) = if ix.is_primary {
-                                                (p.warning_soft, p.gold)
-                                            } else if ix.is_unique {
-                                                (p.success_soft, p.success)
-                                            } else {
-                                                (p.accent_soft, p.accent)
-                                            };
-                                            pill_badge(ui, ix.kind_badge(), bg, fg);
-                                            ui.label(
-                                                RichText::new(&ix.name)
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(p.text_primary),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "({})",
-                                                    ix.columns.join(", ")
-                                                ))
-                                                .monospace()
-                                                .color(p.accent),
-                                            );
-                                            ui.label(
-                                                RichText::new(&ix.method)
+                                            for col in &tbl.columns {
+                                                ui.horizontal(|ui| {
+                                                    if col.is_primary_key {
+                                                        pill_badge(
+                                                            ui,
+                                                            "PK",
+                                                            p.warning_soft,
+                                                            p.gold,
+                                                        );
+                                                    }
+                                                    if col.is_foreign_key {
+                                                        pill_badge(
+                                                            ui,
+                                                            "FK",
+                                                            p.accent_soft,
+                                                            p.accent,
+                                                        );
+                                                    }
+                                                });
+                                                ui.label(
+                                                    RichText::new(&col.name)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&col.data_type)
+                                                        .monospace()
+                                                        .color(p.accent),
+                                                );
+                                                ui.label(
+                                                    RichText::new(if col.nullable {
+                                                        "NULL"
+                                                    } else {
+                                                        "NOT NULL"
+                                                    })
+                                                    .size(11.5)
+                                                    .color(if col.nullable {
+                                                        p.text_muted
+                                                    } else {
+                                                        p.text_primary
+                                                    }),
+                                                );
+                                                ui.label(
+                                                    RichText::new(
+                                                        col.default_value
+                                                            .as_deref()
+                                                            .unwrap_or("—"),
+                                                    )
                                                     .monospace()
                                                     .size(11.5)
                                                     .color(p.text_secondary),
-                                            );
-                                            ui.label(
-                                                RichText::new(&ix.definition)
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(p.text_muted),
-                                            );
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                            });
+                    });
+                }
+                TableBrowserSubTab::Indexes => {
+                    let avail = ui.available_size();
+                    card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(
+                            (avail.x - 24.0).max(200.0),
+                            (avail.y - 24.0).max(140.0),
+                        ));
+                        ScrollArea::both()
+                            .id_salt(("tbl_idx_scroll", table_name.as_str()))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Indexes on {} ({})",
+                                        table_name,
+                                        tbl_idxs.len()
+                                    ))
+                                    .strong()
+                                    .size(14.0),
+                                );
+                                ui.add_space(8.0);
+                                if tbl_idxs.is_empty() {
+                                    ui.label(
+                                        RichText::new("No indexes reported for this table/view.")
+                                            .color(p.text_muted),
+                                    );
+                                } else {
+                                    egui::Grid::new("tbl_indexes_grid")
+                                        .striped(true)
+                                        .spacing([16.0, 8.0])
+                                        .show(ui, |ui| {
+                                            for h in [
+                                                "Type",
+                                                "Index Name",
+                                                "Columns",
+                                                "Method",
+                                                "Definition",
+                                            ] {
+                                                ui.label(
+                                                    RichText::new(h).strong().color(p.text_muted),
+                                                );
+                                            }
                                             ui.end_row();
-                                        }
-                                    });
-                            }
-                        });
+                                            for ix in &tbl_idxs {
+                                                let (bg, fg) = if ix.is_primary {
+                                                    (p.warning_soft, p.gold)
+                                                } else if ix.is_unique {
+                                                    (p.success_soft, p.success)
+                                                } else {
+                                                    (p.accent_soft, p.accent)
+                                                };
+                                                pill_badge(ui, ix.kind_badge(), bg, fg);
+                                                ui.label(
+                                                    RichText::new(&ix.name)
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "({})",
+                                                        ix.columns.join(", ")
+                                                    ))
+                                                    .monospace()
+                                                    .color(p.accent),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&ix.method)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(p.text_secondary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&ix.definition)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(p.text_muted),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                            });
                     });
                 }
                 TableBrowserSubTab::ForeignKeys => {
@@ -4875,14 +4928,18 @@ impl DataForgeApp {
             ResultViewTab::DataGrid => {
                 let tab = &mut self.tabs[tab_idx];
                 let Some(res) = &tab.result else {
+                    let avail = ui.available_size();
                     card_frame(p).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(
+                            (avail.x - 24.0).max(200.0),
+                            (avail.y - 24.0).max(140.0),
+                        ));
                         ui.vertical_centered(|ui| {
-                            ui.add_space(28.0);
+                            ui.add_space(40.0);
                             ui.label(
                                 RichText::new("Run a query or double-click any table in the left navigator")
                                     .color(p.text_muted),
                             );
-                            ui.add_space(28.0);
                         });
                     });
                     return;
@@ -4918,19 +4975,61 @@ impl DataForgeApp {
                 let col_count = res.columns.len();
                 let edit_mode = tab.edit_mode;
                 let selected_cell = tab.selected_cell;
-                let avail_h = ui.available_height().max(140.0);
+                let avail_w = ui.available_width().max(260.0);
+                let avail_h = ui.available_height().max(150.0);
 
+                // Full-bleed responsive DataGrid: always fills 100% of available width & height
+                // with dedicated solid horizontal & vertical scrollbars even with multiple panels open!
                 card_frame(p).inner_margin(Margin::same(6)).show(ui, |ui| {
-                    let mut builder = TableBuilder::new(ui)
-                        .striped(true)
-                        .resizable(true)
-                        .cell_layout(Layout::left_to_right(Align::Center))
-                        .min_scrolled_height(avail_h - 14.0)
-                        .column(Column::exact(if edit_mode { 56.0 } else { 40.0 }));
+                    let inner_w = (avail_w - 16.0).max(200.0);
+                    let inner_h = (avail_h - 16.0).max(120.0);
+                    ui.set_min_size(Vec2::new(inner_w, inner_h));
 
-                    for _ in 0..col_count {
-                        builder = builder.column(Column::initial(150.0).at_least(80.0));
-                    }
+                    let row_num_w = if edit_mode { 56.0 } else { 44.0 };
+                    let hbar_reserve = 18.0;
+                    let vbar_reserve = 18.0;
+                    let usable_w = (inner_w - row_num_w - vbar_reserve).max(120.0);
+                    let min_col_w = 145.0_f32;
+                    let fitted_col_w = if col_count > 0 {
+                        (usable_w / col_count as f32).max(min_col_w)
+                    } else {
+                        160.0
+                    };
+                    let total_table_w =
+                        (row_num_w + fitted_col_w * col_count as f32 + vbar_reserve).max(inner_w);
+                    let table_body_h = (inner_h - hbar_reserve).max(80.0);
+
+                    ScrollArea::horizontal()
+                        .id_salt(("datagrid_hscroll", tab.id, tab.active_pinned_idx))
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .show(ui, |ui| {
+                            ui.set_min_width(total_table_w);
+                            let mut builder = TableBuilder::new(ui)
+                                .id_salt(("datagrid_tbl", tab.id, col_count))
+                                .striped(true)
+                                .resizable(true)
+                                .vscroll(true)
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
+                                .cell_layout(Layout::left_to_right(Align::Center))
+                                .min_scrolled_height(table_body_h)
+                                .max_scroll_height(table_body_h)
+                                .column(Column::exact(row_num_w));
+
+                            let fits_in_viewport =
+                                col_count > 0 && (col_count as f32 * min_col_w) <= usable_w;
+                            for ci in 0..col_count {
+                                if fits_in_viewport && ci + 1 == col_count {
+                                    builder =
+                                        builder.column(Column::remainder().at_least(fitted_col_w));
+                                } else {
+                                    builder =
+                                        builder.column(Column::initial(fitted_col_w).at_least(90.0));
+                                }
+                            }
 
                     builder
                         .header(28.0, |mut header| {
@@ -5154,6 +5253,7 @@ impl DataForgeApp {
                                 }
                             });
                         });
+                    });
                 });
             }
 
