@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+use crate::db::auth::resolve_azure_entra_token;
 use crate::models::{
-    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, IndexMeta, QueryResult, SchemaGraph,
-    SslMode, TableMeta, TriggerMeta,
+    AuthMode, CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, IndexMeta, QueryResult,
+    SchemaGraph, SslMode, TableMeta, TriggerMeta,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
@@ -24,10 +25,37 @@ pub async fn connect_mssql(
     if !profile.database.is_empty() {
         config.database(&profile.database);
     }
-    config.authentication(AuthMethod::sql_server(
-        profile.username.as_str(),
-        profile.password.as_str(),
-    ));
+    match profile.auth.mode {
+        AuthMode::WindowsIntegrated => {
+            if profile.username.trim().is_empty() {
+                config.authentication(AuthMethod::Integrated);
+            } else {
+                // Explicit Windows / AD NTLM credentials (`DOMAIN\user` or separate domain field)
+                let full_user = if profile.username.contains('\\')
+                    || profile.auth.windows_domain.trim().is_empty()
+                {
+                    profile.username.trim().to_string()
+                } else {
+                    format!(
+                        "{}\\{}",
+                        profile.auth.windows_domain.trim(),
+                        profile.username.trim()
+                    )
+                };
+                config.authentication(AuthMethod::windows(full_user, profile.password.clone()));
+            }
+        }
+        AuthMode::AzureEntraToken => {
+            let token = resolve_azure_entra_token(profile)?;
+            config.authentication(AuthMethod::aad_token(token));
+        }
+        _ => {
+            config.authentication(AuthMethod::sql_server(
+                profile.username.as_str(),
+                profile.password.as_str(),
+            ));
+        }
+    }
 
     match profile.ssl_mode {
         SslMode::Disable => {

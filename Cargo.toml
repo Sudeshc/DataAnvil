@@ -20,6 +20,7 @@ chrono = { version = "0.4", features = ["serde"] }
 url = "2"
 base64 = "0.22"
 hmac = "0.13"
+sha1 = "0.10"
 sha2 = "0.11"
 
 # Async runtime & native OS TLS (Windows Schannel — zero OpenSSL needed)
@@ -32,7 +33,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
 postgres-native-tls = "0.5"
 mysql = { version = "25", default-features = false, features = ["minimal", "native-tls"] }
-tiberius = { version = "0.12", default-features = false, features = ["native-tls", "tds73", "chrono"] }
+tiberius = { version = "0.12", default-features = false, features = ["native-tls", "tds73", "chrono", "winauth"] }
 
 [profile.release]
 opt-level = 3

@@ -1,20 +1,66 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+use crate::db::auth::{
+    generate_aws_rds_iam_token, resolve_aws_credentials, resolve_azure_entra_token,
+};
 use crate::models::{
-    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, IndexMeta, QueryResult, SchemaGraph,
-    SslMode, TableMeta, TriggerMeta,
+    AuthMode, CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, IndexMeta, QueryResult,
+    SchemaGraph, SslMode, TableMeta, TriggerMeta,
 };
 use mysql::prelude::Queryable;
-use mysql::{Conn, OptsBuilder, SslOpts, Value};
+use mysql::{ClientIdentity, Conn, OptsBuilder, SslOpts, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::time::Instant;
+
+fn build_mysql_ssl_opts(profile: &ConnectionProfile) -> SslOpts {
+    let mut ssl = SslOpts::default();
+    if profile.trust_server_cert && profile.ssl_mode != SslMode::VerifyCa {
+        ssl = ssl.with_danger_accept_invalid_certs(true);
+    }
+    if !profile.auth.ca_cert_path.trim().is_empty() {
+        ssl = ssl.with_root_cert_path(Some(PathBuf::from(profile.auth.ca_cert_path.trim())));
+    }
+    if !profile.auth.client_cert_path.trim().is_empty() {
+        let mut ident = ClientIdentity::new(PathBuf::from(profile.auth.client_cert_path.trim()));
+        if !profile.auth.client_key_path.trim().is_empty() {
+            ident = ident.with_password(profile.auth.client_key_path.trim().to_string());
+        }
+        ssl = ssl.with_client_identity(Some(ident));
+    }
+    ssl
+}
 
 pub fn connect_mysql(
     profile: &ConnectionProfile,
     host_override: Option<&str>,
     port_override: Option<u16>,
 ) -> Result<Conn, String> {
+    let effective_password: Option<String> = match profile.auth.mode {
+        AuthMode::None => None,
+        AuthMode::AwsIam => {
+            let creds = resolve_aws_credentials(profile, None, None)?;
+            Some(generate_aws_rds_iam_token(
+                &profile.host,
+                profile.port,
+                &profile.username,
+                &creds,
+                chrono::Utc::now(),
+            ))
+        }
+        AuthMode::AzureEntraToken => Some(resolve_azure_entra_token(profile)?),
+        AuthMode::BearerToken | AuthMode::ApiKey => {
+            let tok = if !profile.auth.api_key_or_token.trim().is_empty() {
+                profile.auth.api_key_or_token.trim().to_string()
+            } else {
+                profile.password.clone()
+            };
+            (!tok.is_empty()).then_some(tok)
+        }
+        _ => (!profile.password.is_empty()).then(|| profile.password.clone()),
+    };
+
     let opts = OptsBuilder::new()
         .ip_or_hostname(Some(host_override.unwrap_or(&profile.host)))
         .tcp_port(port_override.unwrap_or(profile.port))
@@ -23,11 +69,7 @@ pub fn connect_mysql(
         } else {
             Some(profile.username.as_str())
         })
-        .pass(if profile.password.is_empty() {
-            None
-        } else {
-            Some(profile.password.as_str())
-        })
+        .pass(effective_password.as_deref())
         .db_name(if profile.database.is_empty() {
             None
         } else {
@@ -35,15 +77,23 @@ pub fn connect_mysql(
         })
         .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)));
 
-    match profile.ssl_mode {
+    let force_tls = matches!(
+        profile.auth.mode,
+        AuthMode::AwsIam | AuthMode::AzureEntraToken | AuthMode::ClientCertMtls
+    ) || !profile.auth.ca_cert_path.trim().is_empty()
+        || !profile.auth.client_cert_path.trim().is_empty();
+    let effective_ssl = if force_tls && profile.ssl_mode == SslMode::Disable {
+        SslMode::Require
+    } else {
+        profile.ssl_mode
+    };
+
+    match effective_ssl {
         SslMode::Disable => {
             Conn::new(opts).map_err(|e| format!("MySQL connection error: {}", e))
         }
         SslMode::Prefer => {
-            let mut ssl = SslOpts::default();
-            if profile.trust_server_cert {
-                ssl = ssl.with_danger_accept_invalid_certs(true);
-            }
+            let ssl = build_mysql_ssl_opts(profile);
             let opts_tls = opts.clone().ssl_opts(ssl);
             match Conn::new(opts_tls) {
                 Ok(c) => Ok(c),
@@ -51,10 +101,7 @@ pub fn connect_mysql(
             }
         }
         SslMode::Require | SslMode::VerifyCa => {
-            let mut ssl = SslOpts::default();
-            if profile.trust_server_cert && profile.ssl_mode != SslMode::VerifyCa {
-                ssl = ssl.with_danger_accept_invalid_certs(true);
-            }
+            let ssl = build_mysql_ssl_opts(profile);
             Conn::new(opts.ssl_opts(ssl)).map_err(|e| format!("MySQL TLS connection error: {}", e))
         }
     }

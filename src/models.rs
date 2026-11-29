@@ -379,6 +379,148 @@ impl SslMode {
     }
 }
 
+/// Enterprise & Cloud authentication mechanisms supported across DataAnvil's 36 engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AuthMode {
+    /// Standard username + password (SCRAM-SHA-256, md5, mysql_native/caching_sha2, SQL auth, Basic, AWS Keys).
+    #[default]
+    Password,
+    /// Anonymous / Trust / No authentication.
+    None,
+    /// Windows Integrated Auth (SSPI / Kerberos / NTLM) for SQL Server.
+    WindowsIntegrated,
+    /// Microsoft Entra ID / Azure AD OAuth access token (pasted or auto-fetched via `az` CLI).
+    AzureEntraToken,
+    /// AWS IAM Database Auth (SigV4 RDS/Aurora temporary token) & AWS Named Profile / STS Session Token.
+    AwsIam,
+    /// Mutual TLS (Client Certificate + Private Key + Custom Root CA).
+    ClientCertMtls,
+    /// API Key authentication (Elasticsearch/OpenSearch `ApiKey`, InfluxDB `Token`, ClickHouse key).
+    ApiKey,
+    /// OAuth 2.0 / Personal Access Token / JWT Bearer token.
+    BearerToken,
+    /// Google Cloud Service Account JSON key (auto RS256 JWT -> OAuth2 access token for BigQuery).
+    GcpServiceAccount,
+    /// Snowflake Key-Pair RSA `.p8` private key JWT authentication.
+    SnowflakeKeyPair,
+    /// MongoDB / AWS DocumentDB explicit SCRAM-SHA-1 authentication.
+    ScramSha1,
+}
+
+impl AuthMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Password => "Username & Password (Standard)",
+            Self::None => "No Authentication / Trust",
+            Self::WindowsIntegrated => "Windows Integrated (SSPI / NTLM)",
+            Self::AzureEntraToken => "Microsoft Entra ID / Azure AD Token",
+            Self::AwsIam => "AWS IAM / Named Profile / STS Token",
+            Self::ClientCertMtls => "Client Certificate (mTLS / X.509)",
+            Self::ApiKey => "API Key",
+            Self::BearerToken => "Bearer / PAT / OAuth Token",
+            Self::GcpServiceAccount => "GCP Service Account JSON Key",
+            Self::SnowflakeKeyPair => "Snowflake Key-Pair JWT (.p8)",
+            Self::ScramSha1 => "SCRAM-SHA-1 (MongoDB / DocumentDB)",
+        }
+    }
+
+    /// Returns the relevant authentication modes for a given database engine.
+    pub fn supported_for(engine: EngineKind) -> &'static [AuthMode] {
+        if engine.is_file_based() {
+            &[AuthMode::None]
+        } else if engine.is_tds_wire() {
+            &[
+                AuthMode::Password,
+                AuthMode::WindowsIntegrated,
+                AuthMode::AzureEntraToken,
+            ]
+        } else if engine.is_postgres_wire() || engine.is_mysql_wire() {
+            &[
+                AuthMode::Password,
+                AuthMode::AwsIam,
+                AuthMode::AzureEntraToken,
+                AuthMode::ClientCertMtls,
+                AuthMode::None,
+            ]
+        } else if engine.is_mongo_wire() {
+            &[
+                AuthMode::Password,
+                AuthMode::ScramSha1,
+                AuthMode::ClientCertMtls,
+                AuthMode::None,
+            ]
+        } else if engine == EngineKind::DynamoDb {
+            &[AuthMode::Password, AuthMode::AwsIam]
+        } else if engine.is_elastic_wire() {
+            &[
+                AuthMode::Password,
+                AuthMode::ApiKey,
+                AuthMode::BearerToken,
+                AuthMode::ClientCertMtls,
+                AuthMode::None,
+            ]
+        } else if engine == EngineKind::BigQuery {
+            &[AuthMode::BearerToken, AuthMode::GcpServiceAccount]
+        } else if engine == EngineKind::Snowflake {
+            &[
+                AuthMode::BearerToken,
+                AuthMode::SnowflakeKeyPair,
+                AuthMode::Password,
+            ]
+        } else if matches!(engine, EngineKind::Databricks | EngineKind::InfluxDb) {
+            &[AuthMode::BearerToken, AuthMode::ApiKey, AuthMode::Password]
+        } else {
+            &[
+                AuthMode::Password,
+                AuthMode::BearerToken,
+                AuthMode::ApiKey,
+                AuthMode::ClientCertMtls,
+                AuthMode::None,
+            ]
+        }
+    }
+}
+
+/// Extended enterprise authentication & TLS configuration stored on every `ConnectionProfile`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub mode: AuthMode,
+    /// Custom auth database for MongoDB/DocumentDB (e.g. `admin`, `$external`).
+    #[serde(default)]
+    pub auth_source: String,
+    /// Resolve `mongodb+srv://` DNS SRV & TXT records (MongoDB Atlas).
+    #[serde(default)]
+    pub use_srv: bool,
+    /// Optional custom Root CA certificate path (`.pem` / `.crt`, e.g. AWS RDS bundle).
+    #[serde(default)]
+    pub ca_cert_path: String,
+    /// Optional mTLS client certificate (`.pfx` / `.p12` or `.pem`).
+    #[serde(default)]
+    pub client_cert_path: String,
+    /// Optional mTLS private key path (`.pem`) or PKCS#12 password.
+    #[serde(default)]
+    pub client_key_path: String,
+    /// AWS `~/.aws/credentials` named profile (e.g. `default`, `prod`).
+    #[serde(default)]
+    pub aws_profile: String,
+    /// AWS region (e.g. `us-east-1`) for RDS IAM & DynamoDB.
+    #[serde(default)]
+    pub aws_region: String,
+    /// Optional AWS STS temporary session token (encrypted via DPAPI Vault at rest).
+    #[serde(default)]
+    pub aws_session_token: String,
+    /// API Key / Bearer Token / Azure Entra Token (encrypted via DPAPI Vault at rest).
+    #[serde(default)]
+    pub api_key_or_token: String,
+    /// Path to GCP Service Account `.json` or Snowflake RSA `.p8` key file.
+    #[serde(default)]
+    pub service_account_path: String,
+    /// Optional Windows AD domain (e.g. `CORP`) for SQL Server NTLM auth.
+    #[serde(default)]
+    pub windows_domain: String,
+}
+
 /// Optional SSH port-forwarding tunnel configuration (uses system OpenSSH `ssh -N -L`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SshTunnelConfig {
@@ -422,6 +564,9 @@ pub struct ConnectionProfile {
     pub ssl_mode: SslMode,
     pub trust_server_cert: bool,
     pub ssh_tunnel: SshTunnelConfig,
+    /// Enterprise authentication & custom CA / mTLS configuration.
+    #[serde(default)]
+    pub auth: AuthConfig,
     /// Optional organizational folder/group name (e.g., "Production", "Client A", "Local Docker").
     #[serde(default)]
     pub folder: String,
@@ -516,6 +661,19 @@ impl ConnectionProfile {
             },
             trust_server_cert: true,
             ssh_tunnel: SshTunnelConfig::default(),
+            auth: AuthConfig {
+                mode: if matches!(
+                    engine,
+                    EngineKind::BigQuery | EngineKind::Snowflake | EngineKind::Databricks
+                ) {
+                    AuthMode::BearerToken
+                } else if engine.is_file_based() {
+                    AuthMode::None
+                } else {
+                    AuthMode::Password
+                },
+                ..Default::default()
+            },
             folder: String::new(),
             tab_color: None,
         }

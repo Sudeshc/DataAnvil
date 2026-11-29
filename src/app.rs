@@ -21,7 +21,7 @@ use crate::export::{to_csv, to_json, to_markdown, to_sql_inserts};
 use crate::filter_bar::{build_visual_where_sql, FilterOp, VisualFilterRule};
 use crate::icons::{paint_chevron, ui_engine_icon, EngineIconKind};
 use crate::models::{
-    BackupFormat, BackupReport, BackupSpec, CellValue, ConnectionProfile, DataDiffReport,
+    AuthMode, BackupFormat, BackupReport, BackupSpec, CellValue, ConnectionProfile, DataDiffReport,
     DataDiffStatus, DataTransferSpec, DbUserInfo, DesignerColumn, DesignerFk, DesignerIndex,
     DesignerMode, DiffKind, EngineKind, EnvironmentTag, FileImportSpec, MainScreenMode,
     MockColumnRule, MockGenReport, MockGenSpec, MockGeneratorKind, QueryHistoryEntry, QueryResult,
@@ -92,6 +92,7 @@ enum DiffSubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnFormTab {
     General,
+    Auth,
     Security,
     SshTunnel,
 }
@@ -6415,10 +6416,11 @@ impl DataAnvilApp {
                         ui.separator();
                         ui.add_space(4.0);
 
-                        // Clean Horizontal Tabs: Main | SSL & Safety | SSH Tunnel
+                        // Clean Horizontal Tabs: Main | Authentication | SSL & Safety | SSH Tunnel
                         ui.horizontal(|ui| {
                             for (ft, lbl) in [
                                 (ConnFormTab::General, "Main"),
+                                (ConnFormTab::Auth, "Authentication"),
                                 (ConnFormTab::Security, "SSL & Safety"),
                                 (ConnFormTab::SshTunnel, "SSH Tunnel"),
                             ] {
@@ -6614,6 +6616,245 @@ impl DataAnvilApp {
                                     }
                                 }
 
+                                ConnFormTab::Auth => {
+                                    let eng = self.editing_profile.engine;
+                                    let supported = AuthMode::supported_for(eng);
+                                    if !supported.contains(&self.editing_profile.auth.mode) {
+                                        self.editing_profile.auth.mode = supported[0];
+                                    }
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Authentication Method:")
+                                                .strong()
+                                                .color(p.text_secondary),
+                                        );
+                                        egui::ComboBox::from_id_salt("wiz_auth_mode")
+                                            .width(340.0)
+                                            .selected_text(self.editing_profile.auth.mode.label())
+                                            .show_ui(ui, |ui| {
+                                                for &mode in supported {
+                                                    ui.selectable_value(
+                                                        &mut self.editing_profile.auth.mode,
+                                                        mode,
+                                                        mode.label(),
+                                                    );
+                                                }
+                                            });
+                                    });
+                                    ui.add_space(10.0);
+
+                                    match self.editing_profile.auth.mode {
+                                        AuthMode::Password | AuthMode::ScramSha1 => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Uses the Username & Password configured on the Main tab (encrypted at rest via Windows DPAPI).",
+                                                )
+                                                .size(12.0)
+                                                .color(p.text_muted),
+                                            );
+                                        }
+                                        AuthMode::None => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Connects without credentials (local trust / anonymous / file-based DB).",
+                                                )
+                                                .size(12.0)
+                                                .color(p.text_muted),
+                                            );
+                                        }
+                                        AuthMode::WindowsIntegrated => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Windows Integrated Authentication (SSPI / Kerberos / NTLM). Leave Username blank on Main tab to authenticate as the currently signed-in Windows user, or specify Domain + Username/Password for explicit NTLM.",
+                                                )
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("AD Domain (optional):");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.windows_domain,
+                                                    )
+                                                    .hint_text("e.g., CORP (blank = current Windows SSPI session)")
+                                                    .desired_width(340.0),
+                                                );
+                                            });
+                                        }
+                                        AuthMode::AzureEntraToken => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Microsoft Entra ID (Azure AD). Paste an OAuth2 access token below, OR leave blank to automatically fetch a fresh token via Azure CLI (`az account get-access-token`).",
+                                                )
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Access Token (optional):");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.api_key_or_token,
+                                                    )
+                                                    .password(true)
+                                                    .hint_text("Leave empty to auto-fetch via `az` CLI...")
+                                                    .desired_width(360.0),
+                                                );
+                                            });
+                                        }
+                                        AuthMode::AwsIam => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "AWS IAM Auth (pure-Rust SigV4 RDS/Aurora 15-min token + `~/.aws/credentials` Named Profile + STS Session Token).",
+                                                )
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                            );
+                                            ui.add_space(8.0);
+                                            egui::Grid::new("wiz_aws_grid")
+                                                .num_columns(2)
+                                                .spacing([14.0, 8.0])
+                                                .show(ui, |ui| {
+                                                    ui.label("AWS Profile:");
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.aws_profile,
+                                                        )
+                                                        .hint_text("default (reads ~/.aws/credentials)")
+                                                        .desired_width(340.0),
+                                                    );
+                                                    ui.end_row();
+                                                    ui.label("AWS Region:");
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.aws_region,
+                                                        )
+                                                        .hint_text("us-east-1")
+                                                        .desired_width(340.0),
+                                                    );
+                                                    ui.end_row();
+                                                    ui.label("STS Session Token:");
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.aws_session_token,
+                                                        )
+                                                        .password(true)
+                                                        .hint_text("Optional temporary AWS_SESSION_TOKEN")
+                                                        .desired_width(340.0),
+                                                    );
+                                                    ui.end_row();
+                                                });
+                                        }
+                                        AuthMode::ApiKey | AuthMode::BearerToken => {
+                                            let lbl = if self.editing_profile.auth.mode == AuthMode::ApiKey {
+                                                "API Key:"
+                                            } else {
+                                                "Bearer / PAT Token:"
+                                            };
+                                            ui.horizontal(|ui| {
+                                                ui.label(lbl);
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.api_key_or_token,
+                                                    )
+                                                    .password(true)
+                                                    .hint_text("Encrypted in Windows DPAPI Vault")
+                                                    .desired_width(390.0),
+                                                );
+                                            });
+                                        }
+                                        AuthMode::ClientCertMtls => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Mutual TLS (X.509 Client Certificate). Configure your Client Certificate (.pfx/.p12 or .pem), Client Key, and Custom Root CA on the `SSL & Safety` tab.",
+                                                )
+                                                .size(12.0)
+                                                .color(p.accent),
+                                            );
+                                        }
+                                        AuthMode::GcpServiceAccount => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Automatically signs an RS256 JWT with your Google Cloud Service Account JSON key and exchanges it for a BigQuery OAuth2 access token.",
+                                                )
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Service Account JSON:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.service_account_path,
+                                                    )
+                                                    .desired_width(310.0),
+                                                );
+                                                if ui.button("Browse...").clicked() {
+                                                    if let Some(f) = rfd::FileDialog::new()
+                                                        .add_filter("GCP Key JSON", &["json"])
+                                                        .pick_file()
+                                                    {
+                                                        self.editing_profile.auth.service_account_path =
+                                                            f.to_string_lossy().to_string();
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        AuthMode::SnowflakeKeyPair => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Generates a Snowflake RS256 Key-Pair JWT (`SHA256:<fingerprint>`) from your RSA PKCS#8 `.p8` private key.",
+                                                )
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Private Key (.p8):");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.service_account_path,
+                                                    )
+                                                    .desired_width(310.0),
+                                                );
+                                                if ui.button("Browse...").clicked() {
+                                                    if let Some(f) = rfd::FileDialog::new()
+                                                        .add_filter("RSA Private Key", &["p8", "pem", "key"])
+                                                        .pick_file()
+                                                    {
+                                                        self.editing_profile.auth.service_account_path =
+                                                            f.to_string_lossy().to_string();
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+
+                                    // MongoDB / DocumentDB Atlas SRV & custom authSource options
+                                    if eng.is_mongo_wire() {
+                                        ui.add_space(10.0);
+                                        ui.separator();
+                                        ui.add_space(6.0);
+                                        ui.checkbox(
+                                            &mut self.editing_profile.auth.use_srv,
+                                            "Use `mongodb+srv://` DNS SRV resolution (MongoDB Atlas)",
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("Auth Source DB:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.editing_profile.auth.auth_source,
+                                                )
+                                                .hint_text("admin (or $external for X.509)")
+                                                .desired_width(260.0),
+                                            );
+                                        });
+                                    }
+                                }
+
                                 ConnFormTab::Security => {
                                     ui.checkbox(
                                         &mut self.editing_profile.read_only,
@@ -6705,6 +6946,74 @@ impl DataAnvilApp {
                                             &mut self.editing_profile.trust_server_cert,
                                             "Trust self-signed server certificate",
                                         );
+                                        ui.add_space(8.0);
+                                        egui::Grid::new("wiz_tls_certs_grid")
+                                            .num_columns(2)
+                                            .spacing([12.0, 6.0])
+                                            .show(ui, |ui| {
+                                                ui.label("Custom Root CA (.pem/.crt):");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.ca_cert_path,
+                                                        )
+                                                        .hint_text("e.g., rds-ca-bundle.pem")
+                                                        .desired_width(260.0),
+                                                    );
+                                                    if ui.button("Browse...").clicked() {
+                                                        if let Some(f) = rfd::FileDialog::new()
+                                                            .add_filter("CA Cert", &["pem", "crt", "cer"])
+                                                            .pick_file()
+                                                        {
+                                                            self.editing_profile.auth.ca_cert_path =
+                                                                f.to_string_lossy().to_string();
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+
+                                                ui.label("mTLS Client Cert (.pfx/.pem):");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.client_cert_path,
+                                                        )
+                                                        .hint_text("Optional client certificate")
+                                                        .desired_width(260.0),
+                                                    );
+                                                    if ui.button("Browse...").clicked() {
+                                                        if let Some(f) = rfd::FileDialog::new()
+                                                            .add_filter("Client Cert", &["pfx", "p12", "pem", "crt"])
+                                                            .pick_file()
+                                                        {
+                                                            self.editing_profile.auth.client_cert_path =
+                                                                f.to_string_lossy().to_string();
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+
+                                                ui.label("Client Key (.pem) / PFX Pass:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.client_key_path,
+                                                        )
+                                                        .hint_text("Key path for .pem OR passphrase for .pfx")
+                                                        .desired_width(260.0),
+                                                    );
+                                                    if ui.button("Browse...").clicked() {
+                                                        if let Some(f) = rfd::FileDialog::new()
+                                                            .add_filter("Private Key", &["pem", "key"])
+                                                            .pick_file()
+                                                        {
+                                                            self.editing_profile.auth.client_key_path =
+                                                                f.to_string_lossy().to_string();
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            });
                                     }
                                 }
 

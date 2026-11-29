@@ -95,15 +95,11 @@ impl RedisClient {
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(12)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
 
-        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa);
+        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
+            || !profile.auth.ca_cert_path.trim().is_empty()
+            || !profile.auth.client_cert_path.trim().is_empty();
         let stream = if use_tls {
-            let mut builder = native_tls::TlsConnector::builder();
-            if profile.trust_server_cert {
-                builder.danger_accept_invalid_certs(true);
-            }
-            let connector = builder
-                .build()
-                .map_err(|e| format!("Redis TLS init error: {}", e))?;
+            let connector = crate::db::auth::build_tls_connector(profile)?;
             let tls = connector
                 .connect(host, tcp)
                 .map_err(|e| format!("Redis TLS handshake failed: {}", e))?;

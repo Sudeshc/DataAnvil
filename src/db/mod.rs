@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+pub mod auth;
 pub mod backup;
 pub mod cassandra;
 pub mod clickhouse;
@@ -2891,7 +2892,7 @@ mod tests {
             .await;
             let _ = run_query_on_session(
                 sessions.get_mut(&ms_prof.id).unwrap(),
-                "DELETE FROM dbo.invoices WHERE invoice_number LIKE 'INV-%';",
+                "DELETE FROM dbo.invoices WHERE invoice_number NOT LIKE 'INV-2026-%';",
             )
             .await;
             if let ActiveBackend::Mongo(client) = &mut sessions.get_mut(&mg_prof.id).unwrap().backend {

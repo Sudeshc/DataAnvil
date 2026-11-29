@@ -1,9 +1,13 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+use crate::db::auth::{
+    build_tls_connector, generate_aws_rds_iam_token, resolve_aws_credentials,
+    resolve_azure_entra_token,
+};
 use crate::models::{
-    CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, IndexMeta, QueryResult, SchemaGraph,
-    SslMode, TableMeta, TriggerMeta,
+    AuthMode, CellValue, ColumnMeta, ConnectionProfile, ForeignKeyMeta, IndexMeta, QueryResult,
+    SchemaGraph, SslMode, TableMeta, TriggerMeta,
 };
 use postgres_native_tls::MakeTlsConnector;
 use std::collections::{BTreeMap, HashSet};
@@ -122,21 +126,60 @@ pub async fn connect_postgres(
     host_override: Option<&str>,
     port_override: Option<u16>,
 ) -> Result<Client, String> {
+    let target_host = host_override.unwrap_or(&profile.host);
+    let target_port = port_override.unwrap_or(profile.port);
+
+    let effective_password: Option<String> = match profile.auth.mode {
+        AuthMode::None => None,
+        AuthMode::AwsIam => {
+            let creds = resolve_aws_credentials(profile, None, None)?;
+            Some(generate_aws_rds_iam_token(
+                &profile.host,
+                profile.port,
+                &profile.username,
+                &creds,
+                chrono::Utc::now(),
+            ))
+        }
+        AuthMode::AzureEntraToken => Some(resolve_azure_entra_token(profile)?),
+        AuthMode::BearerToken | AuthMode::ApiKey => {
+            let tok = if !profile.auth.api_key_or_token.trim().is_empty() {
+                profile.auth.api_key_or_token.trim().to_string()
+            } else {
+                profile.password.clone()
+            };
+            (!tok.is_empty()).then_some(tok)
+        }
+        _ => (!profile.password.is_empty()).then(|| profile.password.clone()),
+    };
+
     let mut cfg = Config::new();
-    cfg.host(host_override.unwrap_or(&profile.host));
-    cfg.port(port_override.unwrap_or(profile.port));
+    cfg.host(target_host);
+    cfg.port(target_port);
     if !profile.username.is_empty() {
         cfg.user(&profile.username);
     }
-    if !profile.password.is_empty() {
-        cfg.password(&profile.password);
+    if let Some(pwd) = &effective_password {
+        cfg.password(pwd);
     }
     if !profile.database.is_empty() {
         cfg.dbname(&profile.database);
     }
     cfg.connect_timeout(std::time::Duration::from_secs(10));
 
-    match profile.ssl_mode {
+    let force_tls = matches!(
+        profile.auth.mode,
+        AuthMode::AwsIam | AuthMode::AzureEntraToken | AuthMode::ClientCertMtls
+    ) || !profile.auth.ca_cert_path.trim().is_empty()
+        || !profile.auth.client_cert_path.trim().is_empty();
+
+    let effective_ssl = if force_tls && profile.ssl_mode == SslMode::Disable {
+        SslMode::Require
+    } else {
+        profile.ssl_mode
+    };
+
+    match effective_ssl {
         SslMode::Disable => {
             let (client, connection) = cfg
                 .connect(NoTls)
@@ -148,13 +191,7 @@ pub async fn connect_postgres(
             Ok(client)
         }
         SslMode::Prefer | SslMode::Require | SslMode::VerifyCa => {
-            let mut tls_builder = native_tls::TlsConnector::builder();
-            if profile.trust_server_cert && profile.ssl_mode != SslMode::VerifyCa {
-                tls_builder.danger_accept_invalid_certs(true);
-            }
-            let connector = tls_builder
-                .build()
-                .map_err(|e| format!("TLS setup error: {}", e))?;
+            let connector = build_tls_connector(profile)?;
             let tls = MakeTlsConnector::new(connector);
 
             match cfg.connect(tls).await {
@@ -164,7 +201,7 @@ pub async fn connect_postgres(
                     });
                     Ok(client)
                 }
-                Err(tls_err) if profile.ssl_mode == SslMode::Prefer => {
+                Err(tls_err) if effective_ssl == SslMode::Prefer => {
                     let (client, connection) = cfg
                         .connect(NoTls)
                         .await

@@ -43,7 +43,14 @@ A blazing-fast, native **Universal Database GUI Studio** built in **Rust** (`egu
   - **Live Server Monitor & Session Manager (`MON`)**: Real-time KPI cards, active sessions & running queries, **1-click Kill Session**, table/collection disk-size breakdown, and 5-second Auto-Refresh across PostgreSQL, MySQL, SQL Server, MongoDB, and SQLite
   - **Mock / Synthetic Test Data Generator**: Smart column-type inference (names, emails, UUIDs, prices, timestamps, JSON, and live **Foreign Key sampling**) with sample preview and batch insert
   - **Visual Query Builder & Named SQL Parameters**: Build multi-table queries with automatic FK joins, aggregates, and `WHERE` rules, plus automatic inline input bars for `:param`, `@param`, and `$1` SQL parameters
-  - **Enterprise Security & Workbench Polish**: **Windows DPAPI Encrypted Password Vault** (`CryptProtectData`), **Connection Folders & Color-Coded Tabs**, **Multi-Statement SQL Script Execution**, and **Pinned Result Tabs** (`📌 Pin Result`)
+  - **Enterprise Security & Authentication Suite**:
+    - **Windows DPAPI Encrypted Password & Token Vault** (`CryptProtectData` at rest for passwords, API keys, and STS session tokens)
+    - **Custom Root CA Bundles & mTLS Client Certificates** (`.pem`/`.crt` root bundles like AWS `rds-ca-bundle.pem` + `.pfx`/`.p12`/`.pem` client identities)
+    - **SQL Server Windows Integrated (SSPI / NTLM) & Microsoft Entra ID (Azure AD) Token Auth** (manual or 1-click `az` CLI auto-fetch)
+    - **AWS IAM RDS/Aurora Auth** (pure-Rust SigV4 temporary DB tokens, `~/.aws/credentials` named profiles, and STS `AWS_SESSION_TOKEN` for RDS & DynamoDB)
+    - **MongoDB Atlas `mongodb+srv://` DNS SRV, `SCRAM-SHA-256` + `SCRAM-SHA-1` (AWS DocumentDB), Custom `authSource`, and X.509 mTLS**
+    - **Cloud Warehouse & Search Auth**: **Elasticsearch/OpenSearch API Keys**, **GCP BigQuery Service Account JSON (auto RS256 JWT → OAuth2)**, and **Snowflake Key-Pair `.p8` RS256 JWT**
+    - **Connection Folders & Color-Coded Tabs**, **Multi-Statement SQL Script Execution**, **Pinned Result Tabs**, and **SSH Jump-Host Tunneling**
 
 ## Local Docker Test Databases
 

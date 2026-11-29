@@ -1,12 +1,14 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+use crate::db::auth::{build_tls_connector, resolve_aws_credentials};
 use crate::db::elasticsearch::parse_http_json_response;
 use crate::db::sql_to_nosql::{
     doc_matches_conditions, documents_to_query_result, parse_sql_select,
 };
 use crate::models::{
-    ColumnMeta, ConnectionProfile, IndexMeta, QueryResult, SchemaGraph, SslMode, TableMeta,
+    AuthMode, ColumnMeta, ConnectionProfile, IndexMeta, QueryResult, SchemaGraph, SslMode,
+    TableMeta,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value};
@@ -17,15 +19,16 @@ use std::time::{Duration, Instant};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Native pure-Rust Amazon DynamoDB HTTP/HTTPS + AWS SigV4 + SQL/PartiQL driver.
+/// Native pure-Rust Amazon DynamoDB HTTP/HTTPS + AWS SigV4 (Keys / Named Profile / STS Session Token) + SQL/PartiQL driver.
 pub struct DynamoDbClient {
     host: String,
     port: u16,
     region: String,
     access_key: String,
     secret_key: String,
+    session_token: Option<String>,
+    profile: ConnectionProfile,
     use_tls: bool,
-    trust_server_cert: bool,
 }
 
 impl DynamoDbClient {
@@ -36,22 +39,44 @@ impl DynamoDbClient {
     ) -> Result<Self, String> {
         let host = host_override.unwrap_or(&profile.host).trim().to_string();
         let port = port_override.unwrap_or(profile.port);
-        let region = if profile.database.trim().is_empty() {
-            "us-east-1".to_string()
+
+        let (access_key, secret_key, session_token, region) = if profile.auth.mode == AuthMode::AwsIam
+            || !profile.auth.aws_profile.trim().is_empty()
+            || !profile.auth.aws_session_token.trim().is_empty()
+        {
+            let explicit_ak = (!profile.username.trim().is_empty()).then_some(profile.username.as_str());
+            let explicit_sk = (!profile.password.is_empty()).then_some(profile.password.as_str());
+            let creds = resolve_aws_credentials(profile, explicit_ak, explicit_sk)?;
+            (
+                creds.access_key_id,
+                creds.secret_access_key,
+                creds.session_token,
+                creds.region,
+            )
         } else {
-            profile.database.trim().to_string()
+            let reg = if !profile.auth.aws_region.trim().is_empty() {
+                profile.auth.aws_region.trim().to_string()
+            } else if !profile.database.trim().is_empty() {
+                profile.database.trim().to_string()
+            } else {
+                "us-east-1".to_string()
+            };
+            let ak = if profile.username.trim().is_empty() {
+                "local".to_string()
+            } else {
+                profile.username.trim().to_string()
+            };
+            let sk = if profile.password.is_empty() {
+                "local".to_string()
+            } else {
+                profile.password.clone()
+            };
+            (ak, sk, None, reg)
         };
-        let access_key = if profile.username.trim().is_empty() {
-            "local".to_string()
-        } else {
-            profile.username.trim().to_string()
-        };
-        let secret_key = if profile.password.is_empty() {
-            "local".to_string()
-        } else {
-            profile.password.clone()
-        };
-        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa) || port == 443;
+
+        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
+            || port == 443
+            || !profile.auth.ca_cert_path.trim().is_empty();
 
         let client = Self {
             host,
@@ -59,8 +84,9 @@ impl DynamoDbClient {
             region,
             access_key,
             secret_key,
+            session_token,
+            profile: profile.clone(),
             use_tls,
-            trust_server_cert: profile.trust_server_cert,
         };
         let _ = client.call_api("ListTables", serde_json::json!({ "Limit": 1 }))?;
         Ok(client)
@@ -91,11 +117,25 @@ impl DynamoDbClient {
         };
 
         let payload_hash = hex_sha256(body.as_bytes());
-        let canonical_headers = format!(
-            "content-type:application/x-amz-json-1.0\nhost:{}\nx-amz-date:{}\nx-amz-target:{}\n",
-            host_hdr, amz_date, target
-        );
-        let signed_headers = "content-type;host;x-amz-date;x-amz-target";
+        let (canonical_headers, signed_headers, token_header_line) = if let Some(tok) = &self.session_token {
+            (
+                format!(
+                    "content-type:application/x-amz-json-1.0\nhost:{}\nx-amz-date:{}\nx-amz-security-token:{}\nx-amz-target:{}\n",
+                    host_hdr, amz_date, tok, target
+                ),
+                "content-type;host;x-amz-date;x-amz-security-token;x-amz-target",
+                format!("X-Amz-Security-Token: {}\r\n", tok),
+            )
+        } else {
+            (
+                format!(
+                    "content-type:application/x-amz-json-1.0\nhost:{}\nx-amz-date:{}\nx-amz-target:{}\n",
+                    host_hdr, amz_date, target
+                ),
+                "content-type;host;x-amz-date;x-amz-target",
+                String::new(),
+            )
+        };
         let canonical_request = format!(
             "POST\n/\n\n{}\n{}\n{}",
             canonical_headers, signed_headers, payload_hash
@@ -120,9 +160,10 @@ impl DynamoDbClient {
         );
 
         let req = format!(
-            "POST / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/x-amz-json-1.0\r\nX-Amz-Date: {}\r\nX-Amz-Target: {}\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n{}",
+            "POST / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/x-amz-json-1.0\r\nX-Amz-Date: {}\r\n{}X-Amz-Target: {}\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n{}",
             host_hdr,
             amz_date,
+            token_header_line,
             target,
             auth_hdr,
             body.len(),
@@ -131,13 +172,7 @@ impl DynamoDbClient {
 
         let mut raw = Vec::new();
         if self.use_tls {
-            let mut builder = native_tls::TlsConnector::builder();
-            if self.trust_server_cert {
-                builder.danger_accept_invalid_certs(true);
-            }
-            let connector = builder
-                .build()
-                .map_err(|e| format!("DynamoDB TLS error: {}", e))?;
+            let connector = build_tls_connector(&self.profile)?;
             let mut tls = connector
                 .connect(&self.host, tcp)
                 .map_err(|e| format!("DynamoDB TLS handshake failed: {}", e))?;

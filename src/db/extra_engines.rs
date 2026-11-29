@@ -1,11 +1,14 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+use crate::db::auth::{
+    build_tls_connector, fetch_gcp_service_account_token, generate_snowflake_keypair_jwt,
+};
 use crate::db::elasticsearch::parse_http_json_response;
 use crate::db::sql_to_nosql::{documents_to_query_result, json_to_cell, parse_sql_select};
 use crate::models::{
-    CellValue, ColumnMeta, ConnectionProfile, EngineKind, QueryResult, SchemaGraph, SslMode,
-    TableMeta,
+    AuthMode, CellValue, ColumnMeta, ConnectionProfile, EngineKind, QueryResult, SchemaGraph,
+    SslMode, TableMeta,
 };
 use base64::Engine as _;
 use serde_json::Value;
@@ -21,8 +24,8 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Unified native client covering Trino/Presto, Neo4j (Cypher+SQL), InfluxDB,
-/// Snowflake REST v2, Google BigQuery REST, Databricks SQL REST, DuckDB CLI JSON,
-/// and Oracle ORDS REST / TNS TCP.
+/// Snowflake REST v2 (Bearer & Key-Pair JWT), Google BigQuery REST (OAuth & Service Account JSON),
+/// Databricks SQL REST, DuckDB CLI JSON, and Oracle ORDS REST / TNS TCP.
 pub struct ExtraEngineClient {
     pub engine: EngineKind,
     host: String,
@@ -31,8 +34,8 @@ pub struct ExtraEngineClient {
     username: String,
     password: String,
     file_path: String,
+    profile: ConnectionProfile,
     use_tls: bool,
-    trust_server_cert: bool,
 }
 
 impl ExtraEngineClient {
@@ -45,7 +48,30 @@ impl ExtraEngineClient {
         let port = port_override.unwrap_or(profile.port);
         let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
             || port == 443
-            || port == 8443;
+            || port == 8443
+            || profile.auth.mode == AuthMode::ClientCertMtls
+            || !profile.auth.ca_cert_path.trim().is_empty();
+
+        // Resolve enterprise cloud tokens automatically on connect
+        let resolved_secret = match (profile.engine, profile.auth.mode) {
+            (EngineKind::BigQuery, AuthMode::GcpServiceAccount) => {
+                fetch_gcp_service_account_token(profile.auth.service_account_path.trim())?
+            }
+            (EngineKind::Snowflake, AuthMode::SnowflakeKeyPair) => generate_snowflake_keypair_jwt(
+                &profile.host,
+                &profile.username,
+                profile.auth.service_account_path.trim(),
+            )?,
+            (_, AuthMode::BearerToken | AuthMode::ApiKey) => {
+                if !profile.auth.api_key_or_token.trim().is_empty() {
+                    profile.auth.api_key_or_token.trim().to_string()
+                } else {
+                    profile.password.clone()
+                }
+            }
+            (_, AuthMode::None) => String::new(),
+            _ => profile.password.clone(),
+        };
 
         let client = Self {
             engine: profile.engine,
@@ -53,10 +79,10 @@ impl ExtraEngineClient {
             port,
             database: profile.database.trim().to_string(),
             username: profile.username.trim().to_string(),
-            password: profile.password.clone(),
+            password: resolved_secret,
             file_path: profile.file_path.trim().to_string(),
+            profile: profile.clone(),
             use_tls,
-            trust_server_cert: profile.trust_server_cert,
         };
 
         // Verify connectivity immediately
@@ -178,13 +204,7 @@ impl ExtraEngineClient {
 
         let mut raw = Vec::new();
         if self.use_tls {
-            let mut builder = native_tls::TlsConnector::builder();
-            if self.trust_server_cert {
-                builder.danger_accept_invalid_certs(true);
-            }
-            let connector = builder
-                .build()
-                .map_err(|e| format!("TLS init error: {}", e))?;
+            let connector = build_tls_connector(&self.profile)?;
             let mut tls = connector
                 .connect(&self.host, tcp)
                 .map_err(|e| format!("TLS handshake failed ({}): {}", self.host, e))?;
@@ -262,13 +282,7 @@ impl ExtraEngineClient {
 
         let mut raw = Vec::new();
         if self.use_tls {
-            let mut builder = native_tls::TlsConnector::builder();
-            if self.trust_server_cert {
-                builder.danger_accept_invalid_certs(true);
-            }
-            let connector = builder
-                .build()
-                .map_err(|e| format!("TLS init error: {}", e))?;
+            let connector = build_tls_connector(&self.profile)?;
             let mut tls = connector
                 .connect(&self.host, tcp)
                 .map_err(|e| format!("TLS handshake failed ({}): {}", self.host, e))?;
@@ -634,7 +648,9 @@ impl ExtraEngineClient {
     fn run_influxdb_query(&self, raw: &str) -> Result<QueryResult, String> {
         let started = Instant::now();
         let mut headers = Vec::new();
-        if !self.password.is_empty() && self.username.is_empty() {
+        if self.profile.auth.mode == AuthMode::BearerToken && !self.password.is_empty() {
+            headers.push(("Authorization", format!("Bearer {}", self.password)));
+        } else if !self.password.is_empty() && (self.username.is_empty() || self.profile.auth.mode == AuthMode::ApiKey) {
             headers.push(("Authorization", format!("Token {}", self.password)));
         } else if let Some(auth) = self.basic_auth_header() {
             headers.push(auth);

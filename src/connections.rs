@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 use crate::models::{
-    ConnectionProfile, EngineKind, EnvironmentTag, QueryHistoryEntry, SavedTransferJob, SslMode,
+    AuthMode, ConnectionProfile, EngineKind, EnvironmentTag, QueryHistoryEntry, SavedTransferJob,
+    SslMode,
 };
 use crate::vault::{decrypt_secret, encrypt_secret};
 use std::path::{Path, PathBuf};
@@ -110,6 +111,12 @@ pub fn load_connections() -> Vec<ConnectionProfile> {
         if !p.password.is_empty() {
             p.password = decrypt_secret(&p.password);
         }
+        if !p.auth.api_key_or_token.is_empty() {
+            p.auth.api_key_or_token = decrypt_secret(&p.auth.api_key_or_token);
+        }
+        if !p.auth.aws_session_token.is_empty() {
+            p.auth.aws_session_token = decrypt_secret(&p.auth.aws_session_token);
+        }
     }
     profiles
 }
@@ -121,8 +128,18 @@ pub fn save_connections(profiles: &[ConnectionProfile]) -> Result<(), String> {
             let mut copy = p.clone();
             if !copy.save_password {
                 copy.password.clear();
-            } else if !copy.password.is_empty() {
-                copy.password = encrypt_secret(&copy.password);
+                copy.auth.api_key_or_token.clear();
+                copy.auth.aws_session_token.clear();
+            } else {
+                if !copy.password.is_empty() {
+                    copy.password = encrypt_secret(&copy.password);
+                }
+                if !copy.auth.api_key_or_token.is_empty() {
+                    copy.auth.api_key_or_token = encrypt_secret(&copy.auth.api_key_or_token);
+                }
+                if !copy.auth.aws_session_token.is_empty() {
+                    copy.auth.aws_session_token = encrypt_secret(&copy.auth.aws_session_token);
+                }
             }
             copy
         })
@@ -148,12 +165,14 @@ pub fn save_transfer_jobs(jobs: &[SavedTransferJob]) -> Result<(), String> {
 }
 
 pub fn export_connections_to(path: &Path, profiles: &[ConnectionProfile]) -> Result<(), String> {
-    // Strip passwords on export for security
+    // Strip passwords and secret tokens on export for security
     let safe: Vec<ConnectionProfile> = profiles
         .iter()
         .map(|p| {
             let mut c = p.clone();
             c.password.clear();
+            c.auth.api_key_or_token.clear();
+            c.auth.aws_session_token.clear();
             c
         })
         .collect();
@@ -299,6 +318,11 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         profile.database = db.to_string();
     }
 
+    if scheme == "mongodb+srv" {
+        profile.auth.use_srv = true;
+        profile.ssl_mode = SslMode::Require;
+    }
+
     for (k, v) in parsed.query_pairs() {
         if k.eq_ignore_ascii_case("sslmode") || k.eq_ignore_ascii_case("ssl-mode") {
             profile.ssl_mode = match v.to_lowercase().as_str() {
@@ -309,6 +333,30 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
             };
         } else if k.eq_ignore_ascii_case("trustservercertificate") {
             profile.trust_server_cert = v.eq_ignore_ascii_case("true") || v == "1";
+        } else if k.eq_ignore_ascii_case("authsource") {
+            profile.auth.auth_source = v.to_string();
+        } else if k.eq_ignore_ascii_case("authmechanism") {
+            if v.eq_ignore_ascii_case("SCRAM-SHA-1") {
+                profile.auth.mode = AuthMode::ScramSha1;
+            } else if v.eq_ignore_ascii_case("MONGODB-X509") {
+                profile.auth.mode = AuthMode::ClientCertMtls;
+            }
+        } else if k.eq_ignore_ascii_case("sslrootcert") {
+            profile.auth.ca_cert_path = v.to_string();
+        } else if k.eq_ignore_ascii_case("sslcert") {
+            profile.auth.client_cert_path = v.to_string();
+            profile.auth.mode = AuthMode::ClientCertMtls;
+        } else if k.eq_ignore_ascii_case("sslkey") {
+            profile.auth.client_key_path = v.to_string();
+        } else if k.eq_ignore_ascii_case("integratedsecurity")
+            && (v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("sspi"))
+        {
+            profile.auth.mode = AuthMode::WindowsIntegrated;
+        } else if k.eq_ignore_ascii_case("awsprofile") {
+            profile.auth.aws_profile = v.to_string();
+            profile.auth.mode = AuthMode::AwsIam;
+        } else if k.eq_ignore_ascii_case("awsregion") {
+            profile.auth.aws_region = v.to_string();
         }
     }
 

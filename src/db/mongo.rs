@@ -1,13 +1,16 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+use crate::db::auth::{build_tls_connector, resolve_mongodb_srv};
 use crate::db::sql_to_nosql::{documents_to_query_result, parse_sql_select, to_mongo_filter};
 use crate::models::{
-    ColumnMeta, ConnectionProfile, IndexMeta, QueryResult, SchemaGraph, SslMode, TableMeta,
+    AuthMode, ColumnMeta, ConnectionProfile, IndexMeta, QueryResult, SchemaGraph, SslMode,
+    TableMeta,
 };
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -58,8 +61,17 @@ impl MongoClient {
         host_override: Option<&str>,
         port_override: Option<u16>,
     ) -> Result<Self, String> {
-        let host = host_override.unwrap_or(&profile.host).trim();
-        let port = port_override.unwrap_or(profile.port);
+        let mut srv_auth_source: Option<String> = None;
+        let (host, port) = if profile.auth.use_srv && host_override.is_none() {
+            let srv = resolve_mongodb_srv(&profile.host)?;
+            srv_auth_source = srv.auth_source;
+            (srv.host, srv.port)
+        } else {
+            (
+                host_override.unwrap_or(&profile.host).trim().to_string(),
+                port_override.unwrap_or(profile.port),
+            )
+        };
         let addr = format!("{}:{}", host, port);
 
         let sock_addr = addr
@@ -73,17 +85,14 @@ impl MongoClient {
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
-        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa);
+        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
+            || profile.auth.use_srv
+            || profile.auth.mode == AuthMode::ClientCertMtls
+            || !profile.auth.ca_cert_path.trim().is_empty();
         let stream = if use_tls {
-            let mut builder = native_tls::TlsConnector::builder();
-            if profile.trust_server_cert {
-                builder.danger_accept_invalid_certs(true);
-            }
-            let connector = builder
-                .build()
-                .map_err(|e| format!("MongoDB TLS init error: {}", e))?;
+            let connector = build_tls_connector(profile)?;
             let tls = connector
-                .connect(host, tcp)
+                .connect(&host, tcp)
                 .map_err(|e| format!("MongoDB TLS handshake failed: {}", e))?;
             MongoStream::Tls(Box::new(tls))
         } else {
@@ -105,21 +114,89 @@ impl MongoClient {
         // Handshake (`hello`)
         let _ = client.run_command("admin", serde_json::json!({ "hello": 1 }))?;
 
-        // Authenticate via SCRAM-SHA-256 if credentials provided (tries `admin`, then target DB)
-        if !profile.username.trim().is_empty() {
-            let auth_res = client.authenticate_scram_sha256(
-                "admin",
-                profile.username.trim(),
-                &profile.password,
-            );
-            if auth_res.is_err() && database != "admin" {
-                client.authenticate_scram_sha256(
-                    &database,
-                    profile.username.trim(),
-                    &profile.password,
-                )?;
-            } else {
-                auth_res?;
+        let primary_auth_db = if !profile.auth.auth_source.trim().is_empty() {
+            profile.auth.auth_source.trim().to_string()
+        } else if let Some(src) = srv_auth_source {
+            src
+        } else {
+            "admin".to_string()
+        };
+
+        match profile.auth.mode {
+            AuthMode::None => {}
+            AuthMode::ClientCertMtls => {
+                // MongoDB X.509 certificate authentication against `$external`
+                let x509_db = if profile.auth.auth_source.trim().is_empty() {
+                    "$external"
+                } else {
+                    profile.auth.auth_source.trim()
+                };
+                let mut cmd = serde_json::json!({
+                    "authenticate": 1,
+                    "mechanism": "MONGODB-X509"
+                });
+                if !profile.username.trim().is_empty() {
+                    cmd["user"] = Value::String(profile.username.trim().to_string());
+                }
+                let _ = client.run_command(x509_db, cmd)?;
+            }
+            AuthMode::ScramSha1 => {
+                if !profile.username.trim().is_empty() {
+                    let res = client.authenticate_scram_sha1(
+                        &primary_auth_db,
+                        profile.username.trim(),
+                        &profile.password,
+                    );
+                    if res.is_err() && database != primary_auth_db {
+                        client.authenticate_scram_sha1(
+                            &database,
+                            profile.username.trim(),
+                            &profile.password,
+                        )?;
+                    } else {
+                        res?;
+                    }
+                }
+            }
+            _ => {
+                // Default: try SCRAM-SHA-256 first, with automatic SCRAM-SHA-1 fallback for AWS DocumentDB / legacy Mongo!
+                if !profile.username.trim().is_empty() {
+                    let auth_res = client.authenticate_scram_sha256(
+                        &primary_auth_db,
+                        profile.username.trim(),
+                        &profile.password,
+                    );
+                    if auth_res.is_err() {
+                        let fallback_db = if database != primary_auth_db {
+                            client.authenticate_scram_sha256(
+                                &database,
+                                profile.username.trim(),
+                                &profile.password,
+                            )
+                        } else {
+                            Err("skip".into())
+                        };
+                        if fallback_db.is_err() {
+                            client
+                                .authenticate_scram_sha1(
+                                    &primary_auth_db,
+                                    profile.username.trim(),
+                                    &profile.password,
+                                )
+                                .or_else(|_| {
+                                    if database != primary_auth_db {
+                                        client.authenticate_scram_sha1(
+                                            &database,
+                                            profile.username.trim(),
+                                            &profile.password,
+                                        )
+                                    } else {
+                                        auth_res
+                                    }
+                                })?;
+                        }
+                    }
+                }
             }
         }
 
@@ -240,6 +317,103 @@ impl MongoClient {
             client_first_bare, server_first, client_final_no_proof
         );
         let client_sig = hmac_sha256(&stored_key, auth_message.as_bytes());
+        let client_proof: Vec<u8> = client_key
+            .iter()
+            .zip(client_sig.iter())
+            .map(|(a, b)| a ^ b)
+            .collect();
+        let proof_b64 = base64::engine::general_purpose::STANDARD.encode(client_proof);
+        let client_final = format!("{},p={}", client_final_no_proof, proof_b64);
+
+        let cont_cmd = serde_json::json!({
+            "saslContinue": 1,
+            "conversationId": conv_id,
+            "payload": { "$binary_raw": base64::engine::general_purpose::STANDARD.encode(client_final.as_bytes()) }
+        });
+        let cont_reply = self.run_command(auth_db, cont_cmd)?;
+
+        if !cont_reply
+            .get("done")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            let empty_cont = serde_json::json!({
+                "saslContinue": 1,
+                "conversationId": conv_id,
+                "payload": { "$binary_raw": "" }
+            });
+            let _ = self.run_command(auth_db, empty_cont)?;
+        }
+        Ok(())
+    }
+
+    /// MongoDB / AWS DocumentDB RFC 5802 `SCRAM-SHA-1` authentication
+    /// (salts `hex(md5(user + ":mongo:" + password))` with PBKDF2-HMAC-SHA1).
+    fn authenticate_scram_sha1(
+        &mut self,
+        auth_db: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let nonce_raw = format!(
+            "da1{}{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1),
+            self.req_id
+        );
+        let client_nonce = base64::engine::general_purpose::STANDARD.encode(nonce_raw.as_bytes());
+        let escaped_user = username.replace('=', "=3D").replace(',', "=2C");
+        let client_first_bare = format!("n={},r={}", escaped_user, client_nonce);
+        let client_first = format!("n,,{}", client_first_bare);
+
+        let start_cmd = serde_json::json!({
+            "saslStart": 1,
+            "mechanism": "SCRAM-SHA-1",
+            "payload": { "$binary_raw": base64::engine::general_purpose::STANDARD.encode(client_first.as_bytes()) },
+            "autoAuthorize": 1
+        });
+        let start_reply = self.run_command(auth_db, start_cmd)?;
+        let conv_id = start_reply
+            .get("conversationId")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1);
+        let server_first_b64 = start_reply
+            .get("payload")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing SCRAM-SHA-1 server-first payload".to_string())?;
+        let server_first_bytes = base64::engine::general_purpose::STANDARD
+            .decode(server_first_b64)
+            .map_err(|e| format!("Invalid SCRAM-SHA-1 base64: {}", e))?;
+        let server_first = String::from_utf8_lossy(&server_first_bytes).to_string();
+
+        let mut server_nonce = String::new();
+        let mut salt_b64 = String::new();
+        let mut iterations: u32 = 10_000;
+        for part in server_first.split(',') {
+            if let Some(v) = part.strip_prefix("r=") {
+                server_nonce = v.to_string();
+            } else if let Some(v) = part.strip_prefix("s=") {
+                salt_b64 = v.to_string();
+            } else if let Some(v) = part.strip_prefix("i=") {
+                iterations = v.parse().unwrap_or(10_000);
+            }
+        }
+        if !server_nonce.starts_with(&client_nonce) {
+            return Err("SCRAM-SHA-1 server nonce mismatch".into());
+        }
+        let salt = base64::engine::general_purpose::STANDARD
+            .decode(&salt_b64)
+            .map_err(|e| format!("Invalid SCRAM-SHA-1 salt: {}", e))?;
+
+        let mongo_digest = md5_hex(format!("{}:mongo:{}", username, password).as_bytes());
+        let salted_password = pbkdf2_hmac_sha1(mongo_digest.as_bytes(), &salt, iterations);
+        let client_key = hmac_sha1(&salted_password, b"Client Key");
+        let stored_key = sha1_digest(&client_key);
+        let client_final_no_proof = format!("c=biws,r={}", server_nonce);
+        let auth_message = format!(
+            "{},{},{}",
+            client_first_bare, server_first, client_final_no_proof
+        );
+        let client_sig = hmac_sha1(&stored_key, auth_message.as_bytes());
         let client_proof: Vec<u8> = client_key
             .iter()
             .zip(client_sig.iter())
@@ -958,6 +1132,120 @@ fn decode_bson_value(data: &[u8], pos: usize, tag: u8) -> Result<(Value, usize),
         }
         other => Err(format!("Unsupported BSON type tag 0x{:02X}", other)),
     }
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    use sha1::Digest as _;
+    let mut h = Sha1::new();
+    h.update(data);
+    let out = h.finalize();
+    let mut arr = [0u8; 20];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        k_block[..20].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = Vec::with_capacity(64 + data.len());
+    for b in k_block {
+        i_pad.push(b ^ 0x36);
+    }
+    i_pad.extend_from_slice(data);
+    let inner = sha1_digest(&i_pad);
+
+    let mut o_pad = Vec::with_capacity(64 + 20);
+    for b in k_block {
+        o_pad.push(b ^ 0x5c);
+    }
+    o_pad.extend_from_slice(&inner);
+    sha1_digest(&o_pad)
+}
+
+fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 20] {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1_u32.to_be_bytes());
+    let mut u = hmac_sha1(password, &salt_block);
+    let mut result = u;
+    for _ in 1..iterations {
+        u = hmac_sha1(password, &u);
+        for (r, b) in result.iter_mut().zip(u.iter()) {
+            *r ^= *b;
+        }
+    }
+    result
+}
+
+/// Pure-Rust RFC 1321 MD5 (used solely for MongoDB/DocumentDB SCRAM-SHA-1 password digest).
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for word in [a0, b0, c0, d0] {
+        for byte in word.to_le_bytes() {
+            out.push_str(&format!("{:02x}", byte));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
