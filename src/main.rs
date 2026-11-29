@@ -22,42 +22,20 @@ use app::DataAnvilApp;
 use egui::{IconData, ViewportBuilder};
 
 fn build_app_icon() -> IconData {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let dx = (x as f32 - 15.5).abs();
-            let dy = (y as f32 - 15.5).abs();
-            let in_tile = dx <= 14.0
-                && dy <= 14.0
-                && !(dx > 11.0 && dy > 11.0 && (dx - 11.0).hypot(dy - 11.0) > 3.0);
-            if !in_tile {
-                rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-
-            // Deep studio slate-to-cyan gradient tile
-            let r = (18 + y / 2) as u8;
-            let g = (110 + y * 3) as u8;
-            let b = (205 + y) as u8;
-
-            // Stylized 3-ring database cylinder icon
-            let in_col = (9..=22).contains(&x);
-            let on_cylinder = (in_col && matches!(y, 8 | 11 | 16 | 21 | 24))
-                || ((8..=24).contains(&y) && (x == 9 || x == 22));
-
-            if on_cylinder {
-                rgba[idx..idx + 4].copy_from_slice(&[245, 250, 255, 255]);
-            } else {
-                rgba[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
-            }
-        }
+    if let Ok(img) =
+        image::load_from_memory_with_format(icons::APP_LOGO_PNG, image::ImageFormat::Png)
+    {
+        let rgba = img.to_rgba8();
+        return IconData {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        };
     }
     IconData {
-        rgba,
-        width: size as u32,
-        height: size as u32,
+        rgba: vec![0; 32 * 32 * 4],
+        width: 32,
+        height: 32,
     }
 }
 

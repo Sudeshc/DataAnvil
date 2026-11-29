@@ -1,8 +1,14 @@
-# DataAnvil v1.0.0
+<p align="center">
+  <img src="assets/data_anvil_logo.png" width="112" height="112" alt="DataAnvil Logo" />
+</p>
 
-[![CI](https://github.com/Sudeshc/DataAnvil/actions/workflows/ci.yml/badge.svg)](https://github.com/Sudeshc/DataAnvil/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Sudeshc/DataAnvil)](https://github.com/Sudeshc/DataAnvil/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<h1 align="center">DataAnvil v1.0.0</h1>
+
+<p align="center">
+  <a href="https://github.com/Sudeshc/DataAnvil/actions/workflows/ci.yml"><img src="https://github.com/Sudeshc/DataAnvil/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/Sudeshc/DataAnvil/releases"><img src="https://img.shields.io/github/v/release/Sudeshc/DataAnvil" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+</p>
 
 A blazing-fast, native **Universal Database Studio** built in **Rust** (`egui` / `eframe`) for **Windows, macOS, and Linux** — designed as a lightweight, zero-JVM alternative to DBeaver and DataGrip with enterprise security and full DBA tooling out of the box.
 

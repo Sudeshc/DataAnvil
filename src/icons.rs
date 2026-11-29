@@ -217,6 +217,30 @@ fn get_or_load_texture(ctx: &Context, kind: EngineIconKind) -> Option<TextureHan
     Some(handle)
 }
 
+/// Embedded 256×256 transparent squircle DataAnvil brand logo PNG.
+pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/data_anvil_logo.png");
+
+/// Allocates and paints the DataAnvil brand logo with GPU anti-aliasing.
+pub fn ui_app_logo(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let cache_id = Id::new("dataanvil_brand_logo_tex_v1");
+    let tex_opt: Option<TextureHandle> = ui.ctx().data_mut(|d| {
+        if let Some(existing) = d.get_temp::<TextureHandle>(cache_id) {
+            return Some(existing);
+        }
+        let img = decode_png_to_color_image(APP_LOGO_PNG)?;
+        let handle = ui
+            .ctx()
+            .load_texture("dataanvil_brand_logo", img, TextureOptions::LINEAR);
+        d.insert_temp(cache_id, handle.clone());
+        Some(handle)
+    });
+    if let Some(tex) = tex_opt {
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+    }
+}
+
 /// Allocates and paints a crisp official brand database icon with GPU anti-aliasing
 /// and an optional live green connected checkmark badge.
 pub fn ui_engine_icon(ui: &mut Ui, kind: EngineIconKind, size: f32, connected_badge: bool) {
@@ -294,5 +318,7 @@ mod tests {
                 engine
             );
         }
+        let logo = decode_png_to_color_image(APP_LOGO_PNG).expect("decode app logo");
+        assert_eq!(logo.size, [256, 256]);
     }
 }

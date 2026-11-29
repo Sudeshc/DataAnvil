@@ -19,7 +19,7 @@ use crate::doc_viewer::{render_document_explorer, DocViewerState};
 use crate::er_diagram::{ErDiagramAction, ErDiagramState};
 use crate::export::{to_csv, to_json, to_markdown, to_sql_inserts};
 use crate::filter_bar::{build_visual_where_sql, FilterOp, VisualFilterRule};
-use crate::icons::{paint_chevron, ui_engine_icon, EngineIconKind};
+use crate::icons::{paint_chevron, ui_app_logo, ui_engine_icon, EngineIconKind};
 use crate::models::{
     AuthMode, BackupFormat, BackupReport, BackupSpec, CellValue, ConnectionProfile, DataDiffReport,
     DataDiffStatus, DataTransferSpec, DbUserInfo, DesignerColumn, DesignerFk, DesignerIndex,
@@ -1924,17 +1924,8 @@ impl DataAnvilApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Compact Brand Mark
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::same(5), p.accent_solid);
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "DA",
-                        egui::FontId::proportional(10.0),
-                        Color32::WHITE,
-                    );
+                    // Brand Mark (Forged DataAnvil Logo)
+                    ui_app_logo(ui, 22.0);
                     ui.label(
                         RichText::new("DataAnvil")
                             .size(13.0)
@@ -10769,19 +10760,7 @@ impl eframe::App for DataAnvilApp {
                 .default_width(460.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(9),
-                            palette.accent_solid,
-                        );
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "DA",
-                            egui::FontId::proportional(18.0),
-                            Color32::WHITE,
-                        );
+                        ui_app_logo(ui, 48.0);
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(format!("DataAnvil v{}", env!("CARGO_PKG_VERSION")))
