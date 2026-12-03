@@ -128,9 +128,9 @@ impl ExtraEngineClient {
             EngineKind::Trino => self.introspect_trino(),
             EngineKind::Neo4j => self.introspect_neo4j(),
             EngineKind::InfluxDb => self.introspect_influxdb(),
-            EngineKind::Snowflake => self.introspect_sql_show_tables("Snowflake", "SHOW TABLES"),
+            EngineKind::Snowflake => self.introspect_snowflake(),
             EngineKind::BigQuery => self.introspect_bigquery(),
-            EngineKind::Databricks => self.introspect_sql_show_tables("Databricks SQL", "SHOW TABLES"),
+            EngineKind::Databricks => self.introspect_databricks(),
             EngineKind::Oracle => self.introspect_oracle_ords(),
             _ => Ok(SchemaGraph::default()),
         }
@@ -407,6 +407,7 @@ impl ExtraEngineClient {
                 self.file_path.clone()
             },
             server_version: format!("DuckDB {}", ver),
+            databases: vec!["main".into()],
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -501,25 +502,87 @@ impl ExtraEngineClient {
     }
 
     fn introspect_trino(&self) -> Result<SchemaGraph, String> {
-        let res = self.run_trino_query("SHOW TABLES").ok();
         let mut tables = Vec::new();
-        if let Some(r) = res {
-            for row in r.rows {
-                if let Some(first) = row.first() {
-                    tables.push(TableMeta {
-                        schema: self.database.clone(),
-                        name: first.display_text(),
-                        is_view: false,
-                        row_count_estimate: None,
-                        columns: Vec::new(),
-                        ddl: None,
-                    });
+        let mut databases = Vec::new();
+
+        if let Some((cat, sch)) = self.database.split_once('/') {
+            let dot_schema = format!("{}.{}", cat, sch);
+            databases.push(dot_schema.clone());
+            if let Ok(r) = self.run_trino_query("SHOW TABLES") {
+                for row in r.rows {
+                    if let Some(first) = row.first() {
+                        tables.push(TableMeta {
+                            schema: dot_schema.clone(),
+                            name: first.display_text(),
+                            is_view: false,
+                            row_count_estimate: None,
+                            columns: Vec::new(),
+                            ddl: None,
+                        });
+                    }
+                }
+            }
+        } else {
+            let catalogs: Vec<String> = if !self.database.is_empty() {
+                vec![self.database.clone()]
+            } else {
+                self.run_trino_query("SHOW CATALOGS")
+                    .ok()
+                    .map(|r| {
+                        r.rows
+                            .into_iter()
+                            .filter_map(|row| row.first().map(|c| c.display_text()))
+                            .filter(|c| c != "system")
+                            .take(10)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            for cat in catalogs {
+                if let Ok(sch_res) =
+                    self.run_trino_query(&format!("SHOW SCHEMAS FROM \"{}\"", cat.replace('"', "\"\"")))
+                {
+                    for srow in sch_res.rows.into_iter().take(15) {
+                        let Some(sch_cell) = srow.first() else {
+                            continue;
+                        };
+                        let sch = sch_cell.display_text();
+                        if sch == "information_schema" {
+                            continue;
+                        }
+                        let dot_schema = format!("{}.{}", cat, sch);
+                        databases.push(dot_schema.clone());
+                        if let Ok(tres) = self.run_trino_query(&format!(
+                            "SHOW TABLES FROM \"{}\".\"{}\"",
+                            cat.replace('"', "\"\""),
+                            sch.replace('"', "\"\"")
+                        )) {
+                            for trow in tres.rows {
+                                if let Some(tcell) = trow.first() {
+                                    tables.push(TableMeta {
+                                        schema: dot_schema.clone(),
+                                        name: tcell.display_text(),
+                                        is_view: false,
+                                        row_count_estimate: None,
+                                        columns: Vec::new(),
+                                        ddl: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+
         Ok(SchemaGraph {
-            database_name: self.database.clone(),
+            database_name: if self.database.is_empty() {
+                "trino".into()
+            } else {
+                self.database.clone()
+            },
             server_version: "Trino / Presto SQL".into(),
+            databases,
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -636,6 +699,11 @@ impl ExtraEngineClient {
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: "Neo4j Graph DB".into(),
+            databases: vec![if self.database.is_empty() {
+                "neo4j".into()
+            } else {
+                self.database.clone()
+            }],
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -645,7 +713,7 @@ impl ExtraEngineClient {
 
     // ==================== 4. INFLUXDB (HTTP INFLUXQL / FLUX) ====================
 
-    fn run_influxdb_query(&self, raw: &str) -> Result<QueryResult, String> {
+    fn run_influxdb_query_on_db(&self, db_override: Option<&str>, raw: &str) -> Result<QueryResult, String> {
         let started = Instant::now();
         let mut headers = Vec::new();
         if self.profile.auth.mode == AuthMode::BearerToken && !self.password.is_empty() {
@@ -655,11 +723,29 @@ impl ExtraEngineClient {
         } else if let Some(auth) = self.basic_auth_header() {
             headers.push(auth);
         }
-        let q = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("db", &self.database)
-            .append_pair("q", raw.trim().trim_end_matches(';'))
-            .finish();
-        let path = format!("/query?{}", q);
+
+        // Support qualified `SELECT * FROM "db"."measurement" ...` generated by Table Browser
+        let mut effective_db = db_override.unwrap_or(&self.database).to_string();
+        let mut effective_sql = raw.trim().trim_end_matches(';').to_string();
+        if effective_sql.to_uppercase().starts_with("SELECT ") {
+            if let Ok(sel) = parse_sql_select(&effective_sql) {
+                if let Some(sch) = sel.schema {
+                    effective_db = sch.clone();
+                    let quoted_prefix = format!("\"{}\".", sch);
+                    let plain_prefix = format!("{}.", sch);
+                    effective_sql = effective_sql
+                        .replacen(&quoted_prefix, "", 1)
+                        .replacen(&plain_prefix, "", 1);
+                }
+            }
+        }
+
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        if !effective_db.is_empty() {
+            ser.append_pair("db", &effective_db);
+        }
+        ser.append_pair("q", &effective_sql);
+        let path = format!("/query?{}", ser.finish());
         let reply = self.http_json("GET", &path, &headers, None)?;
         let series = reply
             .pointer("/results/0/series/0")
@@ -687,31 +773,56 @@ impl ExtraEngineClient {
             elapsed_ms: started.elapsed().as_millis() as u64,
             message,
             sql: raw.to_string(),
-            source_schema: Some(self.database.clone()),
+            source_schema: Some(effective_db),
             source_table: None,
         })
     }
 
+    fn run_influxdb_query(&self, raw: &str) -> Result<QueryResult, String> {
+        self.run_influxdb_query_on_db(None, raw)
+    }
+
     fn introspect_influxdb(&self) -> Result<SchemaGraph, String> {
-        let res = self.run_influxdb_query("SHOW MEASUREMENTS").ok();
+        let dbs: Vec<String> = if !self.database.is_empty() {
+            vec![self.database.clone()]
+        } else {
+            self.run_influxdb_query_on_db(Some(""), "SHOW DATABASES")
+                .ok()
+                .map(|r| {
+                    r.rows
+                        .into_iter()
+                        .filter_map(|row| row.first().map(|c| c.display_text()))
+                        .filter(|d| d != "_internal")
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
         let mut tables = Vec::new();
-        if let Some(r) = res {
-            for row in r.rows {
-                if let Some(m) = row.first() {
-                    tables.push(TableMeta {
-                        schema: self.database.clone(),
-                        name: m.display_text(),
-                        is_view: false,
-                        row_count_estimate: None,
-                        columns: Vec::new(),
-                        ddl: None,
-                    });
+        for db in &dbs {
+            if let Ok(r) = self.run_influxdb_query_on_db(Some(db), "SHOW MEASUREMENTS") {
+                for row in r.rows {
+                    if let Some(m) = row.first() {
+                        tables.push(TableMeta {
+                            schema: db.clone(),
+                            name: m.display_text(),
+                            is_view: false,
+                            row_count_estimate: None,
+                            columns: Vec::new(),
+                            ddl: None,
+                        });
+                    }
                 }
             }
         }
         Ok(SchemaGraph {
-            database_name: self.database.clone(),
+            database_name: if self.database.is_empty() {
+                "influxdb".into()
+            } else {
+                self.database.clone()
+            },
             server_version: "InfluxDB".into(),
+            databases: dbs,
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -723,17 +834,25 @@ impl ExtraEngineClient {
 
     fn run_snowflake_query(&self, sql: &str) -> Result<QueryResult, String> {
         let started = Instant::now();
+        let token_type = match self.profile.auth.mode {
+            AuthMode::SnowflakeKeyPair => "KEYPAIR_JWT",
+            _ => "OAUTH",
+        };
         let headers = vec![
             ("Content-Type", "application/json".into()),
             ("Authorization", format!("Bearer {}", self.password)),
-            ("X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT".into()),
+            ("X-Snowflake-Authorization-Token-Type", token_type.into()),
         ];
-        let body = serde_json::json!({
-            "statement": sql.trim().trim_end_matches(';'),
-            "database": self.database,
-            "timeout": 30
-        })
-        .to_string();
+        let mut body_map = serde_json::Map::new();
+        body_map.insert(
+            "statement".into(),
+            Value::String(sql.trim().trim_end_matches(';').to_string()),
+        );
+        if !self.database.is_empty() {
+            body_map.insert("database".into(), Value::String(self.database.clone()));
+        }
+        body_map.insert("timeout".into(), Value::Number(30.into()));
+        let body = Value::Object(body_map).to_string();
         let reply = self.http_json("POST", "/api/v2/statements", &headers, Some(&body))?;
         let columns: Vec<String> = reply
             .pointer("/resultSetMetaData/rowType")
@@ -822,10 +941,65 @@ impl ExtraEngineClient {
     }
 
     fn introspect_bigquery(&self) -> Result<SchemaGraph, String> {
+        let (project, explicit_dataset) = match self.database.split_once('/') {
+            Some((p, d)) if !d.trim().is_empty() => (p.trim(), Some(d.trim().to_string())),
+            _ => (self.database.trim(), None),
+        };
+        let headers = vec![("Authorization", format!("Bearer {}", self.password))];
+
+        let datasets: Vec<String> = if let Some(ds) = explicit_dataset {
+            vec![ds]
+        } else if !project.is_empty() {
+            let path = format!("/bigquery/v2/projects/{}/datasets?maxResults=50", project);
+            self.http_json("GET", &path, &headers, None)
+                .ok()
+                .and_then(|v| v.get("datasets").and_then(|a| a.as_array()).cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|d| {
+                    d.pointer("/datasetReference/datasetId")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut tables = Vec::new();
+        for ds in datasets.iter().take(20) {
+            let path = format!(
+                "/bigquery/v2/projects/{}/datasets/{}/tables?maxResults=100",
+                project, ds
+            );
+            if let Ok(resp) = self.http_json("GET", &path, &headers, None) {
+                if let Some(arr) = resp.get("tables").and_then(|v| v.as_array()) {
+                    for t in arr {
+                        let Some(tid) = t
+                            .pointer("/tableReference/tableId")
+                            .and_then(|v| v.as_str())
+                        else {
+                            continue;
+                        };
+                        let ttype = t.get("type").and_then(|v| v.as_str()).unwrap_or("TABLE");
+                        tables.push(TableMeta {
+                            schema: ds.clone(),
+                            name: tid.to_string(),
+                            is_view: ttype.to_uppercase().contains("VIEW"),
+                            row_count_estimate: None,
+                            columns: Vec::new(),
+                            ddl: None,
+                        });
+                    }
+                }
+            }
+        }
+
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: "Google BigQuery API v2".into(),
-            tables: Vec::new(),
+            databases: datasets,
+            tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             triggers: Vec::new(),
@@ -915,19 +1089,62 @@ impl ExtraEngineClient {
     }
 
     fn introspect_oracle_ords(&self) -> Result<SchemaGraph, String> {
-        let res = self
-            .run_oracle_ords_query("SELECT table_name FROM user_tables ORDER BY table_name")
-            .ok();
+        let owner = self.username.to_uppercase();
         let mut tables = Vec::new();
-        if let Some(r) = res {
+        let mut cols_by_tbl: std::collections::HashMap<String, Vec<ColumnMeta>> =
+            std::collections::HashMap::new();
+
+        if let Ok(cr) = self.run_oracle_ords_query(
+            "SELECT table_name, column_name, data_type, nullable FROM user_tab_columns ORDER BY table_name, column_id",
+        ) {
+            for row in cr.rows {
+                if row.len() >= 4 {
+                    cols_by_tbl
+                        .entry(row[0].display_text())
+                        .or_default()
+                        .push(ColumnMeta {
+                            name: row[1].display_text(),
+                            data_type: row[2].display_text(),
+                            nullable: row[3].display_text().eq_ignore_ascii_case("Y"),
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: None,
+                        });
+                }
+            }
+        }
+
+        if let Ok(r) =
+            self.run_oracle_ords_query("SELECT table_name FROM user_tables ORDER BY table_name")
+        {
             for row in r.rows {
                 if let Some(t) = row.first() {
+                    let tname = t.display_text();
+                    let columns = cols_by_tbl.remove(&tname).unwrap_or_default();
                     tables.push(TableMeta {
-                        schema: self.username.to_uppercase(),
-                        name: t.display_text(),
+                        schema: owner.clone(),
+                        name: tname,
                         is_view: false,
                         row_count_estimate: None,
-                        columns: Vec::new(),
+                        columns,
+                        ddl: None,
+                    });
+                }
+            }
+        }
+        if let Ok(vr) =
+            self.run_oracle_ords_query("SELECT view_name FROM user_views ORDER BY view_name")
+        {
+            for row in vr.rows {
+                if let Some(v) = row.first() {
+                    let vname = v.display_text();
+                    let columns = cols_by_tbl.remove(&vname).unwrap_or_default();
+                    tables.push(TableMeta {
+                        schema: owner.clone(),
+                        name: vname,
+                        is_view: true,
+                        row_count_estimate: None,
+                        columns,
                         ddl: None,
                     });
                 }
@@ -936,6 +1153,7 @@ impl ExtraEngineClient {
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: "Oracle Database (ORDS)".into(),
+            databases: vec![owner],
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -943,14 +1161,38 @@ impl ExtraEngineClient {
         })
     }
 
-    fn introspect_sql_show_tables(&self, version: &str, show_sql: &str) -> Result<SchemaGraph, String> {
-        let res = self.execute_query(show_sql).ok();
+    fn introspect_snowflake(&self) -> Result<SchemaGraph, String> {
+        let databases: Vec<String> = self
+            .run_snowflake_query("SHOW DATABASES")
+            .ok()
+            .map(|r| {
+                r.rows
+                    .into_iter()
+                    .filter_map(|row| row.get(1).or_else(|| row.first()).map(|c| c.display_text()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let show_sql = if self.database.is_empty() {
+            "SHOW TABLES IN ACCOUNT"
+        } else {
+            "SHOW TABLES"
+        };
         let mut tables = Vec::new();
-        if let Some(r) = res {
+        if let Ok(r) = self.run_snowflake_query(show_sql) {
             for row in r.rows {
                 if let Some(name) = row.get(1).or_else(|| row.first()) {
+                    let db_col = row.get(2).map(|c| c.display_text()).unwrap_or_default();
+                    let sch_col = row.get(3).map(|c| c.display_text()).unwrap_or_default();
+                    let schema = if !db_col.is_empty() && !sch_col.is_empty() {
+                        format!("{}.{}", db_col, sch_col)
+                    } else if !sch_col.is_empty() {
+                        sch_col
+                    } else {
+                        self.database.clone()
+                    };
                     tables.push(TableMeta {
-                        schema: self.database.clone(),
+                        schema,
                         name: name.display_text(),
                         is_view: false,
                         row_count_estimate: None,
@@ -962,7 +1204,56 @@ impl ExtraEngineClient {
         }
         Ok(SchemaGraph {
             database_name: self.database.clone(),
-            server_version: version.into(),
+            server_version: "Snowflake".into(),
+            databases,
+            tables,
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        })
+    }
+
+    fn introspect_databricks(&self) -> Result<SchemaGraph, String> {
+        let databases: Vec<String> = self
+            .run_databricks_query("SHOW SCHEMAS")
+            .ok()
+            .map(|r| {
+                r.rows
+                    .into_iter()
+                    .filter_map(|row| row.first().map(|c| c.display_text()))
+                    .filter(|s| s != "information_schema")
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut tables = Vec::new();
+        if let Ok(r) = self.run_databricks_query("SHOW TABLES") {
+            for row in r.rows {
+                if row.len() >= 2 {
+                    tables.push(TableMeta {
+                        schema: row[0].display_text(),
+                        name: row[1].display_text(),
+                        is_view: false,
+                        row_count_estimate: None,
+                        columns: Vec::new(),
+                        ddl: None,
+                    });
+                } else if let Some(name) = row.first() {
+                    tables.push(TableMeta {
+                        schema: "default".into(),
+                        name: name.display_text(),
+                        is_view: false,
+                        row_count_estimate: None,
+                        columns: Vec::new(),
+                        ddl: None,
+                    });
+                }
+            }
+        }
+        Ok(SchemaGraph {
+            database_name: self.database.clone(),
+            server_version: "Databricks SQL".into(),
+            databases,
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),

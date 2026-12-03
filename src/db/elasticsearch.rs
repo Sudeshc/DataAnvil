@@ -209,8 +209,9 @@ impl ElasticsearchClient {
         }
 
         Ok(SchemaGraph {
-            database_name: cluster_name,
+            database_name: cluster_name.clone(),
             server_version: format!("{} {}", dist, ver_num),
+            databases: vec![cluster_name],
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),

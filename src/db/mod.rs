@@ -2483,7 +2483,17 @@ async fn run_explain_on_session(sess: &mut LiveSession, sql: &str) -> Result<Que
         ActiveBackend::Mongo(client) => {
             let sel = sql_to_nosql::parse_sql_select(trimmed)?;
             let filter = sql_to_nosql::to_mongo_filter(&sel.filters);
-            let db = sess.profile.database.clone();
+            let db = sel
+                .schema
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if sess.profile.database.trim().is_empty() {
+                        "admin".to_string()
+                    } else {
+                        sess.profile.database.clone()
+                    }
+                });
             let reply = client.run_command(
                 &db,
                 serde_json::json!({
@@ -3159,6 +3169,349 @@ mod tests {
             assert!(sch.server_version.to_lowercase().contains("redis"));
 
             let _ = run_query_on_session(&mut sess, "DEL dataanvil:v1:smoke").await;
+        });
+    }
+
+    /// Comprehensive live multi-database & multi-schema verification across real Docker servers:
+    /// - AWS DocumentDB / MongoDB 7 (multiple databases, same collection name across DBs, empty DB field, stale DB fallback, cross-DB SQL & EXPLAIN)
+    /// - PostgreSQL 16 (multiple schemas + multiple databases)
+    /// - MySQL 8.4 (multiple databases with empty DB field + cross-DB queries)
+    /// - SQL Server 2022 (multiple schemas + multiple databases)
+    /// - Redis 7 (multiple keyspace namespaces)
+    #[test]
+    #[ignore = "Requires running Docker Compose stack from docker/docker-compose.yml"]
+    fn live_docker_multi_db_and_schema_audit() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let profiles = docker_dev_profiles();
+        let pg_prof = profiles[0].clone();
+        let ms_prof = profiles[2].clone();
+
+        rt.block_on(async {
+            // ==================== 1. AWS DocumentDB / MongoDB 7 (Multi-DB) ====================
+            let mut docdb_seed = ConnectionProfile::new_default(EngineKind::DocumentDb);
+            docdb_seed.host = "127.0.0.1".into();
+            docdb_seed.port = 27019;
+            docdb_seed.database = String::new(); // default empty!
+            docdb_seed.username = "forge".into();
+            docdb_seed.password = "ForgePass123!".into();
+            docdb_seed.ssl_mode = crate::models::SslMode::Disable;
+
+            let mut docdb_sess = open_session(&docdb_seed)
+                .await
+                .expect("connect DocumentDB/Mongo with empty database");
+
+            // Seed 2 extra databases (`analytics_db` and `billing_db`, including colliding `customers` collection)
+            if let ActiveBackend::Mongo(client) = &mut docdb_sess.backend {
+                let _ = client.run_command("analytics_db", serde_json::json!({ "dropDatabase": 1 }));
+                let _ = client.run_command("billing_db", serde_json::json!({ "dropDatabase": 1 }));
+                client
+                    .run_command(
+                        "analytics_db",
+                        serde_json::json!({
+                            "insert": "events",
+                            "documents": [
+                                { "event": "signup", "region": "us-east-1", "latency_ms": 42 },
+                                { "event": "checkout", "region": "eu-west-1", "latency_ms": 88 }
+                            ]
+                        }),
+                    )
+                    .expect("seed analytics_db.events");
+                client
+                    .run_command(
+                        "billing_db",
+                        serde_json::json!({
+                            "insert": "invoices",
+                            "documents": [
+                                { "invoice_no": "INV-100", "amount": 499.0, "paid": true }
+                            ]
+                        }),
+                    )
+                    .expect("seed billing_db.invoices");
+                client
+                    .run_command(
+                        "billing_db",
+                        serde_json::json!({
+                            "insert": "customers",
+                            "documents": [
+                                { "acct_code": "BILL-999", "plan": "Enterprise" }
+                            ]
+                        }),
+                    )
+                    .expect("seed billing_db.customers");
+            }
+
+            // Introspect with empty database -> MUST discover all 3 databases & their collections!
+            let doc_schema = introspect_session(&mut docdb_sess)
+                .await
+                .expect("introspect multi-DB DocumentDB/Mongo");
+            println!(
+                "[DocDB/Mongo Multi-DB] {} | dbs={:?} | collections={}",
+                doc_schema.server_version,
+                doc_schema.databases,
+                doc_schema.tables.len()
+            );
+            assert!(doc_schema.databases.contains(&"dataanvil_demo".to_string()));
+            assert!(doc_schema.databases.contains(&"analytics_db".to_string()));
+            assert!(doc_schema.databases.contains(&"billing_db".to_string()));
+            assert!(doc_schema
+                .tables
+                .iter()
+                .any(|t| t.schema == "analytics_db" && t.name == "events"));
+            assert!(doc_schema
+                .tables
+                .iter()
+                .any(|t| t.schema == "billing_db" && t.name == "invoices"));
+            assert!(doc_schema
+                .tables
+                .iter()
+                .any(|t| t.schema == "billing_db" && t.name == "customers"));
+            assert!(doc_schema
+                .tables
+                .iter()
+                .any(|t| t.schema == "dataanvil_demo" && t.name == "customers"));
+
+            // Query each database via qualified SQL SELECT!
+            let ev_res = run_query_on_session(
+                &mut docdb_sess,
+                "SELECT event, region FROM \"analytics_db\".\"events\" WHERE region = 'us-east-1' LIMIT 10;",
+            )
+            .await
+            .expect("query analytics_db.events");
+            assert_eq!(ev_res.rows.len(), 1);
+            assert_eq!(ev_res.rows[0][0].display_text(), "signup");
+
+            let bill_cust = run_query_on_session(
+                &mut docdb_sess,
+                "SELECT acct_code, plan FROM \"billing_db\".\"customers\" LIMIT 10;",
+            )
+            .await
+            .expect("query billing_db.customers");
+            assert_eq!(bill_cust.rows.len(), 1);
+            assert_eq!(bill_cust.rows[0][0].display_text(), "BILL-999");
+
+            // SHOW DATABASES + USE + SHOW COLLECTIONS + cross-DB EXPLAIN
+            let show_dbs = run_query_on_session(&mut docdb_sess, "SHOW DATABASES")
+                .await
+                .expect("SHOW DATABASES");
+            assert!(show_dbs.rows.len() >= 3);
+            let _ = run_query_on_session(&mut docdb_sess, "USE analytics_db")
+                .await
+                .expect("USE analytics_db");
+            let show_colls = run_query_on_session(&mut docdb_sess, "SHOW COLLECTIONS")
+                .await
+                .expect("SHOW COLLECTIONS");
+            assert!(!show_colls.rows.is_empty());
+            let exp = run_explain_on_session(
+                &mut docdb_sess,
+                "SELECT * FROM \"analytics_db\".\"events\" WHERE region = 'us-east-1'",
+            )
+            .await
+            .expect("cross-DB Mongo EXPLAIN");
+            assert!(!exp.rows.is_empty());
+
+            // Stale/wrong explicit DB name fallback -> MUST still discover real databases!
+            let mut stale_prof = docdb_seed.clone();
+            stale_prof.database = "nonexistent_stale_db".into();
+            let mut stale_sess = open_session(&stale_prof)
+                .await
+                .expect("connect with stale DB");
+            let stale_schema = introspect_session(&mut stale_sess)
+                .await
+                .expect("introspect with stale DB fallback");
+            assert!(stale_schema.databases.contains(&"analytics_db".to_string()));
+            assert!(stale_schema
+                .tables
+                .iter()
+                .any(|t| t.schema == "analytics_db" && t.name == "events"));
+
+            // Clean up extra Mongo DBs
+            if let ActiveBackend::Mongo(client) = &mut docdb_sess.backend {
+                let _ = client.run_command("analytics_db", serde_json::json!({ "dropDatabase": 1 }));
+                let _ = client.run_command("billing_db", serde_json::json!({ "dropDatabase": 1 }));
+            }
+
+            // ==================== 2. PostgreSQL 16 (Multi-Schema + Multi-DB) ====================
+            let mut pg_sess = open_session(&pg_prof).await.expect("connect PG");
+            let _ = run_query_on_session(&mut pg_sess, "CREATE SCHEMA IF NOT EXISTS hr").await;
+            let _ = run_query_on_session(&mut pg_sess, "CREATE SCHEMA IF NOT EXISTS finance").await;
+            let _ = run_query_on_session(
+                &mut pg_sess,
+                "CREATE TABLE IF NOT EXISTS hr.reviews (review_id SERIAL PRIMARY KEY, score INT NOT NULL)",
+            )
+            .await;
+            let _ = run_query_on_session(
+                &mut pg_sess,
+                "CREATE TABLE IF NOT EXISTS finance.ledgers (ledger_id SERIAL PRIMARY KEY, code TEXT NOT NULL)",
+            )
+            .await;
+            let _ = run_query_on_session(&mut pg_sess, "INSERT INTO hr.reviews (score) VALUES (5)").await;
+            let _ = run_query_on_session(&mut pg_sess, "INSERT INTO finance.ledgers (code) VALUES ('GL-100')").await;
+            let _ = run_query_on_session(&mut pg_sess, "CREATE DATABASE analytics_pg").await;
+
+            let pg_schema = introspect_session(&mut pg_sess).await.expect("introspect PG multi-schema");
+            println!(
+                "[Postgres Multi-Schema] {} | dbs={:?} | tables={}",
+                pg_schema.server_version,
+                pg_schema.databases,
+                pg_schema.tables.len()
+            );
+            assert!(pg_schema.databases.contains(&"dataanvil_demo".to_string()));
+            assert!(pg_schema.databases.contains(&"analytics_pg".to_string()));
+            assert!(pg_schema.tables.iter().any(|t| t.schema == "public"));
+            assert!(pg_schema.tables.iter().any(|t| t.schema == "hr" && t.name == "reviews"));
+            assert!(pg_schema.tables.iter().any(|t| t.schema == "finance" && t.name == "ledgers"));
+
+            let hr_q = run_query_on_session(&mut pg_sess, "SELECT score FROM \"hr\".\"reviews\" LIMIT 1;")
+                .await
+                .expect("query hr.reviews");
+            assert_eq!(hr_q.rows.len(), 1);
+
+            // Cleanup PG extras
+            let _ = run_query_on_session(&mut pg_sess, "DROP SCHEMA IF EXISTS hr CASCADE").await;
+            let _ = run_query_on_session(&mut pg_sess, "DROP SCHEMA IF EXISTS finance CASCADE").await;
+            let _ = run_query_on_session(&mut pg_sess, "DROP DATABASE IF EXISTS analytics_pg").await;
+
+            // ==================== 3. MySQL 8.4 (Multi-DB with empty database) ====================
+            let mut my_root = ConnectionProfile::new_default(EngineKind::MySql);
+            my_root.host = "127.0.0.1".into();
+            my_root.port = 3309;
+            my_root.database = String::new(); // multi-DB mode!
+            my_root.username = "root".into();
+            my_root.password = "ForgePass123!".into();
+            my_root.ssl_mode = crate::models::SslMode::Prefer;
+
+            let mut my_sess = open_session(&my_root).await.expect("connect MySQL root multi-DB");
+            let _ = run_query_on_session(&mut my_sess, "CREATE DATABASE IF NOT EXISTS reporting_db").await;
+            let _ = run_query_on_session(&mut my_sess, "CREATE DATABASE IF NOT EXISTS archive_db").await;
+            let _ = run_query_on_session(
+                &mut my_sess,
+                "CREATE TABLE IF NOT EXISTS reporting_db.kpi_snapshots (id INT PRIMARY KEY, metric VARCHAR(64))",
+            )
+            .await;
+            let _ = run_query_on_session(
+                &mut my_sess,
+                "CREATE TABLE IF NOT EXISTS archive_db.kpi_snapshots (id INT PRIMARY KEY, archived_at VARCHAR(32))",
+            )
+            .await;
+            let _ = run_query_on_session(
+                &mut my_sess,
+                "REPLACE INTO reporting_db.kpi_snapshots VALUES (1, 'MRR')",
+            )
+            .await;
+            let _ = run_query_on_session(
+                &mut my_sess,
+                "REPLACE INTO archive_db.kpi_snapshots VALUES (1, '2026-01-01')",
+            )
+            .await;
+
+            let my_schema = introspect_session(&mut my_sess).await.expect("introspect MySQL multi-DB");
+            println!(
+                "[MySQL Multi-DB] {} | dbs={:?} | tables={}",
+                my_schema.server_version,
+                my_schema.databases,
+                my_schema.tables.len()
+            );
+            assert!(my_schema.databases.contains(&"dataanvil_demo".to_string()));
+            assert!(my_schema.databases.contains(&"reporting_db".to_string()));
+            assert!(my_schema.databases.contains(&"archive_db".to_string()));
+            assert!(my_schema
+                .tables
+                .iter()
+                .any(|t| t.schema == "reporting_db" && t.name == "kpi_snapshots"));
+            assert!(my_schema
+                .tables
+                .iter()
+                .any(|t| t.schema == "archive_db" && t.name == "kpi_snapshots"));
+
+            let rpt_q = run_query_on_session(
+                &mut my_sess,
+                "SELECT metric FROM `reporting_db`.`kpi_snapshots` LIMIT 1;",
+            )
+            .await
+            .expect("query reporting_db.kpi_snapshots");
+            assert_eq!(rpt_q.rows[0][0].display_text(), "MRR");
+
+            // Cleanup MySQL extras
+            let _ = run_query_on_session(&mut my_sess, "DROP DATABASE IF EXISTS reporting_db").await;
+            let _ = run_query_on_session(&mut my_sess, "DROP DATABASE IF EXISTS archive_db").await;
+
+            // ==================== 4. SQL Server 2022 (Multi-Schema + Multi-DB) ====================
+            let mut ms_sess = open_session(&ms_prof).await.expect("connect MSSQL");
+            let _ = run_query_on_session(
+                &mut ms_sess,
+                "IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = 'sales') EXEC('CREATE SCHEMA sales')",
+            )
+            .await;
+            let _ = run_query_on_session(
+                &mut ms_sess,
+                "IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = 'ops') EXEC('CREATE SCHEMA ops')",
+            )
+            .await;
+            let _ = run_query_on_session(
+                &mut ms_sess,
+                "IF OBJECT_ID('sales.quotas', 'U') IS NULL CREATE TABLE sales.quotas (quota_id INT PRIMARY KEY, target_usd INT)",
+            )
+            .await;
+            let _ = run_query_on_session(
+                &mut ms_sess,
+                "IF OBJECT_ID('ops.shipments', 'U') IS NULL CREATE TABLE ops.shipments (ship_id INT PRIMARY KEY, carrier NVARCHAR(32))",
+            )
+            .await;
+            let _ = run_query_on_session(
+                &mut ms_sess,
+                "IF DB_ID('reporting_mssql') IS NULL CREATE DATABASE reporting_mssql",
+            )
+            .await;
+
+            let ms_schema = introspect_session(&mut ms_sess).await.expect("introspect MSSQL multi-schema");
+            println!(
+                "[MSSQL Multi-Schema] {} | dbs={:?} | tables={}",
+                ms_schema.server_version,
+                ms_schema.databases,
+                ms_schema.tables.len()
+            );
+            assert!(ms_schema.databases.contains(&"dataanvil_demo".to_string()));
+            assert!(ms_schema.databases.contains(&"reporting_mssql".to_string()));
+            assert!(ms_schema.tables.iter().any(|t| t.schema == "dbo"));
+            assert!(ms_schema.tables.iter().any(|t| t.schema == "sales" && t.name == "quotas"));
+            assert!(ms_schema.tables.iter().any(|t| t.schema == "ops" && t.name == "shipments"));
+
+            // Cleanup MSSQL extras
+            let _ = run_query_on_session(&mut ms_sess, "DROP TABLE IF EXISTS sales.quotas").await;
+            let _ = run_query_on_session(&mut ms_sess, "DROP TABLE IF EXISTS ops.shipments").await;
+            let _ = run_query_on_session(&mut ms_sess, "DROP SCHEMA IF EXISTS sales").await;
+            let _ = run_query_on_session(&mut ms_sess, "DROP SCHEMA IF EXISTS ops").await;
+            let _ = run_query_on_session(&mut ms_sess, "DROP DATABASE IF EXISTS reporting_mssql").await;
+
+            // ==================== 5. Redis 7 (Multi-Namespace) ====================
+            let mut rd_prof = ConnectionProfile::new_default(EngineKind::Redis);
+            rd_prof.host = "127.0.0.1".into();
+            rd_prof.port = 6379;
+            rd_prof.database = "0".into();
+            rd_prof.ssl_mode = crate::models::SslMode::Disable;
+            rd_prof.auth.mode = crate::models::AuthMode::None;
+
+            let mut rd_sess = open_session(&rd_prof).await.expect("connect Redis");
+            let _ = run_query_on_session(&mut rd_sess, "SET session:u1 alice").await;
+            let _ = run_query_on_session(&mut rd_sess, "SET cache:p1 laptop").await;
+            let rd_schema = introspect_session(&mut rd_sess).await.expect("introspect Redis");
+            println!(
+                "[Redis] {} | namespaces={}",
+                rd_schema.server_version,
+                rd_schema.tables.len()
+            );
+            assert!(rd_schema.tables.iter().any(|t| t.name == "session"));
+            assert!(rd_schema.tables.iter().any(|t| t.name == "cache"));
+            let sess_q = run_query_on_session(&mut rd_sess, "SELECT * FROM \"session\" LIMIT 10;")
+                .await
+                .expect("query Redis session namespace");
+            assert_eq!(sess_q.rows.len(), 1);
+            let _ = run_query_on_session(&mut rd_sess, "DEL session:u1").await;
+            let _ = run_query_on_session(&mut rd_sess, "DEL cache:p1").await;
         });
     }
 }

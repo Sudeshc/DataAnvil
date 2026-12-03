@@ -59,15 +59,11 @@ impl CassandraClient {
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
-        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa);
+        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
+            || !profile.auth.ca_cert_path.trim().is_empty()
+            || !profile.auth.client_cert_path.trim().is_empty();
         let stream = if use_tls {
-            let mut builder = native_tls::TlsConnector::builder();
-            if profile.trust_server_cert {
-                builder.danger_accept_invalid_certs(true);
-            }
-            let connector = builder
-                .build()
-                .map_err(|e| format!("CQL TLS error: {}", e))?;
+            let connector = crate::db::auth::build_tls_connector(profile)?;
             let tls = connector
                 .connect(host, tcp)
                 .map_err(|e| format!("CQL TLS handshake failed: {}", e))?;
@@ -259,6 +255,18 @@ impl CassandraClient {
             }
         }
 
+        let databases: Vec<String> = self
+            .execute_cql("SELECT keyspace_name FROM system_schema.keyspaces")
+            .ok()
+            .map(|r| {
+                r.rows
+                    .into_iter()
+                    .filter_map(|row| row.first().map(|c| c.display_text()))
+                    .filter(|ks| !self.keyspace.is_empty() || !ks.starts_with("system"))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(SchemaGraph {
             database_name: if self.keyspace.is_empty() {
                 "cassandra".into()
@@ -266,6 +274,7 @@ impl CassandraClient {
                 self.keyspace.clone()
             },
             server_version: format!("Cassandra {}", ver),
+            databases,
             tables,
             foreign_keys: Vec::new(),
             indexes,

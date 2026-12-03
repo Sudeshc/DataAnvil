@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 /// Elasticsearch DSL, CouchDB Mango `_find`, or DynamoDB Scan/Filter.
 #[derive(Debug, Clone)]
 pub struct ParsedSqlSelect {
+    pub schema: Option<String>,
     pub collection: String,
     pub projection: Vec<String>, // empty = SELECT *
     pub filters: Vec<SqlCondition>,
@@ -73,10 +74,11 @@ pub fn parse_sql_select(raw_sql: &str) -> Result<ParsedSqlSelect, String> {
             .trim_matches(']')
             .to_string()
     };
-    let collection = if let Some((_, tbl)) = coll_raw.split_once('.') {
-        clean_ident(tbl)
+    let (schema, collection) = if let Some((sch, tbl)) = coll_raw.split_once('.') {
+        let s = clean_ident(sch);
+        (if s.is_empty() { None } else { Some(s) }, clean_ident(tbl))
     } else {
-        clean_ident(coll_raw)
+        (None, clean_ident(coll_raw))
     };
 
     let is_count = select_part.to_uppercase().contains("COUNT(");
@@ -147,6 +149,7 @@ pub fn parse_sql_select(raw_sql: &str) -> Result<ParsedSqlSelect, String> {
     });
 
     Ok(ParsedSqlSelect {
+        schema,
         collection,
         projection,
         filters,
@@ -646,5 +649,10 @@ mod tests {
         let couch = to_couchdb_mango(&sel);
         assert_eq!(couch["limit"], 25);
         assert_eq!(couch["selector"]["status"]["$eq"], "delivered");
+
+        let qual = parse_sql_select("SELECT * FROM \"analytics_db\".\"events\" LIMIT 50;")
+            .expect("qualified select");
+        assert_eq!(qual.schema.as_deref(), Some("analytics_db"));
+        assert_eq!(qual.collection, "events");
     }
 }

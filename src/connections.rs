@@ -350,6 +350,16 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         }
     };
 
+    let host_lower = parsed.host_str().unwrap_or("").to_lowercase();
+    let engine = if engine == EngineKind::MongoDb
+        && (host_lower.contains(".docdb.amazonaws.com")
+            || host_lower.contains(".docdb-elastic.amazonaws.com"))
+    {
+        EngineKind::DocumentDb
+    } else {
+        engine
+    };
+
     let mut profile = ConnectionProfile::new_default(engine);
     if matches!(
         scheme.as_str(),
@@ -372,14 +382,14 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         profile.port = port;
     }
     if !parsed.username().is_empty() {
-        profile.username = parsed.username().to_string();
+        profile.username = percent_decode_uri_component(parsed.username());
     }
     if let Some(pass) = parsed.password() {
-        profile.password = pass.to_string();
+        profile.password = percent_decode_uri_component(pass);
     }
     let db = parsed.path().trim_start_matches('/');
     if !db.is_empty() {
-        profile.database = db.to_string();
+        profile.database = percent_decode_uri_component(db);
     }
 
     if scheme == "mongodb+srv" {
@@ -395,7 +405,16 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
                 "verify-ca" | "verify-full" | "verify_ca" => SslMode::VerifyCa,
                 _ => SslMode::Prefer,
             };
-        } else if k.eq_ignore_ascii_case("trustservercertificate") {
+        } else if k.eq_ignore_ascii_case("tls") || k.eq_ignore_ascii_case("ssl") {
+            if v.eq_ignore_ascii_case("true") || v == "1" {
+                profile.ssl_mode = SslMode::Require;
+            } else if v.eq_ignore_ascii_case("false") || v == "0" {
+                profile.ssl_mode = SslMode::Disable;
+            }
+        } else if k.eq_ignore_ascii_case("trustservercertificate")
+            || k.eq_ignore_ascii_case("tlsallowinvalidcertificates")
+            || k.eq_ignore_ascii_case("tlsinsecure")
+        {
             profile.trust_server_cert = v.eq_ignore_ascii_case("true") || v == "1";
         } else if k.eq_ignore_ascii_case("authsource") {
             profile.auth.auth_source = v.to_string();
@@ -405,9 +424,14 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
             } else if v.eq_ignore_ascii_case("MONGODB-X509") {
                 profile.auth.mode = AuthMode::ClientCertMtls;
             }
-        } else if k.eq_ignore_ascii_case("sslrootcert") {
+        } else if k.eq_ignore_ascii_case("sslrootcert") || k.eq_ignore_ascii_case("tlscafile") {
             profile.auth.ca_cert_path = v.to_string();
-        } else if k.eq_ignore_ascii_case("sslcert") {
+            if profile.ssl_mode == SslMode::Disable {
+                profile.ssl_mode = SslMode::Require;
+            }
+        } else if k.eq_ignore_ascii_case("sslcert")
+            || k.eq_ignore_ascii_case("tlscertificatekeyfile")
+        {
             profile.auth.client_cert_path = v.to_string();
             profile.auth.mode = AuthMode::ClientCertMtls;
         } else if k.eq_ignore_ascii_case("sslkey") {
@@ -431,6 +455,26 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
     };
 
     Ok(profile)
+}
+
+fn percent_decode_uri_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 /// Active local SSH tunnel handle; terminates `ssh` cleanly when dropped.
@@ -554,6 +598,18 @@ mod tests {
 
         let cr = parse_connection_uri("cockroachdb://root@127.0.0.1:26257/defaultdb")
             .expect("cockroach uri");
+        assert_eq!(cr.engine, EngineKind::CockroachDb);
+
+        let docdb = parse_connection_uri(
+            "mongodb://docadmin:p%40ss%21@mycluster.cluster-abc.us-east-1.docdb.amazonaws.com:27017/?tls=true&tlsCAFile=global-bundle.pem&replicaSet=rs0",
+        )
+        .expect("documentdb uri");
+        assert_eq!(docdb.engine, EngineKind::DocumentDb);
+        assert_eq!(docdb.username, "docadmin");
+        assert_eq!(docdb.password, "p@ss!");
+        assert_eq!(docdb.database, "");
+        assert_eq!(docdb.ssl_mode, SslMode::Require);
+        assert_eq!(docdb.auth.ca_cert_path, "global-bundle.pem");
         assert_eq!(cr.engine, EngineKind::CockroachDb);
         assert_eq!(cr.port, 26257);
 

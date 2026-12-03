@@ -1,10 +1,12 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+use crate::db::auth::build_tls_connector;
 use crate::db::elasticsearch::parse_http_json_response;
 use crate::db::sql_to_nosql::{documents_to_query_result, parse_sql_select, to_couchdb_mango};
 use crate::models::{
-    ColumnMeta, ConnectionProfile, IndexMeta, QueryResult, SchemaGraph, SslMode, TableMeta,
+    AuthMode, ColumnMeta, ConnectionProfile, IndexMeta, QueryResult, SchemaGraph, SslMode,
+    TableMeta,
 };
 use base64::Engine as _;
 use serde_json::Value;
@@ -18,10 +20,8 @@ pub struct CouchDbClient {
     host: String,
     port: u16,
     default_db: String,
-    username: String,
-    password: String,
+    profile: ConnectionProfile,
     use_tls: bool,
-    trust_server_cert: bool,
 }
 
 impl CouchDbClient {
@@ -32,16 +32,17 @@ impl CouchDbClient {
     ) -> Result<Self, String> {
         let host = host_override.unwrap_or(&profile.host).trim().to_string();
         let port = port_override.unwrap_or(profile.port);
-        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa) || port == 6984;
+        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
+            || port == 6984
+            || profile.auth.mode == AuthMode::ClientCertMtls
+            || !profile.auth.ca_cert_path.trim().is_empty();
 
         let client = Self {
             host,
             port,
             default_db: profile.database.trim().to_string(),
-            username: profile.username.clone(),
-            password: profile.password.clone(),
+            profile: profile.clone(),
             use_tls,
-            trust_server_cert: profile.trust_server_cert,
         };
         let _ = client.http_json("GET", "/", None)?;
         Ok(client)
@@ -65,10 +66,25 @@ impl CouchDbClient {
             "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nAccept: application/json\r\n",
             method, path, self.host, self.port
         );
-        if !self.username.is_empty() || !self.password.is_empty() {
-            let b64 = base64::engine::general_purpose::STANDARD
-                .encode(format!("{}:{}", self.username, self.password).as_bytes());
-            req.push_str(&format!("Authorization: Basic {}\r\n", b64));
+        match self.profile.auth.mode {
+            AuthMode::None => {}
+            AuthMode::BearerToken | AuthMode::ApiKey => {
+                let tok = if !self.profile.auth.api_key_or_token.trim().is_empty() {
+                    self.profile.auth.api_key_or_token.trim()
+                } else {
+                    self.profile.password.trim()
+                };
+                if !tok.is_empty() {
+                    req.push_str(&format!("Authorization: Bearer {}\r\n", tok));
+                }
+            }
+            _ => {
+                if !self.profile.username.is_empty() || !self.profile.password.is_empty() {
+                    let b64 = base64::engine::general_purpose::STANDARD
+                        .encode(format!("{}:{}", self.profile.username, self.profile.password).as_bytes());
+                    req.push_str(&format!("Authorization: Basic {}\r\n", b64));
+                }
+            }
         }
         if !body_s.is_empty() {
             req.push_str(&format!(
@@ -81,13 +97,7 @@ impl CouchDbClient {
 
         let mut raw = Vec::new();
         if self.use_tls {
-            let mut builder = native_tls::TlsConnector::builder();
-            if self.trust_server_cert {
-                builder.danger_accept_invalid_certs(true);
-            }
-            let connector = builder
-                .build()
-                .map_err(|e| format!("CouchDB TLS error: {}", e))?;
+            let connector = build_tls_connector(&self.profile)?;
             let mut tls = connector
                 .connect(&self.host, tcp)
                 .map_err(|e| format!("CouchDB TLS handshake failed: {}", e))?;
@@ -128,6 +138,7 @@ impl CouchDbClient {
         let mut tables = Vec::new();
         let mut indexes = Vec::new();
 
+        let databases = dbs.clone();
         for db in dbs {
             let info = self.http_json("GET", &format!("/{}", db), None).ok();
             let doc_count = info
@@ -237,6 +248,7 @@ impl CouchDbClient {
                 self.default_db.clone()
             },
             server_version: format!("CouchDB {}", ver),
+            databases,
             tables,
             foreign_keys: Vec::new(),
             indexes,

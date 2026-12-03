@@ -349,9 +349,24 @@ pub async fn introspect_mssql(
         }
     }
 
+    let mut databases = Vec::new();
+    if let Ok(db_stream) = client
+        .simple_query("SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name")
+        .await
+    {
+        if let Ok(rows) = db_stream.into_first_result().await {
+            for r in rows {
+                if let Some(n) = r.get::<&str, _>(0) {
+                    databases.push(n.to_string());
+                }
+            }
+        }
+    }
+
     Ok(SchemaGraph {
         database_name: db_name.to_string(),
         server_version: version,
+        databases,
         tables: table_map.into_values().collect(),
         foreign_keys,
         indexes,

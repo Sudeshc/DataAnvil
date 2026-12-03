@@ -2,6 +2,24 @@
 
 All notable changes to **DataAnvil** are documented in this file.
 
+## [1.1.0] - 2026-12-03
+
+### Added
+- **Multi-Database & Multi-Schema Discovery Across All 36 Engines**:
+  - **AWS DocumentDB & MongoDB**: Cluster-wide `listDatabases` discovery (with empty default database and stale-DB fallback), `listCollections` cursor pagination via `getMore`, `hello` -> `isMaster` handshake fallback for DocumentDB 3.6/4.0, cross-database qualified SQL queries (`SELECT * FROM "db"."collection"`), cross-database `EXPLAIN`, and shell commands (`SHOW DATABASES`, `SHOW COLLECTIONS`, `USE <db>`).
+  - **AWS DocumentDB URI Auto-Detection**: Parses `tls=true`, `ssl=true`, `tlsCAFile`, `tlsCertificateKeyFile`, `tlsAllowInvalidCertificates`, percent-encoded credentials, and automatically detects `.docdb.amazonaws.com` / `.docdb-elastic.amazonaws.com` hosts.
+  - **Google BigQuery**: Implemented REST API v2 dataset and table/view introspection (`/datasets` -> `/datasets/{id}/tables`).
+  - **ClickHouse**: Multi-database introspection (`SHOW DATABASES` + all non-system DBs), `(database, table)` column keying, `ApiKey` / `BearerToken` / `None` auth modes, and unified custom CA / mTLS TLS connector.
+  - **Trino / Presto, Snowflake, Databricks SQL, InfluxDB, Oracle ORDS & QuestDB**: Added multi-catalog/multi-schema/multi-database discovery, fixed Snowflake OAuth vs Key-Pair token header, fixed Databricks schema column extraction, added Oracle `user_views`/`user_tab_columns` + `FETCH FIRST N ROWS ONLY`, and added QuestDB `tables()`/`table_columns()` fallback.
+  - **UI Object Explorer**: Collapsible database/schema grouping (including empty databases), `Server Databases` listing for single-DB SQL connections, and schema-aware index/FK matching with collision-free UI IDs.
+- **Official 96x96 Brand Icons & Forged DataAnvil Logo**: Crisp official icons for all 36 engines and custom forged brand logo/ICO across the app and taskbar.
+- **Live Multi-DB & Multi-Schema Integration Suite**: Verified against real Docker PostgreSQL 16, MySQL 8.4, SQL Server 2022, MongoDB 7 (DocumentDB wire mode), and Redis 7 servers.
+
+### Fixed
+- Fixed startup deadlock in `ui_app_logo` when loading textures inside `egui::Context::data_mut`.
+- Fixed BSON command verb ordering for `getMore`, `authenticate`, `createIndexes`, `dropIndexes`, `updateUser`, and user management commands.
+- Unified custom CA / mTLS TLS connector in CouchDB and Cassandra drivers.
+
 ## [1.0.0] - 2026-11-29
 
 ### Added

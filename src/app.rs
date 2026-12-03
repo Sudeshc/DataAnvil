@@ -1135,7 +1135,12 @@ impl DataAnvilApp {
         let qualified = if schema.is_empty() || matches!(engine, EngineKind::Sqlite) {
             engine.quote_ident(table)
         } else {
-            format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(table))
+            let quoted_schema = schema
+                .split('.')
+                .map(|seg| engine.quote_ident(seg))
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("{}.{}", quoted_schema, engine.quote_ident(table))
         };
         let where_sql = if where_clause.trim().is_empty() {
             String::new()
@@ -1146,6 +1151,11 @@ impl DataAnvilApp {
             format!("SELECT *\nFROM {}{};", qualified, where_sql)
         } else if engine.is_tds_wire() {
             format!("SELECT TOP {} *\nFROM {}{};", limit, qualified, where_sql)
+        } else if engine == EngineKind::Oracle {
+            format!(
+                "SELECT *\nFROM {}{}\nFETCH FIRST {} ROWS ONLY;",
+                qualified, where_sql, limit
+            )
         } else {
             format!("SELECT *\nFROM {}{}\nLIMIT {};", qualified, where_sql, limit)
         }
@@ -2699,8 +2709,43 @@ impl DataAnvilApp {
                                         let chev_sub = p.text_secondary;
                                         let chev_accent = p.accent;
 
+                                        // Group by database/schema when connecting to multi-database servers
+                                        // (MongoDB, AWS DocumentDB, ClickHouse, MySQL multi-DB, BigQuery, Trino, Cassandra, etc.)
+                                        let mut db_groups: std::collections::BTreeMap<String, Vec<&crate::models::TableMeta>> =
+                                            std::collections::BTreeMap::new();
+                                        for tbl in &tables_only {
+                                            db_groups.entry(tbl.schema.clone()).or_default().push(*tbl);
+                                        }
+                                        if prof.engine.is_mongo_wire()
+                                            || matches!(
+                                                prof.engine,
+                                                EngineKind::BigQuery
+                                                    | EngineKind::InfluxDb
+                                                    | EngineKind::Cassandra
+                                                    | EngineKind::ClickHouse
+                                                    | EngineKind::Trino
+                                            )
+                                        {
+                                            for db_n in &sess.schema.databases {
+                                                db_groups.entry(db_n.clone()).or_default();
+                                            }
+                                        }
+                                        let show_grouped_by_db = db_groups.len() > 1
+                                            || (prof.engine.is_mongo_wire() && !db_groups.is_empty());
+
                                         // Tables or Collections (for Document Stores!)
-                                        let tbl_folder_label = if prof.engine.is_document_store() {
+                                        let tbl_folder_label = if show_grouped_by_db {
+                                            format!(
+                                                "Databases ({}) · {} {}",
+                                                db_groups.len(),
+                                                tables_only.len(),
+                                                if prof.engine.is_document_store() {
+                                                    "collections"
+                                                } else {
+                                                    "tables"
+                                                }
+                                            )
+                                        } else if prof.engine.is_document_store() {
                                             format!("Collections ({})", tables_only.len())
                                         } else {
                                             format!("Tables ({})", tables_only.len())
@@ -2722,80 +2767,405 @@ impl DataAnvilApp {
                                         .id_salt(("dg_tbls", cid))
                                         .default_open(true)
                                         .show(ui, |ui| {
-                                            for tbl in &tables_only {
-                                                let tbl_idxs: Vec<_> = sess
-                                                    .schema
-                                                    .indexes
-                                                    .iter()
-                                                    .filter(|ix| {
-                                                        ix.table_name
-                                                            .eq_ignore_ascii_case(&tbl.name)
-                                                    })
-                                                    .collect();
-                                                let tbl_fks: Vec<_> = sess
-                                                    .schema
-                                                    .foreign_keys
-                                                    .iter()
-                                                    .filter(|fk| {
-                                                        fk.from_table
-                                                            .eq_ignore_ascii_case(&tbl.name)
-                                                    })
-                                                    .collect();
-                                                let tbl_trigs: Vec<_> = sess
-                                                    .schema
-                                                    .triggers
-                                                    .iter()
-                                                    .filter(|tr| {
-                                                        tr.table_name
-                                                            .eq_ignore_ascii_case(&tbl.name)
-                                                    })
-                                                    .collect();
+                                            let render_table_list =
+                                                |ui: &mut Ui,
+                                                 list: &[&crate::models::TableMeta],
+                                                 open_table: &mut Option<(String, String, String, TableBrowserSubTab)>,
+                                                 design_table_req: &mut Option<(String, Option<String>)>,
+                                                 mock_data_req: &mut Option<(String, String, String)>,
+                                                 copy_table_req: &mut Option<(String, String, String)>,
+                                                 maint_req: &mut Option<(String, String, String, TableMaintenanceOp)>| {
+                                                    for tbl in list {
+                                                        let tbl_idxs: Vec<_> = sess
+                                                            .schema
+                                                            .indexes
+                                                            .iter()
+                                                            .filter(|ix| {
+                                                                ix.table_name
+                                                                    .eq_ignore_ascii_case(&tbl.name)
+                                                                    && (ix.table_schema.is_empty()
+                                                                        || tbl.schema.is_empty()
+                                                                        || ix
+                                                                            .table_schema
+                                                                            .eq_ignore_ascii_case(&tbl.schema))
+                                                            })
+                                                            .collect();
+                                                        let tbl_fks: Vec<_> = sess
+                                                            .schema
+                                                            .foreign_keys
+                                                            .iter()
+                                                            .filter(|fk| {
+                                                                fk.from_table
+                                                                    .eq_ignore_ascii_case(&tbl.name)
+                                                                    && (fk.from_schema.is_empty()
+                                                                        || tbl.schema.is_empty()
+                                                                        || fk
+                                                                            .from_schema
+                                                                            .eq_ignore_ascii_case(&tbl.schema))
+                                                            })
+                                                            .collect();
+                                                        let tbl_trigs: Vec<_> = sess
+                                                            .schema
+                                                            .triggers
+                                                            .iter()
+                                                            .filter(|tr| {
+                                                                tr.table_name
+                                                                    .eq_ignore_ascii_case(&tbl.name)
+                                                            })
+                                                            .collect();
 
-                                                let matches = filter.is_empty()
-                                                    || prof.name.to_lowercase().contains(&filter)
-                                                    || tbl.name.to_lowercase().contains(&filter)
-                                                    || tbl.columns.iter().any(|c| {
-                                                        c.name.to_lowercase().contains(&filter)
-                                                    })
-                                                    || tbl_idxs.iter().any(|ix| {
-                                                        ix.name.to_lowercase().contains(&filter)
-                                                    });
-                                                if !matches {
-                                                    continue;
-                                                }
+                                                        let matches = filter.is_empty()
+                                                            || prof.name.to_lowercase().contains(&filter)
+                                                            || tbl.schema.to_lowercase().contains(&filter)
+                                                            || tbl.name.to_lowercase().contains(&filter)
+                                                            || tbl.columns.iter().any(|c| {
+                                                                c.name.to_lowercase().contains(&filter)
+                                                            })
+                                                            || tbl_idxs.iter().any(|ix| {
+                                                                ix.name.to_lowercase().contains(&filter)
+                                                            });
+                                                        if !matches {
+                                                            continue;
+                                                        }
 
-                                                let is_sel = active_table_key
-                                                    .as_ref()
-                                                    .is_some_and(|(ac, at)| {
-                                                        ac == cid
-                                                            && at.eq_ignore_ascii_case(&tbl.name)
-                                                    });
+                                                        let is_sel = active_table_key
+                                                            .as_ref()
+                                                            .is_some_and(|(ac, at)| {
+                                                                ac == cid
+                                                                    && at.eq_ignore_ascii_case(&tbl.name)
+                                                            });
 
-                                                let row_frame = egui::Frame::NONE
-                                                    .fill(if is_sel {
-                                                        p.accent_soft
+                                                        let row_frame = egui::Frame::NONE
+                                                            .fill(if is_sel {
+                                                                p.accent_soft
+                                                            } else {
+                                                                Color32::TRANSPARENT
+                                                            })
+                                                            .corner_radius(CornerRadius::same(4))
+                                                            .inner_margin(Margin::symmetric(3, 1));
+
+                                                        row_frame.show(ui, |ui| {
+                                                            let row_s = tbl
+                                                                .row_count_estimate
+                                                                .map(|n| format!("  {}", n))
+                                                                .unwrap_or_default();
+                                                            let qkey = tbl.qualified_key();
+                                                            let hdr = egui::CollapsingHeader::new(
+                                                                RichText::new(format!(
+                                                                    "{}{}",
+                                                                    tbl.name, row_s
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(if is_sel {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.text_primary
+                                                                }),
+                                                            )
+                                                            .icon(move |ui, openness, resp| {
+                                                                paint_chevron(
+                                                                    ui.painter(),
+                                                                    resp.rect,
+                                                                    openness,
+                                                                    if resp.hovered() {
+                                                                        chev_accent
+                                                                    } else {
+                                                                        chev_sub
+                                                                    },
+                                                                );
+                                                            })
+                                                            .id_salt(("trow", cid, &qkey))
+                                                            .default_open(false)
+                                                            .show(ui, |ui| {
+                                                                egui::CollapsingHeader::new(
+                                                                    RichText::new(format!(
+                                                                        "Columns ({})",
+                                                                        tbl.columns.len()
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(p.text_secondary),
+                                                                )
+                                                                .id_salt(("tc", cid, &qkey))
+                                                                .default_open(false)
+                                                                .show(ui, |ui| {
+                                                                    for col in &tbl.columns {
+                                                                        ui.horizontal(|ui| {
+                                                                            if col.is_primary_key {
+                                                                                ui.label(
+                                                                                    RichText::new("PK")
+                                                                                        .monospace()
+                                                                                        .size(9.5)
+                                                                                        .strong()
+                                                                                        .color(p.gold),
+                                                                                );
+                                                                            } else if col.is_foreign_key {
+                                                                                ui.label(
+                                                                                    RichText::new("FK")
+                                                                                        .monospace()
+                                                                                        .size(9.5)
+                                                                                        .strong()
+                                                                                        .color(p.accent),
+                                                                                );
+                                                                            }
+                                                                            ui.label(
+                                                                                RichText::new(&col.name)
+                                                                                    .size(11.0)
+                                                                                    .color(p.text_primary),
+                                                                            );
+                                                                            ui.with_layout(
+                                                                                Layout::right_to_left(
+                                                                                    Align::Center,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    ui.label(
+                                                                                        RichText::new(
+                                                                                            &col.data_type,
+                                                                                        )
+                                                                                        .monospace()
+                                                                                        .size(9.5)
+                                                                                        .color(
+                                                                                            p.text_muted,
+                                                                                        ),
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                });
+
+                                                                egui::CollapsingHeader::new(
+                                                                    RichText::new(format!(
+                                                                        "Indexes ({})",
+                                                                        tbl_idxs.len()
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(p.warning),
+                                                                )
+                                                                .id_salt(("ti", cid, &qkey))
+                                                                .default_open(false)
+                                                                .show(ui, |ui| {
+                                                                    for ix in &tbl_idxs {
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Label::new(
+                                                                                    RichText::new(format!(
+                                                                                        "{} ({})",
+                                                                                        ix.name,
+                                                                                        ix.columns
+                                                                                            .join(",")
+                                                                                    ))
+                                                                                    .monospace()
+                                                                                    .size(10.0)
+                                                                                    .color(if ix.is_primary {
+                                                                                        p.gold
+                                                                                    } else {
+                                                                                        p.text_secondary
+                                                                                    }),
+                                                                                )
+                                                                                .truncate()
+                                                                                .sense(Sense::click()),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            *open_table = Some((
+                                                                                cid.clone(),
+                                                                                tbl.schema.clone(),
+                                                                                tbl.name.clone(),
+                                                                                TableBrowserSubTab::Indexes,
+                                                                            ));
+                                                                        }
+                                                                    }
+                                                                });
+
+                                                                if !tbl_fks.is_empty() {
+                                                                    egui::CollapsingHeader::new(
+                                                                        RichText::new(format!(
+                                                                            "Foreign Keys ({})",
+                                                                            tbl_fks.len()
+                                                                        ))
+                                                                        .size(11.0)
+                                                                        .color(p.accent),
+                                                                    )
+                                                                    .id_salt(("tf", cid, &qkey))
+                                                                    .default_open(false)
+                                                                    .show(ui, |ui| {
+                                                                        for fk in &tbl_fks {
+                                                                            ui.label(
+                                                                                RichText::new(format!(
+                                                                                    "{} -> {}.{}",
+                                                                                    fk.from_column,
+                                                                                    fk.to_table,
+                                                                                    fk.to_column
+                                                                                ))
+                                                                                .monospace()
+                                                                                .size(10.0)
+                                                                                .color(p.text_muted),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                }
+
+                                                                if !tbl_trigs.is_empty() {
+                                                                    egui::CollapsingHeader::new(
+                                                                        RichText::new(format!(
+                                                                            "Triggers ({})",
+                                                                            tbl_trigs.len()
+                                                                        ))
+                                                                        .size(11.0)
+                                                                        .color(p.purple),
+                                                                    )
+                                                                    .id_salt(("ttr", cid, &qkey))
+                                                                    .default_open(false)
+                                                                    .show(ui, |ui| {
+                                                                        for tr in &tbl_trigs {
+                                                                            ui.label(
+                                                                                RichText::new(&tr.name)
+                                                                                    .monospace()
+                                                                                    .size(10.0)
+                                                                                    .color(p.purple),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                }
+                                                            });
+
+                                                            if hdr.header_response.double_clicked() {
+                                                                *open_table = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                    TableBrowserSubTab::Data,
+                                                                ));
+                                                            }
+                                                            hdr.header_response.context_menu(|ui| {
+                                                                if ui.button("Open Data").clicked() {
+                                                                    *open_table = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableBrowserSubTab::Data,
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui.button("View Columns").clicked() {
+                                                                    *open_table = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableBrowserSubTab::Columns,
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui.button("View Indexes").clicked() {
+                                                                    *open_table = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableBrowserSubTab::Indexes,
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui.button("View DDL").clicked() {
+                                                                    *open_table = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableBrowserSubTab::Ddl,
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                ui.separator();
+                                                                if ui.button("Design Table / Indexes...").clicked() {
+                                                                    *design_table_req = Some((
+                                                                        cid.clone(),
+                                                                        Some(tbl.name.clone()),
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui.button("Generate Mock Data...").clicked() {
+                                                                    *mock_data_req = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui.button("Copy / Transfer Table...").clicked() {
+                                                                    *copy_table_req = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                ui.separator();
+                                                                if ui.button("Clear Data (DELETE ALL)").clicked() {
+                                                                    *maint_req = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableMaintenanceOp::ClearData,
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui.button("Truncate Table").clicked() {
+                                                                    *maint_req = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableMaintenanceOp::Truncate,
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui.button("Reset Data & Auto-Increment").clicked() {
+                                                                    *maint_req = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableMaintenanceOp::ResetIdentity,
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui
+                                                                    .button(
+                                                                        RichText::new("Drop Table / Collection")
+                                                                            .color(p.danger),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    *maint_req = Some((
+                                                                        cid.clone(),
+                                                                        tbl.schema.clone(),
+                                                                        tbl.name.clone(),
+                                                                        TableMaintenanceOp::DropTable,
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                            });
+                                                        });
+                                                    }
+                                                };
+
+                                            if show_grouped_by_db {
+                                                for (db_key, grp_tables) in &db_groups {
+                                                    let grp_label = if db_key.is_empty() {
+                                                        format!("default ({})", grp_tables.len())
                                                     } else {
-                                                        Color32::TRANSPARENT
-                                                    })
-                                                    .corner_radius(CornerRadius::same(4))
-                                                    .inner_margin(Margin::symmetric(3, 1));
-
-                                                row_frame.show(ui, |ui| {
-                                                    let row_s = tbl
-                                                        .row_count_estimate
-                                                        .map(|n| format!("  {}", n))
-                                                        .unwrap_or_default();
-                                                    let hdr = egui::CollapsingHeader::new(
-                                                        RichText::new(format!(
-                                                            "{}{}",
-                                                            tbl.name, row_s
-                                                        ))
-                                                        .size(11.5)
-                                                        .color(if is_sel {
-                                                            p.accent
-                                                        } else {
-                                                            p.text_primary
-                                                        }),
+                                                        format!("{} ({})", db_key, grp_tables.len())
+                                                    };
+                                                    let db_matches = filter.is_empty()
+                                                        || db_key.to_lowercase().contains(&filter)
+                                                        || grp_tables.iter().any(|t| {
+                                                            t.name.to_lowercase().contains(&filter)
+                                                        });
+                                                    if !db_matches {
+                                                        continue;
+                                                    }
+                                                    egui::CollapsingHeader::new(
+                                                        RichText::new(grp_label)
+                                                            .strong()
+                                                            .size(11.5)
+                                                            .color(p.accent),
                                                     )
                                                     .icon(move |ui, openness, resp| {
                                                         paint_chevron(
@@ -2805,281 +3175,87 @@ impl DataAnvilApp {
                                                             if resp.hovered() {
                                                                 chev_accent
                                                             } else {
-                                                                chev_sub
+                                                                chev_main
                                                             },
                                                         );
                                                     })
-                                                    .id_salt(("trow", cid, tbl.qualified_key()))
-                                                    .default_open(false)
+                                                    .id_salt(("dg_dbgrp", cid, db_key))
+                                                    .default_open(db_groups.len() <= 6)
                                                     .show(ui, |ui| {
-                                                        egui::CollapsingHeader::new(
-                                                            RichText::new(format!(
-                                                                "Columns ({})",
-                                                                tbl.columns.len()
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(p.text_secondary),
-                                                        )
-                                                        .id_salt(("tc", cid, &tbl.name))
-                                                        .default_open(false)
-                                                        .show(ui, |ui| {
-                                                            for col in &tbl.columns {
-                                                                ui.horizontal(|ui| {
-                                                                    if col.is_primary_key {
-                                                                        ui.label(
-                                                                            RichText::new("PK")
-                                                                                .monospace()
-                                                                                .size(9.5)
-                                                                                .strong()
-                                                                                .color(p.gold),
-                                                                        );
-                                                                    } else if col.is_foreign_key {
-                                                                        ui.label(
-                                                                            RichText::new("FK")
-                                                                                .monospace()
-                                                                                .size(9.5)
-                                                                                .strong()
-                                                                                .color(p.accent),
-                                                                        );
-                                                                    }
-                                                                    ui.label(
-                                                                        RichText::new(&col.name)
-                                                                            .size(11.0)
-                                                                            .color(p.text_primary),
-                                                                    );
-                                                                    ui.with_layout(
-                                                                        Layout::right_to_left(
-                                                                            Align::Center,
-                                                                        ),
-                                                                        |ui| {
-                                                                            ui.label(
-                                                                                RichText::new(
-                                                                                    &col.data_type,
-                                                                                )
-                                                                                .monospace()
-                                                                                .size(9.5)
-                                                                                .color(
-                                                                                    p.text_muted,
-                                                                                ),
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                });
-                                                            }
-                                                        });
-
-                                                        egui::CollapsingHeader::new(
-                                                            RichText::new(format!(
-                                                                "Indexes ({})",
-                                                                tbl_idxs.len()
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(p.warning),
-                                                        )
-                                                        .id_salt(("ti", cid, &tbl.name))
-                                                        .default_open(false)
-                                                        .show(ui, |ui| {
-                                                            for ix in &tbl_idxs {
-                                                                if ui
-                                                                    .add(
-                                                                        egui::Label::new(
-                                                                            RichText::new(format!(
-                                                                                "{} ({})",
-                                                                                ix.name,
-                                                                                ix.columns
-                                                                                    .join(",")
-                                                                            ))
-                                                                            .monospace()
-                                                                            .size(10.0)
-                                                                            .color(if ix.is_primary {
-                                                                                p.gold
-                                                                            } else {
-                                                                                p.text_secondary
-                                                                            }),
-                                                                        )
-                                                                        .truncate()
-                                                                        .sense(Sense::click()),
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    open_table = Some((
-                                                                        cid.clone(),
-                                                                        tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                        TableBrowserSubTab::Indexes,
-                                                                    ));
-                                                                }
-                                                            }
-                                                        });
-
-                                                        if !tbl_fks.is_empty() {
-                                                            egui::CollapsingHeader::new(
-                                                                RichText::new(format!(
-                                                                    "Foreign Keys ({})",
-                                                                    tbl_fks.len()
-                                                                ))
-                                                                .size(11.0)
-                                                                .color(p.accent),
-                                                            )
-                                                            .id_salt(("tf", cid, &tbl.name))
-                                                            .default_open(false)
-                                                            .show(ui, |ui| {
-                                                                for fk in &tbl_fks {
-                                                                    ui.label(
-                                                                        RichText::new(format!(
-                                                                            "{} -> {}.{}",
-                                                                            fk.from_column,
-                                                                            fk.to_table,
-                                                                            fk.to_column
-                                                                        ))
-                                                                        .monospace()
-                                                                        .size(10.0)
-                                                                        .color(p.text_muted),
-                                                                    );
-                                                                }
-                                                            });
-                                                        }
-
-                                                        if !tbl_trigs.is_empty() {
-                                                            egui::CollapsingHeader::new(
-                                                                RichText::new(format!(
-                                                                    "Triggers ({})",
-                                                                    tbl_trigs.len()
-                                                                ))
-                                                                .size(11.0)
-                                                                .color(p.purple),
-                                                            )
-                                                            .id_salt(("ttr", cid, &tbl.name))
-                                                            .default_open(false)
-                                                            .show(ui, |ui| {
-                                                                for tr in &tbl_trigs {
-                                                                    ui.label(
-                                                                        RichText::new(&tr.name)
-                                                                            .monospace()
-                                                                            .size(10.0)
-                                                                            .color(p.purple),
-                                                                    );
-                                                                }
-                                                            });
+                                                        if grp_tables.is_empty() {
+                                                            ui.label(
+                                                                RichText::new("(empty database)")
+                                                                    .italics()
+                                                                    .size(10.5)
+                                                                    .color(p.text_muted),
+                                                            );
+                                                        } else {
+                                                            render_table_list(
+                                                                ui,
+                                                                grp_tables,
+                                                                &mut open_table,
+                                                                &mut design_table_req,
+                                                                &mut mock_data_req,
+                                                                &mut copy_table_req,
+                                                                &mut maint_req,
+                                                            );
                                                         }
                                                     });
-
-                                                    if hdr.header_response.double_clicked() {
-                                                        open_table = Some((
-                                                            cid.clone(),
-                                                            tbl.schema.clone(),
-                                                            tbl.name.clone(),
-                                                            TableBrowserSubTab::Data,
-                                                        ));
-                                                    }
-                                                    hdr.header_response.context_menu(|ui| {
-                                                        if ui.button("Open Data").clicked() {
-                                                            open_table = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                                TableBrowserSubTab::Data,
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        if ui.button("View Columns").clicked() {
-                                                            open_table = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                                TableBrowserSubTab::Columns,
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        if ui.button("View Indexes").clicked() {
-                                                            open_table = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                                TableBrowserSubTab::Indexes,
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        if ui.button("View DDL").clicked() {
-                                                            open_table = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                                TableBrowserSubTab::Ddl,
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        ui.separator();
-                                                        if ui.button("Design Table / Indexes...").clicked() {
-                                                            design_table_req = Some((
-                                                                cid.clone(),
-                                                                Some(tbl.name.clone()),
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        if ui.button("Generate Mock Data...").clicked() {
-                                                            mock_data_req = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        if ui.button("Copy / Transfer Table...").clicked() {
-                                                            copy_table_req = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        ui.separator();
-                                                        if ui.button("Clear Data (DELETE ALL)").clicked() {
-                                                            maint_req = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                                TableMaintenanceOp::ClearData,
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        if ui.button("Truncate Table").clicked() {
-                                                            maint_req = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                                TableMaintenanceOp::Truncate,
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        if ui.button("Reset Data & Auto-Increment").clicked() {
-                                                            maint_req = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                                TableMaintenanceOp::ResetIdentity,
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                        if ui
-                                                            .button(
-                                                                RichText::new("Drop Table / Collection")
-                                                                    .color(p.danger),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            maint_req = Some((
-                                                                cid.clone(),
-                                                                tbl.schema.clone(),
-                                                                tbl.name.clone(),
-                                                                TableMaintenanceOp::DropTable,
-                                                            ));
-                                                            ui.close_menu();
-                                                        }
-                                                    });
-                                                });
+                                                }
+                                            } else {
+                                                render_table_list(
+                                                    ui,
+                                                    &tables_only,
+                                                    &mut open_table,
+                                                    &mut design_table_req,
+                                                    &mut mock_data_req,
+                                                    &mut copy_table_req,
+                                                    &mut maint_req,
+                                                );
                                             }
                                         });
+
+                                        // Show other discovered databases on the server when not already grouped
+                                        if !show_grouped_by_db && sess.schema.databases.len() > 1 {
+                                            egui::CollapsingHeader::new(
+                                                RichText::new(format!(
+                                                    "Server Databases ({})",
+                                                    sess.schema.databases.len()
+                                                ))
+                                                .strong()
+                                                .size(11.5)
+                                                .color(p.text_secondary),
+                                            )
+                                            .icon(move |ui, openness, resp| {
+                                                paint_chevron(
+                                                    ui.painter(),
+                                                    resp.rect,
+                                                    openness,
+                                                    if resp.hovered() { chev_accent } else { chev_sub },
+                                                );
+                                            })
+                                            .id_salt(("dg_srvdbs", cid))
+                                            .default_open(false)
+                                            .show(ui, |ui| {
+                                                for db_name in &sess.schema.databases {
+                                                    let is_cur = db_name
+                                                        .eq_ignore_ascii_case(&sess.schema.database_name);
+                                                    ui.label(
+                                                        RichText::new(if is_cur {
+                                                            format!("● {}", db_name)
+                                                        } else {
+                                                            format!("  {}", db_name)
+                                                        })
+                                                        .size(11.0)
+                                                        .color(if is_cur {
+                                                            p.accent
+                                                        } else {
+                                                            p.text_secondary
+                                                        }),
+                                                    );
+                                                }
+                                            });
+                                        }
 
                                         // Views
                                         if !views_only.is_empty() {

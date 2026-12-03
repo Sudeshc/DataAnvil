@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+use crate::db::auth::build_tls_connector;
 use crate::models::{
-    CellValue, ColumnMeta, ConnectionProfile, IndexMeta, QueryResult, SchemaGraph, SslMode,
-    TableMeta,
+    AuthMode, CellValue, ColumnMeta, ConnectionProfile, IndexMeta, QueryResult, SchemaGraph,
+    SslMode, TableMeta,
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -15,10 +16,11 @@ pub struct ClickHouseClient {
     host: String,
     port: u16,
     database: String,
+    explicit_database: bool,
     username: String,
     password: String,
+    profile: ConnectionProfile,
     use_tls: bool,
-    trust_server_cert: bool,
 }
 
 impl ClickHouseClient {
@@ -29,22 +31,40 @@ impl ClickHouseClient {
     ) -> Result<Self, String> {
         let host = host_override.unwrap_or(&profile.host).trim().to_string();
         let port = port_override.unwrap_or(profile.port);
+        let explicit_database = !profile.database.trim().is_empty()
+            && !profile.database.trim().eq_ignore_ascii_case("default");
         let database = if profile.database.trim().is_empty() {
             "default".to_string()
         } else {
             profile.database.trim().to_string()
         };
         let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
-            || port == 8443;
+            || port == 8443
+            || profile.auth.mode == AuthMode::ClientCertMtls
+            || !profile.auth.ca_cert_path.trim().is_empty();
+
+        let (username, password) = match profile.auth.mode {
+            AuthMode::None => (String::new(), String::new()),
+            AuthMode::ApiKey | AuthMode::BearerToken => {
+                let tok = if !profile.auth.api_key_or_token.trim().is_empty() {
+                    profile.auth.api_key_or_token.trim().to_string()
+                } else {
+                    profile.password.clone()
+                };
+                (profile.username.clone(), tok)
+            }
+            _ => (profile.username.clone(), profile.password.clone()),
+        };
 
         let client = Self {
             host,
             port,
             database,
-            username: profile.username.clone(),
-            password: profile.password.clone(),
+            explicit_database,
+            username,
+            password,
+            profile: profile.clone(),
             use_tls,
-            trust_server_cert: profile.trust_server_cert,
         };
 
         // Verify connectivity & credentials
@@ -76,13 +96,7 @@ impl ClickHouseClient {
         req.push_str(query);
 
         let raw_response = if self.use_tls {
-            let mut builder = native_tls::TlsConnector::builder();
-            if self.trust_server_cert {
-                builder.danger_accept_invalid_certs(true);
-            }
-            let connector = builder
-                .build()
-                .map_err(|e| format!("ClickHouse TLS init error: {}", e))?;
+            let connector = build_tls_connector(&self.profile)?;
             let std_tcp = tcp
                 .into_std()
                 .map_err(|e| format!("TCP conversion error: {}", e))?;
@@ -124,39 +138,59 @@ impl ClickHouseClient {
             .trim()
             .to_string();
 
-        let db_esc = self.database.replace('\'', "''");
+        let databases: Vec<String> = self
+            .raw_http_query("SHOW DATABASES FORMAT JSONCompact")
+            .await
+            .ok()
+            .and_then(|j| parse_json_compact(&j, "SHOW DATABASES", 0, None, None).ok())
+            .map(|r| {
+                r.rows
+                    .into_iter()
+                    .filter_map(|row| row.first().map(|c| c.display_text()))
+                    .filter(|d| !matches!(d.as_str(), "system" | "INFORMATION_SCHEMA" | "information_schema"))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let db_where = if self.explicit_database {
+            format!("database = '{}'", self.database.replace('\'', "''"))
+        } else {
+            "database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')".to_string()
+        };
+
         let tbl_sql = format!(
             "SELECT database, name, engine, total_rows, create_table_query \
              FROM system.tables \
-             WHERE database = '{}' \
-             ORDER BY name FORMAT JSONCompact",
-            db_esc
+             WHERE {} \
+             ORDER BY database, name FORMAT JSONCompact",
+            db_where
         );
         let tbl_json = self.raw_http_query(&tbl_sql).await?;
         let tbl_res = parse_json_compact(&tbl_json, &tbl_sql, 0, None, None)?;
 
         let col_sql = format!(
-            "SELECT table, name, type, is_in_primary_key, default_expression \
+            "SELECT database, table, name, type, is_in_primary_key, default_expression \
              FROM system.columns \
-             WHERE database = '{}' \
-             ORDER BY table, position FORMAT JSONCompact",
-            db_esc
+             WHERE {} \
+             ORDER BY database, table, position FORMAT JSONCompact",
+            db_where
         );
         let col_json = self.raw_http_query(&col_sql).await.unwrap_or_default();
         let col_res = parse_json_compact(&col_json, &col_sql, 0, None, None).ok();
 
-        let mut cols_by_table: std::collections::HashMap<String, Vec<ColumnMeta>> =
+        let mut cols_by_table: std::collections::HashMap<(String, String), Vec<ColumnMeta>> =
             std::collections::HashMap::new();
         if let Some(cr) = col_res {
             for r in cr.rows {
-                if r.len() >= 5 {
-                    let tname = r[0].display_text();
-                    let dtype = r[2].display_text();
+                if r.len() >= 6 {
+                    let db_n = r[0].display_text();
+                    let tname = r[1].display_text();
+                    let dtype = r[3].display_text();
                     let is_nullable = dtype.starts_with("Nullable(");
-                    let is_pk = r[3].display_text() == "1" || r[3].display_text() == "true";
-                    let def = r[4].display_text();
-                    cols_by_table.entry(tname).or_default().push(ColumnMeta {
-                        name: r[1].display_text(),
+                    let is_pk = r[4].display_text() == "1" || r[4].display_text() == "true";
+                    let def = r[5].display_text();
+                    cols_by_table.entry((db_n, tname)).or_default().push(ColumnMeta {
+                        name: r[2].display_text(),
                         data_type: dtype,
                         nullable: is_nullable,
                         is_primary_key: is_pk,
@@ -176,7 +210,9 @@ impl ClickHouseClient {
                 let is_view = engine.contains("View");
                 let row_est = r[3].as_f64().map(|n| n as i64);
                 let ddl = r[4].display_text();
-                let columns = cols_by_table.remove(&name).unwrap_or_default();
+                let columns = cols_by_table
+                    .remove(&(schema.clone(), name.clone()))
+                    .unwrap_or_default();
                 tables.push(TableMeta {
                     schema,
                     name,
@@ -191,25 +227,30 @@ impl ClickHouseClient {
         // Data skipping indexes
         let mut indexes = Vec::new();
         let idx_sql = format!(
-            "SELECT table, name, type, expr \
+            "SELECT database, table, name, type, expr \
              FROM system.data_skipping_indices \
-             WHERE database = '{}' \
-             ORDER BY table, name FORMAT JSONCompact",
-            db_esc
+             WHERE {} \
+             ORDER BY database, table, name FORMAT JSONCompact",
+            db_where
         );
         if let Ok(idx_json) = self.raw_http_query(&idx_sql).await {
             if let Ok(idx_res) = parse_json_compact(&idx_json, &idx_sql, 0, None, None) {
                 for r in idx_res.rows {
-                    if r.len() >= 4 {
+                    if r.len() >= 5 {
                         indexes.push(IndexMeta {
-                            name: r[1].display_text(),
-                            table_schema: self.database.clone(),
-                            table_name: r[0].display_text(),
-                            columns: vec![r[3].display_text()],
+                            name: r[2].display_text(),
+                            table_schema: r[0].display_text(),
+                            table_name: r[1].display_text(),
+                            columns: vec![r[4].display_text()],
                             is_primary: false,
                             is_unique: false,
-                            method: r[2].display_text(),
-                            definition: format!("INDEX {} {} TYPE {}", r[1].display_text(), r[3].display_text(), r[2].display_text()),
+                            method: r[3].display_text(),
+                            definition: format!(
+                                "INDEX {} {} TYPE {}",
+                                r[2].display_text(),
+                                r[4].display_text(),
+                                r[3].display_text()
+                            ),
                         });
                     }
                 }
@@ -219,6 +260,7 @@ impl ClickHouseClient {
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: format!("ClickHouse {}", ver),
+            databases,
             tables,
             foreign_keys: Vec::new(),
             indexes,

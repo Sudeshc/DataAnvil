@@ -236,6 +236,7 @@ impl RedisClient {
         Ok(SchemaGraph {
             database_name: format!("db{}", self.db_index),
             server_version: version,
+            databases: vec![format!("db{}", self.db_index)],
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),

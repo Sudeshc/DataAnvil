@@ -48,10 +48,12 @@ impl MongoStream {
     }
 }
 
-/// Native pure-Rust MongoDB & AWS DocumentDB client (`OP_MSG` + BSON + SCRAM-SHA-256 + TLS).
+/// Native pure-Rust MongoDB & AWS DocumentDB client (`OP_MSG` + BSON + SCRAM-SHA-256/SHA-1 + TLS).
 pub struct MongoClient {
     stream: MongoStream,
     database: String,
+    explicit_database: Option<String>,
+    is_documentdb: bool,
     req_id: i32,
 }
 
@@ -99,20 +101,31 @@ impl MongoClient {
             MongoStream::Plain(tcp)
         };
 
-        let database = if profile.database.trim().is_empty() {
-            "admin".to_string()
+        let trimmed_db = profile.database.trim();
+        let explicit_database = if trimmed_db.is_empty() || trimmed_db.eq_ignore_ascii_case("admin") {
+            None
         } else {
-            profile.database.trim().to_string()
+            Some(trimmed_db.to_string())
         };
+        let database = explicit_database
+            .clone()
+            .unwrap_or_else(|| "admin".to_string());
 
         let mut client = Self {
             stream,
             database: database.clone(),
+            explicit_database,
+            is_documentdb: profile.engine == crate::models::EngineKind::DocumentDb,
             req_id: 1,
         };
 
-        // Handshake (`hello`)
-        let _ = client.run_command("admin", serde_json::json!({ "hello": 1 }))?;
+        // Handshake (`hello` for MongoDB 5+/DocumentDB 5+, fallback to `isMaster` for DocumentDB 3.6/4.0)
+        if client
+            .run_command("admin", serde_json::json!({ "hello": 1 }))
+            .is_err()
+        {
+            let _ = client.run_command("admin", serde_json::json!({ "isMaster": 1 }))?;
+        }
 
         let primary_auth_db = if !profile.auth.auth_source.trim().is_empty() {
             profile.auth.auth_source.trim().to_string()
@@ -444,27 +457,71 @@ impl MongoClient {
         Ok(())
     }
 
-    pub fn introspect(&mut self) -> Result<SchemaGraph, String> {
-        let db = self.database.clone();
-        let ver = self
-            .run_command("admin", serde_json::json!({ "buildInfo": 1 }))
-            .ok()
-            .and_then(|d| {
-                d.get("version")
-                    .and_then(|v| v.as_str())
-                    .map(|s| format!("MongoDB {}", s))
+    pub fn list_databases(&mut self) -> Result<Vec<String>, String> {
+        let reply = self
+            .run_command("admin", serde_json::json!({ "listDatabases": 1, "nameOnly": true }))
+            .or_else(|_| self.run_command("admin", serde_json::json!({ "listDatabases": 1 })))?;
+        let mut names: Vec<String> = reply
+            .get("databases")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|d| d.get("name").and_then(|v| v.as_str()).map(String::from))
+                    .collect()
             })
-            .unwrap_or_else(|| "MongoDB / DocumentDB".into());
+            .unwrap_or_default();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
 
-        let list_res = self.run_command(&db, serde_json::json!({ "listCollections": 1 }))?;
-        let batches = list_res
+    fn list_collections_all(&mut self, db: &str) -> Result<Vec<Value>, String> {
+        let list_res = self.run_command(db, serde_json::json!({ "listCollections": 1 }))?;
+        let mut items = list_res
             .pointer("/cursor/firstBatch")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
 
-        let mut tables = Vec::new();
-        let mut indexes = Vec::new();
+        let mut cursor_id = list_res
+            .pointer("/cursor/id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let ns_coll = list_res
+            .pointer("/cursor/ns")
+            .and_then(|v| v.as_str())
+            .and_then(|ns| ns.split_once('.').map(|(_, c)| c.to_string()))
+            .unwrap_or_else(|| "$cmd.listCollections".to_string());
+
+        for _ in 0..20 {
+            if cursor_id == 0 {
+                break;
+            }
+            let Ok(more) = self.run_command(
+                db,
+                serde_json::json!({ "getMore": cursor_id, "collection": ns_coll }),
+            ) else {
+                break;
+            };
+            if let Some(batch) = more.pointer("/cursor/nextBatch").and_then(|v| v.as_array()) {
+                items.extend(batch.iter().cloned());
+            }
+            cursor_id = more
+                .pointer("/cursor/id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+        }
+        Ok(items)
+    }
+
+    fn introspect_single_db(
+        &mut self,
+        db: &str,
+        tables: &mut Vec<TableMeta>,
+        indexes: &mut Vec<IndexMeta>,
+    ) -> Result<usize, String> {
+        let batches = self.list_collections_all(db)?;
+        let mut added = 0usize;
 
         for item in batches {
             let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
@@ -477,14 +534,14 @@ impl MongoClient {
 
             // Count documents
             let count = self
-                .run_command(&db, serde_json::json!({ "count": name }))
+                .run_command(db, serde_json::json!({ "count": name }))
                 .ok()
                 .and_then(|c| c.get("n").and_then(|v| v.as_i64()));
 
             // Sample up to 15 documents to infer field schema!
             let mut inferred_cols: BTreeMap<String, String> = BTreeMap::new();
             if let Ok(sample) = self.run_command(
-                &db,
+                db,
                 serde_json::json!({ "find": name, "limit": 15 }),
             ) {
                 if let Some(docs) = sample.pointer("/cursor/firstBatch").and_then(|v| v.as_array())
@@ -523,10 +580,10 @@ impl MongoClient {
                 });
             }
 
-            // Real MongoDB indexes (`listIndexes`)
+            // Real MongoDB / DocumentDB indexes (`listIndexes`)
             if !is_view {
                 if let Ok(idx_res) =
-                    self.run_command(&db, serde_json::json!({ "listIndexes": name }))
+                    self.run_command(db, serde_json::json!({ "listIndexes": name }))
                 {
                     if let Some(arr) = idx_res
                         .pointer("/cursor/firstBatch")
@@ -550,7 +607,7 @@ impl MongoClient {
                                     .unwrap_or(false);
                             indexes.push(IndexMeta {
                                 name: ix_name,
-                                table_schema: db.clone(),
+                                table_schema: db.to_string(),
                                 table_name: name.to_string(),
                                 columns: ix_cols,
                                 is_primary,
@@ -567,25 +624,112 @@ impl MongoClient {
             }
 
             tables.push(TableMeta {
-                schema: db.clone(),
+                schema: db.to_string(),
                 name: name.to_string(),
                 is_view,
                 row_count_estimate: count,
                 columns,
                 ddl: Some(format!(
-                    "// MongoDB Collection `{}.{}` ({} docs)\n// Run SQL: SELECT * FROM {} LIMIT 50;\n// Or native: db.{}.find({{}})",
+                    "// Collection `{}.{}` ({} docs)\n// Run SQL: SELECT * FROM \"{}\".\"{}\" LIMIT 50;\n// Or native: db.{}.find({{}})",
                     db,
                     name,
                     count.unwrap_or(0),
+                    db,
                     name,
                     name
                 )),
             });
+            added += 1;
+        }
+        Ok(added)
+    }
+
+    pub fn introspect(&mut self) -> Result<SchemaGraph, String> {
+        let ver_prefix = if self.is_documentdb {
+            "AWS DocumentDB"
+        } else {
+            "MongoDB"
+        };
+        let ver = self
+            .run_command("admin", serde_json::json!({ "buildInfo": 1 }))
+            .ok()
+            .and_then(|d| {
+                d.get("version")
+                    .and_then(|v| v.as_str())
+                    .map(|s| format!("{} {}", ver_prefix, s))
+            })
+            .unwrap_or_else(|| ver_prefix.into());
+
+        // Discover all databases on the MongoDB / AWS DocumentDB cluster!
+        let discovered_all = self.list_databases().unwrap_or_default();
+        let non_system: Vec<String> = discovered_all
+            .iter()
+            .filter(|d| !matches!(d.as_str(), "admin" | "local" | "config"))
+            .cloned()
+            .collect();
+        let effective_discovered = if !non_system.is_empty() {
+            non_system
+        } else {
+            discovered_all.clone()
+        };
+
+        let mut tables = Vec::new();
+        let mut indexes = Vec::new();
+        let mut databases: Vec<String> = Vec::new();
+
+        if let Some(explicit_db) = self.explicit_database.clone() {
+            databases.push(explicit_db.clone());
+            let count = self
+                .introspect_single_db(&explicit_db, &mut tables, &mut indexes)
+                .unwrap_or(0);
+            // If the explicit DB was empty or didn't exist, also discover all cluster databases
+            // so users never see an empty tree when connecting to DocumentDB / MongoDB!
+            if count == 0 {
+                for other_db in effective_discovered.iter().take(32) {
+                    if !databases.iter().any(|d| d == other_db) {
+                        databases.push(other_db.clone());
+                        let _ = self.introspect_single_db(other_db, &mut tables, &mut indexes);
+                    }
+                }
+            } else {
+                for other_db in &effective_discovered {
+                    if !databases.iter().any(|d| d == other_db) {
+                        databases.push(other_db.clone());
+                    }
+                }
+            }
+        } else {
+            // No specific database set: introspect every non-system database on the server!
+            let targets = if !effective_discovered.is_empty() {
+                effective_discovered.clone()
+            } else {
+                vec![self.database.clone()]
+            };
+            for db_name in targets.iter().take(32) {
+                databases.push(db_name.clone());
+                let _ = self.introspect_single_db(db_name, &mut tables, &mut indexes);
+            }
+            if self.database == "admin" {
+                if let Some(first_user_db) = effective_discovered.first() {
+                    self.database = first_user_db.clone();
+                }
+            }
         }
 
+        let db_label = if let Some(ref exp) = self.explicit_database {
+            exp.clone()
+        } else if databases.len() == 1 {
+            databases[0].clone()
+        } else if !databases.is_empty() {
+            format!("{} databases", databases.len())
+        } else {
+            self.database.clone()
+        };
+
         Ok(SchemaGraph {
-            database_name: db,
+            database_name: db_label,
             server_version: ver,
+            databases,
             tables,
             foreign_keys: Vec::new(),
             indexes,
@@ -613,14 +757,65 @@ impl MongoClient {
             return Err("Query is empty.".into());
         }
 
+        let upper = trimmed.to_uppercase();
+
+        // 0. Shell helper commands: SHOW DATABASES / SHOW DBS / SHOW COLLECTIONS / USE <db>
+        if upper == "SHOW DATABASES" || upper == "SHOW DBS" {
+            let reply = self
+                .run_command("admin", serde_json::json!({ "listDatabases": 1 }))?;
+            let docs = reply
+                .get("databases")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            return Ok(documents_to_query_result(
+                &docs,
+                &[],
+                started.elapsed().as_millis() as u64,
+                raw_input.to_string(),
+                Some("admin".into()),
+                None,
+                Some("listDatabases".into()),
+            ));
+        }
+        if upper == "SHOW COLLECTIONS" || upper == "SHOW TABLES" {
+            let docs = self.list_collections_all(&db)?;
+            return Ok(documents_to_query_result(
+                &docs,
+                &[],
+                started.elapsed().as_millis() as u64,
+                raw_input.to_string(),
+                Some(db),
+                None,
+                Some("listCollections".into()),
+            ));
+        }
+        if upper.starts_with("USE ") {
+            let new_db = trimmed[4..].trim().trim_matches('"').trim_matches('`').to_string();
+            if !new_db.is_empty() {
+                self.database = new_db.clone();
+                let docs = vec![serde_json::json!({ "switched_to_db": new_db })];
+                return Ok(documents_to_query_result(
+                    &docs,
+                    &[],
+                    started.elapsed().as_millis() as u64,
+                    raw_input.to_string(),
+                    Some(self.database.clone()),
+                    None,
+                    Some(format!("Switched active database to `{}`", self.database)),
+                ));
+            }
+        }
+
         // 1. SQL-Based Querying on MongoDB / DocumentDB!
-        if trimmed.to_uppercase().starts_with("SELECT ") {
+        if upper.starts_with("SELECT ") {
             let sel = parse_sql_select(&trimmed)?;
+            let target_db = sel.schema.clone().unwrap_or_else(|| db.clone());
             let filter = to_mongo_filter(&sel.filters);
 
             if sel.is_count {
                 let res = self.run_command(
-                    &db,
+                    &target_db,
                     serde_json::json!({
                         "count": sel.collection,
                         "query": filter
@@ -633,7 +828,7 @@ impl MongoClient {
                     &[],
                     started.elapsed().as_millis() as u64,
                     raw_input.to_string(),
-                    Some(db),
+                    Some(target_db),
                     Some(sel.collection),
                     Some(format!("Mongo filter: {}", filter)),
                 ));
@@ -664,7 +859,7 @@ impl MongoClient {
                 cmd.insert("skip".into(), Value::Number((skip as i64).into()));
             }
 
-            let reply = self.run_command(&db, Value::Object(cmd))?;
+            let reply = self.run_command(&target_db, Value::Object(cmd))?;
             let docs = reply
                 .pointer("/cursor/firstBatch")
                 .and_then(|v| v.as_array())
@@ -676,7 +871,7 @@ impl MongoClient {
                 &sel.projection,
                 started.elapsed().as_millis() as u64,
                 raw_input.to_string(),
-                Some(db),
+                Some(target_db),
                 Some(sel.collection),
                 Some(format!("SQL -> Mongo filter: {}", filter)),
             ));
@@ -859,12 +1054,14 @@ fn encode_bson_command_with_db(val: &Value, db: &str) -> Result<Vec<u8>, String>
         "hello",
         "isMaster",
         "ping",
+        "authenticate",
         "saslStart",
         "saslContinue",
         "buildInfo",
         "listDatabases",
         "listCollections",
         "listIndexes",
+        "getMore",
         "find",
         "aggregate",
         "count",
@@ -874,8 +1071,17 @@ fn encode_bson_command_with_db(val: &Value, db: &str) -> Result<Vec<u8>, String>
         "explain",
         "collStats",
         "dbStats",
+        "currentOp",
+        "killOp",
         "create",
         "drop",
+        "createIndexes",
+        "dropIndexes",
+        "usersInfo",
+        "createUser",
+        "updateUser",
+        "grantRolesToUser",
+        "dropUser",
     ];
 
     let primary_key = CMD_VERBS
@@ -1274,5 +1480,11 @@ mod tests {
         assert_eq!(coll, "orders");
         assert_eq!(method, "find");
         assert!(args.contains("delivered"));
+
+        // Verify command verb ordering: `getMore` must precede `collection` in BSON wire format
+        let gm = serde_json::json!({ "collection": "orders", "getMore": 42 });
+        let gm_bytes = encode_bson_command_with_db(&gm, "mydb").expect("encode getMore");
+        // First key starts at byte 5 (after 4-byte doc len + 1-byte type tag)
+        assert!(gm_bytes[5..].starts_with(b"getMore\0"));
     }
 }

@@ -622,7 +622,7 @@ impl ConnectionProfile {
                 EngineKind::Oracle => "FREEPDB1".to_string(),
                 EngineKind::Trino => "memory/default".to_string(),
                 EngineKind::Neo4j => "neo4j".to_string(),
-                EngineKind::MongoDb | EngineKind::DocumentDb => "dataanvil_demo".to_string(),
+                EngineKind::MongoDb | EngineKind::DocumentDb => String::new(),
                 EngineKind::Redis => "0".to_string(),
                 EngineKind::DynamoDb => "us-east-1".to_string(),
                 _ => String::new(),
@@ -883,6 +883,7 @@ impl TableMeta {
 pub struct SchemaGraph {
     pub database_name: String,
     pub server_version: String,
+    pub databases: Vec<String>,
     pub tables: Vec<TableMeta>,
     pub foreign_keys: Vec<ForeignKeyMeta>,
     pub indexes: Vec<IndexMeta>,

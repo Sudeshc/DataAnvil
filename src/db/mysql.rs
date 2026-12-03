@@ -271,9 +271,17 @@ pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, S
         })
         .collect();
 
+    let databases: Vec<String> = conn
+        .query::<String, _>("SHOW DATABASES")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| !matches!(d.as_str(), "information_schema" | "mysql" | "performance_schema" | "sys"))
+        .collect();
+
     Ok(SchemaGraph {
         database_name: db_name.to_string(),
         server_version: format!("MySQL {}", version),
+        databases,
         tables: table_map.into_values().collect(),
         foreign_keys,
         indexes,

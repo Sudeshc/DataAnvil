@@ -289,8 +289,19 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
         .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect();
 
-    // Tables & Views
-    let tbl_rows = client
+    // Discover available databases on the server (best-effort; some wire-compat engines like QuestDB omit pg_database)
+    let databases: Vec<String> = client
+        .query(
+            "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname",
+            &[],
+        )
+        .await
+        .ok()
+        .map(|rows| rows.into_iter().filter_map(|r| r.try_get::<_, String>(0).ok()).collect())
+        .unwrap_or_default();
+
+    // Tables & Views (with QuestDB `tables()` fallback if information_schema.tables is unsupported)
+    let tbl_rows_res = client
         .query(
             "SELECT table_schema, table_name, table_type
              FROM information_schema.tables
@@ -298,25 +309,76 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
              ORDER BY table_schema, table_name",
             &[],
         )
-        .await
-        .map_err(|e| format!("PostgreSQL table introspection error: {}", e))?;
+        .await;
 
     let mut table_map: BTreeMap<(String, String), TableMeta> = BTreeMap::new();
-    for r in tbl_rows {
-        let schema: String = r.get(0);
-        let name: String = r.get(1);
-        let ttype: String = r.get(2);
-        table_map.insert(
-            (schema.clone(), name.clone()),
-            TableMeta {
-                schema,
-                name,
-                is_view: ttype.to_uppercase().contains("VIEW"),
-                row_count_estimate: None,
-                columns: Vec::new(),
-                ddl: None,
-            },
-        );
+    match tbl_rows_res {
+        Ok(tbl_rows) => {
+            for r in tbl_rows {
+                let schema: String = r.get(0);
+                let name: String = r.get(1);
+                let ttype: String = r.get(2);
+                table_map.insert(
+                    (schema.clone(), name.clone()),
+                    TableMeta {
+                        schema,
+                        name,
+                        is_view: ttype.to_uppercase().contains("VIEW"),
+                        row_count_estimate: None,
+                        columns: Vec::new(),
+                        ddl: None,
+                    },
+                );
+            }
+        }
+        Err(info_err) => {
+            // Fallback for QuestDB or restricted Postgres-wire engines
+            if let Ok(qdb_rows) = client.query("SELECT table_name FROM tables()", &[]).await {
+                for r in qdb_rows {
+                    if let Ok(name) = r.try_get::<_, String>(0) {
+                        let mut cols = Vec::new();
+                        if let Ok(crows) = client
+                            .query(
+                                &format!(
+                                    "SELECT column, type FROM table_columns('{}')",
+                                    name.replace('\'', "''")
+                                ),
+                                &[],
+                            )
+                            .await
+                        {
+                            for cr in crows {
+                                if let (Ok(cn), Ok(ct)) =
+                                    (cr.try_get::<_, String>(0), cr.try_get::<_, String>(1))
+                                {
+                                    cols.push(ColumnMeta {
+                                        name: cn,
+                                        data_type: ct,
+                                        nullable: true,
+                                        is_primary_key: false,
+                                        is_foreign_key: false,
+                                        default_value: None,
+                                    });
+                                }
+                            }
+                        }
+                        table_map.insert(
+                            ("public".into(), name.clone()),
+                            TableMeta {
+                                schema: "public".into(),
+                                name,
+                                is_view: false,
+                                row_count_estimate: None,
+                                columns: cols,
+                                ddl: None,
+                            },
+                        );
+                    }
+                }
+            } else {
+                return Err(format!("PostgreSQL table introspection error: {}", info_err));
+            }
+        }
     }
 
     // Columns
@@ -423,6 +485,7 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
     Ok(SchemaGraph {
         database_name: db_name.to_string(),
         server_version: version,
+        databases,
         tables: table_map.into_values().collect(),
         foreign_keys,
         indexes,
