@@ -554,6 +554,10 @@ fn compute_column_profiles(result: &QueryResult) -> Vec<ColumnProfileStats> {
         let mut freq: BTreeMap<String, usize> = BTreeMap::new();
         let mut num_count = 0usize;
         let mut bool_count = 0usize;
+        let mut obj_count = 0usize;
+        let mut arr_count = 0usize;
+        let mut oid_count = 0usize;
+        let mut date_count = 0usize;
         let mut num_min = f64::INFINITY;
         let mut num_max = f64::NEG_INFINITY;
         let mut num_sum = 0.0_f64;
@@ -566,9 +570,23 @@ fn compute_column_profiles(result: &QueryResult) -> Vec<ColumnProfileStats> {
                 Some(cell) if cell.is_null() => nulls += 1,
                 Some(cell) => {
                     let txt = cell.display_text();
+                    let trimmed = txt.trim();
                     let clen = txt.chars().count();
                     min_len = min_len.min(clen);
                     max_len = max_len.max(clen);
+                    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                        obj_count += 1;
+                    } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                        arr_count += 1;
+                    } else if trimmed.len() == 24 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                        oid_count += 1;
+                    } else if trimmed.len() >= 19
+                        && trimmed.as_bytes().get(4) == Some(&b'-')
+                        && trimmed.as_bytes().get(7) == Some(&b'-')
+                        && matches!(trimmed.as_bytes().get(10), Some(&b'T') | Some(&b' '))
+                    {
+                        date_count += 1;
+                    }
                     *freq.entry(txt).or_insert(0) += 1;
                     if matches!(cell, crate::models::CellValue::Bool(_)) {
                         bool_count += 1;
@@ -594,13 +612,22 @@ fn compute_column_profiles(result: &QueryResult) -> Vec<ColumnProfileStats> {
         top_vals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top_vals.truncate(12);
 
-        let is_numeric = num_count > 0 && num_count * 2 >= non_null.max(1);
+        let half = non_null.max(1);
+        let is_numeric = num_count > 0 && num_count * 2 >= half;
         let kind_label = if non_null == 0 {
             "Empty"
-        } else if bool_count * 2 >= non_null.max(1) {
+        } else if bool_count * 2 >= half {
             "Bool"
         } else if is_numeric {
             "Numeric"
+        } else if obj_count * 2 >= half {
+            "Object"
+        } else if arr_count * 2 >= half {
+            "Array"
+        } else if oid_count * 2 >= half {
+            "ObjectId"
+        } else if date_count * 2 >= half {
+            "Date"
         } else {
             "Text"
         };
@@ -917,58 +944,66 @@ pub fn render_column_profiler(ui: &mut Ui, result: &QueryResult, p: &StudioPalet
         };
 
         ui.horizontal_top(|ui| {
-            // Left: Full-Height Sortable Profiling Grid with Solid Horizontal & Vertical Scrollbars
+            // Left: Full-Height Sortable Profiling Grid (vertical layout inside card so TableBuilder headers & rows align cleanly!)
             card_frame(p).inner_margin(Margin::same(6)).show(ui, |ui| {
                 let inner_w = (grid_card_w - 16.0).max(240.0);
                 let inner_h = (total_h - 16.0).max(120.0);
-                ui.set_min_size(Vec2::new(inner_w, inner_h));
-                ui.set_max_width(inner_w);
-
-                let table_h = (inner_h - 18.0).max(80.0);
-                let min_grid_w = 880.0_f32.max(inner_w);
-
-                ScrollArea::horizontal()
-                    .id_salt("profiler_grid_hscroll")
-                    .auto_shrink([false, false])
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                    .show(ui, |ui| {
-                        ui.set_min_width(min_grid_w);
-                        TableBuilder::new(ui)
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, inner_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        let table_h = (inner_h - 4.0).max(80.0);
+                        let compact = inner_w < 780.0;
+                        let mut builder = TableBuilder::new(ui)
                             .id_salt("profiler_summary_table")
                             .striped(true)
                             .resizable(true)
                             .vscroll(true)
                             .auto_shrink([false, false])
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                            )
                             .cell_layout(Layout::left_to_right(Align::Center))
                             .min_scrolled_height(table_h)
                             .max_scroll_height(table_h)
-                            .column(Column::exact(34.0)) // #
-                            .column(Column::initial(165.0).at_least(110.0)) // Column
-                            .column(Column::initial(74.0).at_least(64.0)) // Type
-                            .column(Column::initial(130.0).at_least(110.0)) // Filled %
-                            .column(Column::initial(64.0).at_least(54.0)) // Nulls
-                            .column(Column::initial(105.0).at_least(80.0)) // Distinct
-                            .column(Column::initial(82.0).at_least(65.0)) // Min
-                            .column(Column::initial(82.0).at_least(65.0)) // Avg
-                            .column(Column::initial(82.0).at_least(65.0)) // Max
-                            .column(Column::remainder().at_least(150.0)) // Top Value
-                            .header(28.0, |mut h| {
-                                let headers = [
-                                    (0usize, "#"),
-                                    (1, "Column"),
-                                    (2, "Type"),
-                                    (3, "Completeness"),
-                                    (4, "Nulls"),
-                                    (5, "Distinct"),
-                                    (6, "Min"),
-                                    (7, "Avg"),
-                                    (8, "Max"),
-                                    (9, "Top Value"),
-                                ];
-                                for (idx, title) in headers {
+                            .column(Column::exact(30.0).clip(true)) // #
+                            .column(Column::initial(155.0).at_least(90.0).clip(true)) // Column
+                            .column(Column::initial(72.0).at_least(58.0).clip(true)) // Type
+                            .column(Column::initial(114.0).at_least(96.0).clip(true)) // Completeness
+                            .column(Column::initial(50.0).at_least(42.0).clip(true)) // Nulls
+                            .column(Column::initial(88.0).at_least(68.0).clip(true)); // Distinct
+                        if !compact {
+                            builder = builder
+                                .column(Column::initial(68.0).at_least(52.0).clip(true)) // Min
+                                .column(Column::initial(62.0).at_least(48.0).clip(true)) // Avg
+                                .column(Column::initial(68.0).at_least(52.0).clip(true)); // Max
+                        }
+                        builder = builder.column(Column::remainder().at_least(110.0).clip(true)); // Top Value
+
+                        builder
+                            .header(26.0, |mut h| {
+                                let headers: &[(usize, &str)] = if compact {
+                                    &[
+                                        (0, "#"),
+                                        (1, "Field / Column"),
+                                        (2, "Type"),
+                                        (3, "Completeness"),
+                                        (4, "Nulls"),
+                                        (5, "Distinct"),
+                                        (9, "Top Value"),
+                                    ]
+                                } else {
+                                    &[
+                                        (0, "#"),
+                                        (1, "Field / Column"),
+                                        (2, "Type"),
+                                        (3, "Completeness"),
+                                        (4, "Nulls"),
+                                        (5, "Distinct"),
+                                        (6, "Min"),
+                                        (7, "Avg"),
+                                        (8, "Max"),
+                                        (9, "Top Value"),
+                                    ]
+                                };
+                                for &(idx, title) in headers {
                                     h.col(|ui| {
                                         let arrow = if state.sort_col == idx && idx <= 5 {
                                             if state.sort_asc { " ^" } else { " v" }
@@ -981,6 +1016,7 @@ pub fn render_column_profiler(ui: &mut Ui, result: &QueryResult, p: &StudioPalet
                                                 .size(11.5)
                                                 .color(p.text_secondary),
                                         )
+                                        .truncate()
                                         .sense(Sense::click());
                                         if ui.add(lbl).clicked() && idx <= 5 {
                                             if state.sort_col == idx {
@@ -994,7 +1030,7 @@ pub fn render_column_profiler(ui: &mut Ui, result: &QueryResult, p: &StudioPalet
                                 }
                             })
                             .body(|body| {
-                                body.rows(28.0, visible.len(), |mut row| {
+                                body.rows(27.0, visible.len(), |mut row| {
                                     let prof = visible[row.index()];
                                     let is_sel = state.selected_col == prof.col_idx;
                                     row.set_selected(is_sel);
@@ -1030,8 +1066,10 @@ pub fn render_column_profiler(ui: &mut Ui, result: &QueryResult, p: &StudioPalet
                                     });
                                     row.col(|ui| {
                                         let (bg, fg) = match prof.kind_label {
-                                            "Numeric" => (p.accent_soft, p.accent),
-                                            "Bool" => (p.purple_soft, p.purple),
+                                            "Numeric" | "ObjectId" => (p.accent_soft, p.accent),
+                                            "Bool" | "Object" => (p.purple_soft, p.purple),
+                                            "Array" => (p.warning_soft, p.warning),
+                                            "Date" => (p.success_soft, p.success),
                                             "Empty" => (p.danger_soft, p.danger),
                                             _ => (p.subtle_bg, p.text_secondary),
                                         };
@@ -1039,7 +1077,7 @@ pub fn render_column_profiler(ui: &mut Ui, result: &QueryResult, p: &StudioPalet
                                     });
                                     row.col(|ui| {
                                         ui.horizontal(|ui| {
-                                            let bar_w = 56.0;
+                                            let bar_w = 50.0;
                                             let (bar_rect, _) = ui.allocate_exact_size(
                                                 Vec2::new(bar_w, 7.0),
                                                 Sense::hover(),
@@ -1103,47 +1141,59 @@ pub fn render_column_profiler(ui: &mut Ui, result: &QueryResult, p: &StudioPalet
                                             }
                                         });
                                     });
-                                    row.col(|ui| {
-                                        ui.label(
-                                            RichText::new(&prof.min_str)
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(if prof.is_numeric {
-                                                    p.accent
-                                                } else {
-                                                    p.text_muted
-                                                }),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(
-                                            RichText::new(&prof.avg_str)
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(if prof.is_numeric {
-                                                    p.accent
-                                                } else {
-                                                    p.text_muted
-                                                }),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(
-                                            RichText::new(&prof.max_str)
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(if prof.is_numeric {
-                                                    p.accent
-                                                } else {
-                                                    p.text_muted
-                                                }),
-                                        );
-                                    });
+                                    if !compact {
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&prof.min_str)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(if prof.is_numeric {
+                                                            p.accent
+                                                        } else {
+                                                            p.text_muted
+                                                        }),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&prof.avg_str)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(if prof.is_numeric {
+                                                            p.accent
+                                                        } else {
+                                                            p.text_muted
+                                                        }),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&prof.max_str)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(if prof.is_numeric {
+                                                            p.accent
+                                                        } else {
+                                                            p.text_muted
+                                                        }),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    }
                                     row.col(|ui| {
                                         if let Some((val, cnt)) = prof.top_vals.first() {
                                             let pct = (*cnt as f32 / prof.total_rows.max(1) as f32)
                                                 * 100.0;
-                                            let txt = format!("{} ({:.0}%)", val, pct);
+                                            let preview = single_line_preview(val, 44);
+                                            let txt = format!("{} ({:.0}%)", preview, pct);
                                             if ui
                                                 .add(
                                                     egui::Label::new(
@@ -1154,6 +1204,7 @@ pub fn render_column_profiler(ui: &mut Ui, result: &QueryResult, p: &StudioPalet
                                                     .truncate()
                                                     .sense(Sense::click()),
                                                 )
+                                                .on_hover_text(val)
                                                 .clicked()
                                             {
                                                 state.selected_col = prof.col_idx;
@@ -1164,127 +1215,144 @@ pub fn render_column_profiler(ui: &mut Ui, result: &QueryResult, p: &StudioPalet
                                     });
                                 });
                             });
-                    });
+                    },
+                );
             });
 
-            // Right: Selected Column Top-Value Frequency Distribution Inspector
+            // Right: Selected Column Top-Value Frequency Distribution Inspector (explicit top-down layout!)
             if show_detail {
                 if let Some(sel_prof) = all_profiles.get(state.selected_col) {
                     card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
                         let inner_w = (detail_w - 24.0).max(190.0);
                         let inner_h = (total_h - 24.0).max(120.0);
-                        ui.set_min_size(Vec2::new(inner_w, inner_h));
-                        ui.set_max_width(inner_w);
-
-                        ui.label(
-                            RichText::new("TOP VALUES DISTRIBUTION")
-                                .size(10.0)
-                                .strong()
-                                .color(p.text_muted),
-                        );
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&sel_prof.name)
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner_w, inner_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.label(
+                                    RichText::new("TOP VALUES DISTRIBUTION")
+                                        .size(10.0)
                                         .strong()
-                                        .size(14.0)
-                                        .color(p.text_primary),
-                                )
-                                .truncate(),
-                            );
-                            pill_badge(ui, sel_prof.kind_label, p.accent_soft, p.accent);
-                        });
-                        ui.label(
-                            RichText::new(format!(
-                                "Distinct: {} · Nulls: {} · {:.1}% filled",
-                                sel_prof.distinct, sel_prof.nulls, sel_prof.completeness
-                            ))
-                            .size(11.0)
-                            .color(p.text_secondary),
-                        );
-                        if sel_prof.is_numeric {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Min {} · Avg {} · Max {}",
-                                    sel_prof.min_str, sel_prof.avg_str, sel_prof.max_str
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(p.accent),
-                            );
-                        }
-                        ui.separator();
-
-                        let max_cnt = sel_prof
-                            .top_vals
-                            .first()
-                            .map(|(_, c)| *c)
-                            .unwrap_or(1)
-                            .max(1) as f32;
-
-                        ScrollArea::vertical()
-                            .id_salt("profiler_dist_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if sel_prof.top_vals.is_empty() {
-                                    ui.label(
-                                        RichText::new("All values are NULL.")
-                                            .color(p.text_muted),
-                                    );
-                                }
-                                for (val_str, cnt) in &sel_prof.top_vals {
-                                    let share =
-                                        (*cnt as f32 / sel_prof.total_rows.max(1) as f32) * 100.0;
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(val_str)
-                                                    .size(11.5)
-                                                    .color(p.text_primary),
-                                            )
-                                            .truncate(),
+                                        .color(p.text_muted),
+                                );
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&sel_prof.name)
+                                                .strong()
+                                                .size(14.0)
+                                                .color(p.text_primary),
                                         )
-                                        .on_hover_text(val_str);
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{} ({:.0}%)",
-                                                        cnt, share
-                                                    ))
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .color(p.text_muted),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    let bar_w = ui.available_width().max(40.0);
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(bar_w, 5.0),
-                                        Sense::hover(),
+                                        .truncate(),
                                     );
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        CornerRadius::same(2),
-                                        p.subtle_bg,
+                                    pill_badge(ui, sel_prof.kind_label, p.accent_soft, p.accent);
+                                });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Distinct: {} · Nulls: {} · {:.1}% filled",
+                                        sel_prof.distinct, sel_prof.nulls, sel_prof.completeness
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_secondary),
+                                );
+                                if sel_prof.is_numeric {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Min {} · Avg {} · Max {}",
+                                            sel_prof.min_str, sel_prof.avg_str, sel_prof.max_str
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(p.accent),
                                     );
-                                    ui.painter().rect_filled(
-                                        Rect::from_min_size(
-                                            rect.min,
-                                            Vec2::new(
-                                                bar_w * (*cnt as f32 / max_cnt).clamp(0.04, 1.0),
-                                                5.0,
-                                            ),
-                                        ),
-                                        CornerRadius::same(2),
-                                        p.accent_solid,
-                                    );
-                                    ui.add_space(5.0);
                                 }
-                            });
+                                ui.separator();
+
+                                let max_cnt = sel_prof
+                                    .top_vals
+                                    .first()
+                                    .map(|(_, c)| *c)
+                                    .unwrap_or(1)
+                                    .max(1) as f32;
+
+                                ScrollArea::vertical()
+                                    .id_salt("profiler_dist_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if sel_prof.top_vals.is_empty() {
+                                            ui.label(
+                                                RichText::new("All values are NULL.")
+                                                    .color(p.text_muted),
+                                            );
+                                        }
+                                        for (val_str, cnt) in &sel_prof.top_vals {
+                                            let share = (*cnt as f32
+                                                / sel_prof.total_rows.max(1) as f32)
+                                                * 100.0;
+                                            let short_val = single_line_preview(val_str, 38);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(&short_val)
+                                                                .size(11.5)
+                                                                .color(p.text_primary),
+                                                        )
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{}\n(Click to copy)",
+                                                        val_str
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    ui.ctx().copy_text(val_str.clone());
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{} ({:.0}%)",
+                                                                cnt, share
+                                                            ))
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(p.text_muted),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            let bar_w = ui.available_width().max(40.0);
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(bar_w, 5.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(2),
+                                                p.subtle_bg,
+                                            );
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_size(
+                                                    rect.min,
+                                                    Vec2::new(
+                                                        bar_w
+                                                            * (*cnt as f32 / max_cnt)
+                                                                .clamp(0.04, 1.0),
+                                                        5.0,
+                                                    ),
+                                                ),
+                                                CornerRadius::same(2),
+                                                p.accent_solid,
+                                            );
+                                            ui.add_space(5.0);
+                                        }
+                                    });
+                            },
+                        );
                     });
                 }
             }
@@ -1292,4 +1360,19 @@ pub fn render_column_profiler(ui: &mut Ui, result: &QueryResult, p: &StudioPalet
     }
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
+}
+
+fn single_line_preview(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .take(max_chars + 1)
+        .collect();
+    if cleaned.chars().count() > max_chars {
+        let mut out: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        cleaned
+    }
 }

@@ -2,6 +2,12 @@
 
 All notable changes to **DataAnvil** are documented in this file.
 
+## [1.1.2] - 2026-12-03
+
+### Fixed
+- **Column Profiler Grid & Top Values Distribution Layout**: Fixed `egui` horizontal layout inheritance inside `ui.horizontal_top` that caused the Profiler table headers/rows to split side-by-side and squished the right-hand `TOP VALUES DISTRIBUTION` panel.
+- **Document-Aware Profiling**: Added `Object`, `Array`, `ObjectId`, and `Date` type detection badges, `.clip(true)` on all Profiler columns, and clean single-line JSON value previews with full-value hover tooltips and click-to-copy.
+
 ## [1.1.1] - 2026-12-03
 
 ### Added
