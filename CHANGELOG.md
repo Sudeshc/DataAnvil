@@ -2,6 +2,26 @@
 
 All notable changes to **DataAnvil** are documented in this file.
 
+## [1.1.1] - 2026-12-03
+
+### Added
+- **Instant Connect & Lazy Per-Database Loading**: On large clusters with > 5 databases (e.g., 45+ AWS DocumentDB / MongoDB or MySQL databases), Connect returns immediately after listing all databases (< 500ms, no 32-DB cap) and lazy-loads each database's collections/tables on demand when expanded.
+- **O(1) Record Count & Storage Size Badges (Zero Table Scans)**:
+  - Fetches O(1) catalog/storage metadata across engines (`collStats` for MongoDB/DocumentDB, `pg_class.reltuples` + `pg_total_relation_size` for PostgreSQL, `information_schema.TABLES` for MySQL, `sys.partitions` + `sys.allocation_units` for SQL Server, `system.tables` for ClickHouse, `_cat/indices` for Elasticsearch/OpenSearch, `DescribeTable` for DynamoDB, `GET /{db}` for CouchDB).
+  - Displays compact counts & sizes (`14.2K · 4.8 MB`) in the sidebar and Table Browser header with automatic background refresh on open and a one-click `↻` stats refresh button.
+- **Hard Connect & Introspect Timeouts + Copyable Error Cards**:
+  - 20-second hard connect timeout and 15-second hard introspection timeout across all 36 engines so connections can never spin indefinitely.
+  - Persistent, copyable inline connection error cards in the sidebar with **Copy Error**, **Edit...**, and **Dismiss** actions.
+- **Polished Connection Profile & Object Explorer**:
+  - Removed redundant database-level `Indexes` folder (indexes live strictly under their owning table/collection).
+  - Engine-aware field hints, smart auth-mode field visibility, and inline SSL/TLS + Save Credentials controls on the Main connection tab.
+
+### Fixed
+- Eliminated full-scan `count`, `find`, `_all_docs`, and `SELECT COUNT(*)` queries during Connect and database expansion.
+- Fixed TLS SNI hostname when connecting through SSH tunnels across all drivers, and enabled TLS by default for AWS DocumentDB whenever `ssl_mode != Disable`.
+- Added missing read/write/handshake timeouts in ClickHouse TLS, MSSQL `Client::connect`, MySQL, and OAuth HTTPS helpers, plus active local-port readiness polling for SSH tunnels.
+- Replaced N+1 DuckDB CLI column queries with a single bulk `information_schema.columns` query and added 5-second discovery budgets to CouchDB, DynamoDB, Trino, BigQuery, and InfluxDB.
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

@@ -401,6 +401,7 @@ mod tests {
                 name: "customers".into(),
                 is_view: false,
                 row_count_estimate: Some(10),
+                size_bytes: None,
                 ddl: None,
                 columns: vec![ColumnMeta {
                     name: "customer_id".into(),

@@ -205,9 +205,10 @@ impl ExtraEngineClient {
         let mut raw = Vec::new();
         if self.use_tls {
             let connector = build_tls_connector(&self.profile)?;
+            let tls_domain = self.profile.host.trim();
             let mut tls = connector
-                .connect(&self.host, tcp)
-                .map_err(|e| format!("TLS handshake failed ({}): {}", self.host, e))?;
+                .connect(tls_domain, tcp)
+                .map_err(|e| format!("TLS handshake failed ({}): {}", tls_domain, e))?;
             tls.write_all(req.as_bytes())
                 .map_err(|e| format!("TLS write error: {}", e))?;
             tls.read_to_end(&mut raw)
@@ -283,9 +284,10 @@ impl ExtraEngineClient {
         let mut raw = Vec::new();
         if self.use_tls {
             let connector = build_tls_connector(&self.profile)?;
+            let tls_domain = self.profile.host.trim();
             let mut tls = connector
-                .connect(&self.host, tcp)
-                .map_err(|e| format!("TLS handshake failed ({}): {}", self.host, e))?;
+                .connect(tls_domain, tcp)
+                .map_err(|e| format!("TLS handshake failed ({}): {}", tls_domain, e))?;
             tls.write_all(req.as_bytes())
                 .map_err(|e| format!("TLS write error: {}", e))?;
             tls.read_to_end(&mut raw)
@@ -359,8 +361,29 @@ impl ExtraEngineClient {
             .and_then(|r| r.rows.first().and_then(|row| row.first()).map(|c| c.display_text()))
             .unwrap_or_else(|| "DuckDB".into());
         let tbls = self
-            .run_duckdb_query("SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_name")
+            .run_duckdb_query("SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_schema, table_name")
             .ok();
+        let mut cols_by_tbl: std::collections::HashMap<(String, String), Vec<ColumnMeta>> =
+            std::collections::HashMap::new();
+        if let Ok(cr) = self.run_duckdb_query(
+            "SELECT table_schema, table_name, column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_schema, table_name, ordinal_position",
+        ) {
+            for c in cr.rows {
+                if c.len() >= 5 {
+                    cols_by_tbl
+                        .entry((c[0].display_text(), c[1].display_text()))
+                        .or_default()
+                        .push(ColumnMeta {
+                            name: c[2].display_text(),
+                            data_type: c[3].display_text(),
+                            nullable: c[4].display_text().eq_ignore_ascii_case("YES"),
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: None,
+                        });
+                }
+            }
+        }
         let mut tables = Vec::new();
         if let Some(tr) = tbls {
             for r in tr.rows {
@@ -368,32 +391,15 @@ impl ExtraEngineClient {
                     let schema = r[0].display_text();
                     let name = r[1].display_text();
                     let is_view = r[2].display_text().to_uppercase().contains("VIEW");
-                    let cols = self
-                        .run_duckdb_query(&format!(
-                            "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = '{}'",
-                            name.replace('\'', "''")
-                        ))
-                        .ok()
-                        .map(|cr| {
-                            cr.rows
-                                .into_iter()
-                                .filter(|c| c.len() >= 3)
-                                .map(|c| ColumnMeta {
-                                    name: c[0].display_text(),
-                                    data_type: c[1].display_text(),
-                                    nullable: c[2].display_text().eq_ignore_ascii_case("YES"),
-                                    is_primary_key: false,
-                                    is_foreign_key: false,
-                                    default_value: None,
-                                })
-                                .collect()
-                        })
+                    let cols = cols_by_tbl
+                        .remove(&(schema.clone(), name.clone()))
                         .unwrap_or_default();
                     tables.push(TableMeta {
                         schema,
                         name,
                         is_view,
                         row_count_estimate: None,
+                        size_bytes: None,
                         columns: cols,
                         ddl: None,
                     });
@@ -516,6 +522,7 @@ impl ExtraEngineClient {
                             name: first.display_text(),
                             is_view: false,
                             row_count_estimate: None,
+                        size_bytes: None,
                             columns: Vec::new(),
                             ddl: None,
                         });
@@ -538,11 +545,18 @@ impl ExtraEngineClient {
                     })
                     .unwrap_or_default()
             };
+            let deadline = Instant::now() + Duration::from_secs(5);
             for cat in catalogs {
+                if Instant::now() >= deadline {
+                    break;
+                }
                 if let Ok(sch_res) =
                     self.run_trino_query(&format!("SHOW SCHEMAS FROM \"{}\"", cat.replace('"', "\"\"")))
                 {
                     for srow in sch_res.rows.into_iter().take(15) {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
                         let Some(sch_cell) = srow.first() else {
                             continue;
                         };
@@ -564,6 +578,7 @@ impl ExtraEngineClient {
                                         name: tcell.display_text(),
                                         is_view: false,
                                         row_count_estimate: None,
+                        size_bytes: None,
                                         columns: Vec::new(),
                                         ddl: None,
                                     });
@@ -679,6 +694,7 @@ impl ExtraEngineClient {
                         name: lbl.display_text(),
                         is_view: false,
                         row_count_estimate: None,
+                        size_bytes: None,
                         columns: vec![ColumnMeta {
                             name: "n".into(),
                             data_type: "Node".into(),
@@ -799,7 +815,11 @@ impl ExtraEngineClient {
         };
 
         let mut tables = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
         for db in &dbs {
+            if Instant::now() >= deadline {
+                break;
+            }
             if let Ok(r) = self.run_influxdb_query_on_db(Some(db), "SHOW MEASUREMENTS") {
                 for row in r.rows {
                     if let Some(m) = row.first() {
@@ -808,6 +828,7 @@ impl ExtraEngineClient {
                             name: m.display_text(),
                             is_view: false,
                             row_count_estimate: None,
+                        size_bytes: None,
                             columns: Vec::new(),
                             ddl: None,
                         });
@@ -967,7 +988,11 @@ impl ExtraEngineClient {
         };
 
         let mut tables = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
         for ds in datasets.iter().take(20) {
+            if Instant::now() >= deadline {
+                break;
+            }
             let path = format!(
                 "/bigquery/v2/projects/{}/datasets/{}/tables?maxResults=100",
                 project, ds
@@ -987,6 +1012,7 @@ impl ExtraEngineClient {
                             name: tid.to_string(),
                             is_view: ttype.to_uppercase().contains("VIEW"),
                             row_count_estimate: None,
+                        size_bytes: None,
                             columns: Vec::new(),
                             ddl: None,
                         });
@@ -1126,6 +1152,7 @@ impl ExtraEngineClient {
                         name: tname,
                         is_view: false,
                         row_count_estimate: None,
+                        size_bytes: None,
                         columns,
                         ddl: None,
                     });
@@ -1144,6 +1171,7 @@ impl ExtraEngineClient {
                         name: vname,
                         is_view: true,
                         row_count_estimate: None,
+                        size_bytes: None,
                         columns,
                         ddl: None,
                     });
@@ -1196,6 +1224,7 @@ impl ExtraEngineClient {
                         name: name.display_text(),
                         is_view: false,
                         row_count_estimate: None,
+                        size_bytes: None,
                         columns: Vec::new(),
                         ddl: None,
                     });
@@ -1235,6 +1264,7 @@ impl ExtraEngineClient {
                         name: row[1].display_text(),
                         is_view: false,
                         row_count_estimate: None,
+                        size_bytes: None,
                         columns: Vec::new(),
                         ddl: None,
                     });
@@ -1244,6 +1274,7 @@ impl ExtraEngineClient {
                         name: name.display_text(),
                         is_view: false,
                         row_count_estimate: None,
+                        size_bytes: None,
                         columns: Vec::new(),
                         ddl: None,
                     });

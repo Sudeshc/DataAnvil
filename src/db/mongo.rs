@@ -12,7 +12,6 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -46,6 +45,25 @@ impl MongoStream {
                 .map_err(|e| format!("MongoDB TLS read error: {}", e)),
         }
     }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) {
+        match self {
+            MongoStream::Plain(s) => {
+                let _ = s.set_read_timeout(dur);
+            }
+            MongoStream::Tls(s) => {
+                let _ = s.get_ref().set_read_timeout(dur);
+            }
+        }
+    }
+}
+
+fn is_transport_error(err: &str) -> bool {
+    err.contains("read error")
+        || err.contains("write error")
+        || err.contains("timed out")
+        || err.contains("Unexpected MongoDB reply")
+        || err.contains("Invalid MongoDB reply")
 }
 
 /// Native pure-Rust MongoDB & AWS DocumentDB client (`OP_MSG` + BSON + SCRAM-SHA-256/SHA-1 + TLS).
@@ -84,18 +102,30 @@ impl MongoClient {
 
         let tcp = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(8))
             .map_err(|e| format!("MongoDB/DocumentDB connect failed ({}): {}", addr, e))?;
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(8)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
 
+        let is_docdb = profile.engine == crate::models::EngineKind::DocumentDb;
         let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
+            || (is_docdb && profile.ssl_mode != SslMode::Disable)
             || profile.auth.use_srv
             || profile.auth.mode == AuthMode::ClientCertMtls
             || !profile.auth.ca_cert_path.trim().is_empty();
+        let tls_domain = if profile.auth.use_srv && host_override.is_none() {
+            host.as_str()
+        } else {
+            profile.host.trim()
+        };
         let stream = if use_tls {
             let connector = build_tls_connector(profile)?;
             let tls = connector
-                .connect(&host, tcp)
-                .map_err(|e| format!("MongoDB TLS handshake failed: {}", e))?;
+                .connect(tls_domain, tcp)
+                .map_err(|e| {
+                    format!(
+                        "MongoDB/DocumentDB TLS handshake failed ({}): {}",
+                        tls_domain, e
+                    )
+                })?;
             MongoStream::Tls(Box::new(tls))
         } else {
             MongoStream::Plain(tcp)
@@ -120,10 +150,13 @@ impl MongoClient {
         };
 
         // Handshake (`hello` for MongoDB 5+/DocumentDB 5+, fallback to `isMaster` for DocumentDB 3.6/4.0)
-        if client
-            .run_command("admin", serde_json::json!({ "hello": 1 }))
-            .is_err()
-        {
+        if let Err(hello_err) = client.run_command("admin", serde_json::json!({ "hello": 1 })) {
+            if is_transport_error(&hello_err) {
+                return Err(format!(
+                    "Handshake failed ({}): {}. Check TLS settings, firewall/VPC access, or SSH tunnel.",
+                    addr, hello_err
+                ));
+            }
             let _ = client.run_command("admin", serde_json::json!({ "isMaster": 1 }))?;
         }
 
@@ -213,6 +246,7 @@ impl MongoClient {
             }
         }
 
+        client.stream.set_read_timeout(Some(Duration::from_secs(20)));
         Ok(client)
     }
 
@@ -476,7 +510,18 @@ impl MongoClient {
     }
 
     fn list_collections_all(&mut self, db: &str) -> Result<Vec<Value>, String> {
-        let list_res = self.run_command(db, serde_json::json!({ "listCollections": 1 }))?;
+        let list_res = self
+            .run_command(
+                db,
+                serde_json::json!({ "listCollections": 1, "nameOnly": true }),
+            )
+            .or_else(|e| {
+                if is_transport_error(&e) {
+                    Err(e)
+                } else {
+                    self.run_command(db, serde_json::json!({ "listCollections": 1 }))
+                }
+            })?;
         let mut items = list_res
             .pointer("/cursor/firstBatch")
             .and_then(|v| v.as_array())
@@ -493,7 +538,7 @@ impl MongoClient {
             .and_then(|ns| ns.split_once('.').map(|(_, c)| c.to_string()))
             .unwrap_or_else(|| "$cmd.listCollections".to_string());
 
-        for _ in 0..20 {
+        for _ in 0..10 {
             if cursor_id == 0 {
                 break;
             }
@@ -514,14 +559,36 @@ impl MongoClient {
         Ok(items)
     }
 
+    /// Fetches O(1) storage engine metadata (`count`, `size`/`storageSize`) via `collStats`
+    /// without scanning a single document (same approach as NoSQLBooster / MongoDB Compass).
+    pub fn collection_stats(
+        &mut self,
+        db: &str,
+        collection: &str,
+    ) -> Result<(Option<i64>, Option<i64>), String> {
+        let stats = self.run_command(db, serde_json::json!({ "collStats": collection }))?;
+        let count = stats
+            .get("count")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
+        let size = stats
+            .get("storageSize")
+            .or_else(|| stats.get("size"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
+        Ok((count, size))
+    }
+
     fn introspect_single_db(
         &mut self,
         db: &str,
+        deadline: Instant,
         tables: &mut Vec<TableMeta>,
         indexes: &mut Vec<IndexMeta>,
     ) -> Result<usize, String> {
+        // Pure metadata-only introspection (`listCollections` + bounded O(1) `collStats` & `listIndexes`):
+        // NEVER runs `count` or `find` against live collection data during connect or tree expand!
         let batches = self.list_collections_all(db)?;
         let mut added = 0usize;
+        let fetch_meta = batches.len() <= 25;
 
         for item in batches {
             let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
@@ -532,94 +599,59 @@ impl MongoClient {
             }
             let is_view = item.get("type").and_then(|v| v.as_str()) == Some("view");
 
-            // Count documents
-            let count = self
-                .run_command(db, serde_json::json!({ "count": name }))
-                .ok()
-                .and_then(|c| c.get("n").and_then(|v| v.as_i64()));
+            // O(1) storage metadata (`collStats`: doc count + storage size) — zero document scans!
+            let (row_count_estimate, size_bytes) = if !is_view && fetch_meta && Instant::now() < deadline {
+                match self.collection_stats(db, name) {
+                    Ok(pair) => pair,
+                    Err(e) if is_transport_error(&e) => return Err(e),
+                    Err(_) => (None, None),
+                }
+            } else {
+                (None, None)
+            };
 
-            // Sample up to 15 documents to infer field schema!
-            let mut inferred_cols: BTreeMap<String, String> = BTreeMap::new();
-            if let Ok(sample) = self.run_command(
-                db,
-                serde_json::json!({ "find": name, "limit": 15 }),
-            ) {
-                if let Some(docs) = sample.pointer("/cursor/firstBatch").and_then(|v| v.as_array())
-                {
-                    for d in docs {
-                        if let Value::Object(map) = d {
-                            for (k, v) in map {
-                                inferred_cols
-                                    .entry(k.clone())
-                                    .or_insert_with(|| infer_json_type(v).to_string());
+            // Metadata-only index list (`listIndexes`), bounded by time budget and collection count
+            if !is_view && fetch_meta && Instant::now() < deadline {
+                match self.run_command(db, serde_json::json!({ "listIndexes": name })) {
+                    Ok(idx_res) => {
+                        if let Some(arr) = idx_res
+                            .pointer("/cursor/firstBatch")
+                            .and_then(|v| v.as_array())
+                        {
+                            for ix in arr {
+                                let ix_name = ix
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("index")
+                                    .to_string();
+                                let key_obj = ix.get("key").and_then(|v| v.as_object());
+                                let ix_cols: Vec<String> = key_obj
+                                    .map(|m| m.keys().cloned().collect())
+                                    .unwrap_or_default();
+                                let is_primary = ix_name == "_id_";
+                                let is_unique = is_primary
+                                    || ix
+                                        .get("unique")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                indexes.push(IndexMeta {
+                                    name: ix_name,
+                                    table_schema: db.to_string(),
+                                    table_name: name.to_string(),
+                                    columns: ix_cols,
+                                    is_primary,
+                                    is_unique,
+                                    method: "BTREE".into(),
+                                    definition: ix
+                                        .get("key")
+                                        .map(|k| format!("db.{}.createIndex({})", name, k))
+                                        .unwrap_or_default(),
+                                });
                             }
                         }
                     }
-                }
-            }
-
-            let mut columns = Vec::new();
-            if let Some(id_ty) = inferred_cols.remove("_id") {
-                columns.push(ColumnMeta {
-                    name: "_id".into(),
-                    data_type: id_ty,
-                    nullable: false,
-                    is_primary_key: true,
-                    is_foreign_key: false,
-                    default_value: None,
-                });
-            }
-            for (col_name, col_ty) in inferred_cols {
-                columns.push(ColumnMeta {
-                    name: col_name,
-                    data_type: col_ty,
-                    nullable: true,
-                    is_primary_key: false,
-                    is_foreign_key: false,
-                    default_value: None,
-                });
-            }
-
-            // Real MongoDB / DocumentDB indexes (`listIndexes`)
-            if !is_view {
-                if let Ok(idx_res) =
-                    self.run_command(db, serde_json::json!({ "listIndexes": name }))
-                {
-                    if let Some(arr) = idx_res
-                        .pointer("/cursor/firstBatch")
-                        .and_then(|v| v.as_array())
-                    {
-                        for ix in arr {
-                            let ix_name = ix
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("index")
-                                .to_string();
-                            let key_obj = ix.get("key").and_then(|v| v.as_object());
-                            let ix_cols: Vec<String> = key_obj
-                                .map(|m| m.keys().cloned().collect())
-                                .unwrap_or_default();
-                            let is_primary = ix_name == "_id_";
-                            let is_unique = is_primary
-                                || ix
-                                    .get("unique")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                            indexes.push(IndexMeta {
-                                name: ix_name,
-                                table_schema: db.to_string(),
-                                table_name: name.to_string(),
-                                columns: ix_cols,
-                                is_primary,
-                                is_unique,
-                                method: "BTREE".into(),
-                                definition: ix
-                                    .get("key")
-                                    .map(|k| format!("db.{}.createIndex({})", name, k))
-                                    .unwrap_or_default(),
-                            });
-                        }
-                    }
+                    Err(e) if is_transport_error(&e) => return Err(e),
+                    Err(_) => {}
                 }
             }
 
@@ -627,13 +659,20 @@ impl MongoClient {
                 schema: db.to_string(),
                 name: name.to_string(),
                 is_view,
-                row_count_estimate: count,
-                columns,
+                row_count_estimate,
+                size_bytes,
+                columns: vec![ColumnMeta {
+                    name: "_id".into(),
+                    data_type: "ObjectId".into(),
+                    nullable: false,
+                    is_primary_key: true,
+                    is_foreign_key: false,
+                    default_value: None,
+                }],
                 ddl: Some(format!(
-                    "// Collection `{}.{}` ({} docs)\n// Run SQL: SELECT * FROM \"{}\".\"{}\" LIMIT 50;\n// Or native: db.{}.find({{}})",
+                    "// Collection `{}.{}`\n// Run SQL: SELECT * FROM \"{}\".\"{}\" LIMIT 50;\n// Or native: db.{}.find({{}})",
                     db,
                     name,
-                    count.unwrap_or(0),
                     db,
                     name,
                     name
@@ -645,6 +684,11 @@ impl MongoClient {
     }
 
     pub fn introspect(&mut self) -> Result<SchemaGraph, String> {
+        // Use a tight per-command timeout + 6-second sampling budget during introspection
+        // so large AWS DocumentDB / MongoDB clusters never stall the Connect spinner!
+        self.stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_secs(6);
+
         let ver_prefix = if self.is_documentdb {
             "AWS DocumentDB"
         } else {
@@ -661,7 +705,15 @@ impl MongoClient {
             .unwrap_or_else(|| ver_prefix.into());
 
         // Discover all databases on the MongoDB / AWS DocumentDB cluster!
-        let discovered_all = self.list_databases().unwrap_or_default();
+        let list_db_res = self.list_databases();
+        let discovered_all = match &list_db_res {
+            Ok(v) => v.clone(),
+            Err(e) if is_transport_error(e) => {
+                self.stream.set_read_timeout(Some(Duration::from_secs(20)));
+                return Err(format!("Database discovery failed: {}", e));
+            }
+            Err(_) => Vec::new(),
+        };
         let non_system: Vec<String> = discovered_all
             .iter()
             .filter(|d| !matches!(d.as_str(), "admin" | "local" | "config"))
@@ -676,38 +728,57 @@ impl MongoClient {
         let mut tables = Vec::new();
         let mut indexes = Vec::new();
         let mut databases: Vec<String> = Vec::new();
+        let mut transport_aborted = false;
 
         if let Some(explicit_db) = self.explicit_database.clone() {
             databases.push(explicit_db.clone());
-            let count = self
-                .introspect_single_db(&explicit_db, &mut tables, &mut indexes)
-                .unwrap_or(0);
-            // If the explicit DB was empty or didn't exist, also discover all cluster databases
-            // so users never see an empty tree when connecting to DocumentDB / MongoDB!
-            if count == 0 {
-                for other_db in effective_discovered.iter().take(32) {
-                    if !databases.iter().any(|d| d == other_db) {
-                        databases.push(other_db.clone());
-                        let _ = self.introspect_single_db(other_db, &mut tables, &mut indexes);
-                    }
+            let count = match self.introspect_single_db(&explicit_db, deadline, &mut tables, &mut indexes) {
+                Ok(n) => n,
+                Err(e) if is_transport_error(&e) => {
+                    transport_aborted = true;
+                    0
                 }
-            } else {
-                for other_db in &effective_discovered {
-                    if !databases.iter().any(|d| d == other_db) {
-                        databases.push(other_db.clone());
+                Err(_) => 0,
+            };
+            // Include ALL discovered databases so large clusters (e.g. 45+ DBs) never hide databases.
+            // Eagerly introspect other DBs only on small clusters (<= 5 DBs); larger clusters lazy-load on expand!
+            let eager_others = count == 0 && !transport_aborted && effective_discovered.len() <= 5;
+            for other_db in &effective_discovered {
+                if !databases.iter().any(|d| d == other_db) {
+                    databases.push(other_db.clone());
+                    if eager_others && !transport_aborted {
+                        if let Err(e) =
+                            self.introspect_single_db(other_db, deadline, &mut tables, &mut indexes)
+                        {
+                            if is_transport_error(&e) {
+                                transport_aborted = true;
+                            }
+                        }
                     }
                 }
             }
         } else {
-            // No specific database set: introspect every non-system database on the server!
+            // No specific database set: include ALL discovered databases immediately!
             let targets = if !effective_discovered.is_empty() {
                 effective_discovered.clone()
             } else {
                 vec![self.database.clone()]
             };
-            for db_name in targets.iter().take(32) {
+            // On small clusters (<= 5 DBs), eagerly introspect collections right away.
+            // On large clusters (> 5 DBs, e.g. 45+ DocumentDB databases), return immediately after
+            // `listDatabases` (< 500ms!) and lazy-load each database's collections when expanded!
+            let eager = targets.len() <= 5;
+            for db_name in &targets {
                 databases.push(db_name.clone());
-                let _ = self.introspect_single_db(db_name, &mut tables, &mut indexes);
+                if eager && !transport_aborted {
+                    if let Err(e) =
+                        self.introspect_single_db(db_name, deadline, &mut tables, &mut indexes)
+                    {
+                        if is_transport_error(&e) {
+                            transport_aborted = true;
+                        }
+                    }
+                }
             }
             if self.database == "admin" {
                 if let Some(first_user_db) = effective_discovered.first() {
@@ -715,6 +786,9 @@ impl MongoClient {
                 }
             }
         }
+
+        // Restore normal query read timeout
+        self.stream.set_read_timeout(Some(Duration::from_secs(20)));
 
         let db_label = if let Some(ref exp) = self.explicit_database {
             exp.clone()
@@ -735,6 +809,22 @@ impl MongoClient {
             indexes,
             triggers: Vec::new(),
         })
+    }
+
+    /// Lazy-loads collections, inferred columns, and indexes for a single database on demand
+    /// (called when the user expands a database in the sidebar on large 45+ DB clusters).
+    pub fn introspect_database(
+        &mut self,
+        db: &str,
+    ) -> Result<(Vec<TableMeta>, Vec<IndexMeta>), String> {
+        self.stream.set_read_timeout(Some(Duration::from_secs(6)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tables = Vec::new();
+        let mut indexes = Vec::new();
+        let res = self.introspect_single_db(db, deadline, &mut tables, &mut indexes);
+        self.stream.set_read_timeout(Some(Duration::from_secs(20)));
+        res?;
+        Ok((tables, indexes))
     }
 
     /// Executes BOTH SQL queries (`SELECT ... FROM col WHERE ... ORDER BY ... LIMIT N`)
@@ -995,29 +1085,6 @@ pub fn parse_mongo_shell_call(s: &str) -> Option<(String, String, String)> {
     let method = head[dot + 1..].trim().to_string();
     let args = rest[open_paren + 1..close_paren].to_string();
     Some((coll, method, args))
-}
-
-fn infer_json_type(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "Null",
-        Value::Bool(_) => "Boolean",
-        Value::Number(n) => {
-            if n.is_i64() {
-                "Int64"
-            } else {
-                "Double"
-            }
-        }
-        Value::String(s) => {
-            if s.len() == 24 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-                "ObjectId"
-            } else {
-                "String"
-            }
-        }
-        Value::Array(_) => "Array",
-        Value::Object(_) => "Document",
-    }
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {

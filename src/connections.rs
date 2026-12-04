@@ -535,19 +535,44 @@ pub fn open_ssh_tunnel(profile: &ConnectionProfile) -> Result<ActiveSshTunnel, S
         .spawn()
         .map_err(|e| format!("Failed to start OpenSSH tunnel (`ssh`): {}", e))?;
 
-    // Wait briefly to verify tunnel didn't fail immediately
-    thread::sleep(Duration::from_millis(600));
-    if let Ok(Some(status)) = child.try_wait() {
+    // Poll until the local forwarded port is accepting connections (up to 8s) or ssh exits early
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let local_addr: std::net::SocketAddr = ([127, 0, 0, 1], cfg.local_port).into();
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut stderr_msg = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                use std::io::Read;
+                let _ = err.read_to_string(&mut stderr_msg);
+            }
+            return Err(format!(
+                "SSH tunnel exited early ({:?}): {}",
+                status.code(),
+                stderr_msg.trim()
+            ));
+        }
+        if std::net::TcpStream::connect_timeout(&local_addr, Duration::from_millis(150)).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
         let mut stderr_msg = String::new();
         if let Some(mut err) = child.stderr.take() {
             use std::io::Read;
             let _ = err.read_to_string(&mut stderr_msg);
         }
-        return Err(format!(
-            "SSH tunnel exited early ({:?}): {}",
-            status.code(),
-            stderr_msg.trim()
-        ));
+        let detail = if stderr_msg.trim().is_empty() {
+            format!("local port 127.0.0.1:{} never opened within 8s", cfg.local_port)
+        } else {
+            stderr_msg.trim().to_string()
+        };
+        return Err(format!("SSH tunnel timed out: {}", detail));
     }
 
     Ok(ActiveSshTunnel {

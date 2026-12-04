@@ -325,10 +325,37 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
                         name,
                         is_view: ttype.to_uppercase().contains("VIEW"),
                         row_count_estimate: None,
+                        size_bytes: None,
                         columns: Vec::new(),
                         ddl: None,
                     },
                 );
+            }
+            // O(1) catalog stats (estimated rows + total relation size) in a single metadata query — zero table scans!
+            if let Ok(stat_rows) = client
+                .query(
+                    "SELECT n.nspname, c.relname,
+                            GREATEST(c.reltuples, 0)::bigint,
+                            pg_total_relation_size(c.oid)::bigint
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE c.relkind IN ('r', 'p', 'm')
+                       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                       AND n.nspname NOT LIKE 'pg_%'",
+                    &[],
+                )
+                .await
+            {
+                for sr in stat_rows {
+                    let s: String = sr.get(0);
+                    let t: String = sr.get(1);
+                    let est: i64 = sr.get(2);
+                    let sz: i64 = sr.get(3);
+                    if let Some(tbl) = table_map.get_mut(&(s, t)) {
+                        tbl.row_count_estimate = Some(est);
+                        tbl.size_bytes = Some(sz);
+                    }
+                }
             }
         }
         Err(info_err) => {
@@ -369,6 +396,7 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
                                 name,
                                 is_view: false,
                                 row_count_estimate: None,
+                                size_bytes: None,
                                 columns: cols,
                                 ddl: None,
                             },

@@ -637,6 +637,9 @@ pub struct DataAnvilApp {
     profiles: Vec<ConnectionProfile>,
     connected: BTreeMap<String, ConnectedSession>,
     connecting_ids: HashSet<String>,
+    conn_errors: HashMap<String, String>,
+    loaded_dbs: HashSet<(String, String)>,
+    loading_dbs: HashSet<(String, String)>,
     focused_conn_id: Option<String>,
     expanded_conns: HashSet<String>,
     explorer_filter: String,
@@ -885,6 +888,9 @@ impl DataAnvilApp {
             profiles,
             connected: BTreeMap::new(),
             connecting_ids: HashSet::new(),
+            conn_errors: HashMap::new(),
+            loaded_dbs: HashSet::new(),
+            loading_dbs: HashSet::new(),
             focused_conn_id: initial_conn.as_ref().map(|p| p.id.clone()),
             expanded_conns: HashSet::new(),
             explorer_filter: String::new(),
@@ -993,6 +999,7 @@ impl DataAnvilApp {
     }
 
     fn connect_profile(&mut self, profile: ConnectionProfile) {
+        self.conn_errors.remove(&profile.id);
         self.connecting_ids.insert(profile.id.clone());
         self.status_toast = Some((format!("Connecting to {}...", profile.name), false));
         let _ = self.cmd_tx.send(DbCommand::Connect { profile });
@@ -1221,6 +1228,11 @@ impl DataAnvilApp {
         }
 
         let sql = self.build_table_browse_sql(&conn_id, &schema, &table, &where_sql, 200);
+        let _ = self.cmd_tx.send(DbCommand::LoadTableStats {
+            conn_id: conn_id.clone(),
+            schema: schema.clone(),
+            table: table.clone(),
+        });
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(WorkspaceTab::new_table(
@@ -1589,6 +1601,19 @@ impl DataAnvilApp {
                     let profile = *profile;
                     let conn_id = profile.id.clone();
                     self.connecting_ids.remove(&conn_id);
+                    self.conn_errors.remove(&conn_id);
+                    self.loaded_dbs.retain(|(c, _)| c != &conn_id);
+                    self.loading_dbs.retain(|(c, _)| c != &conn_id);
+                    for tbl in &schema.tables {
+                        if !tbl.schema.is_empty() {
+                            self.loaded_dbs.insert((conn_id.clone(), tbl.schema.clone()));
+                        }
+                    }
+                    if schema.databases.len() <= 5 {
+                        for d in &schema.databases {
+                            self.loaded_dbs.insert((conn_id.clone(), d.clone()));
+                        }
+                    }
                     let is_sample = profile.name.contains("Sample E-Commerce");
                     self.status_toast = Some((
                         format!(
@@ -1627,6 +1652,7 @@ impl DataAnvilApp {
                 }
                 DbEvent::ConnectionError { conn_id, message } => {
                     self.connecting_ids.remove(&conn_id);
+                    self.conn_errors.insert(conn_id, message.clone());
                     self.status_toast = Some((message, true));
                 }
                 DbEvent::Disconnected { conn_id } => {
@@ -1639,9 +1665,72 @@ impl DataAnvilApp {
                     self.status_toast = Some(("Connection closed.".into(), false));
                 }
                 DbEvent::SchemaRefreshed { conn_id, schema } => {
+                    self.loaded_dbs.retain(|(c, _)| c != &conn_id);
+                    self.loading_dbs.retain(|(c, _)| c != &conn_id);
+                    for tbl in &schema.tables {
+                        if !tbl.schema.is_empty() {
+                            self.loaded_dbs.insert((conn_id.clone(), tbl.schema.clone()));
+                        }
+                    }
+                    if schema.databases.len() <= 5 {
+                        for d in &schema.databases {
+                            self.loaded_dbs.insert((conn_id.clone(), d.clone()));
+                        }
+                    }
                     if let Some(sess) = self.connected.get_mut(&conn_id) {
                         sess.schema = schema;
                         sess.er_state.auto_layout(&sess.schema);
+                    }
+                }
+                DbEvent::DatabaseObjectsLoaded {
+                    conn_id,
+                    database,
+                    tables,
+                    indexes,
+                    error,
+                } => {
+                    self.loading_dbs.remove(&(conn_id.clone(), database.clone()));
+                    if let Some(err) = error {
+                        self.status_toast = Some((
+                            format!("Failed to load `{}`: {}", database, err),
+                            true,
+                        ));
+                    } else {
+                        self.loaded_dbs.insert((conn_id.clone(), database.clone()));
+                        if let Some(sess) = self.connected.get_mut(&conn_id) {
+                            sess.schema
+                                .tables
+                                .retain(|t| !t.schema.eq_ignore_ascii_case(&database));
+                            sess.schema.tables.extend(tables);
+                            sess.schema
+                                .indexes
+                                .retain(|ix| !ix.table_schema.eq_ignore_ascii_case(&database));
+                            sess.schema.indexes.extend(indexes);
+                            sess.er_state.auto_layout(&sess.schema);
+                        }
+                    }
+                }
+                DbEvent::TableStatsLoaded {
+                    conn_id,
+                    schema,
+                    table,
+                    row_count,
+                    size_bytes,
+                } => {
+                    if let Some(sess) = self.connected.get_mut(&conn_id) {
+                        if let Some(tbl) = sess.schema.tables.iter_mut().find(|t| {
+                            t.name.eq_ignore_ascii_case(&table)
+                                && (schema.is_empty()
+                                    || t.schema.is_empty()
+                                    || t.schema.eq_ignore_ascii_case(&schema))
+                        }) {
+                            if row_count.is_some() {
+                                tbl.row_count_estimate = row_count;
+                            }
+                            if size_bytes.is_some() {
+                                tbl.size_bytes = size_bytes;
+                            }
+                        }
                     }
                 }
                 DbEvent::QueryFinished {
@@ -2688,6 +2777,40 @@ impl DataAnvilApp {
                                 });
                             }
 
+                            // Persistent, copyable inline error banner when a connection fails
+                            if let Some(err_msg) = self.conn_errors.get(cid).cloned() {
+                                let mut dismiss_err = false;
+                                egui::Frame::NONE
+                                    .fill(p.danger.gamma_multiply(0.12))
+                                    .stroke(Stroke::new(1.0_f32, p.danger.gamma_multiply(0.5)))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(6, 5))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(&err_msg)
+                                                .size(10.5)
+                                                .color(p.danger),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .small_button("Copy Error")
+                                                .clicked()
+                                            {
+                                                ui.ctx().copy_text(err_msg.clone());
+                                            }
+                                            if ui.small_button("Edit...").clicked() {
+                                                edit_prof = Some(prof.clone());
+                                            }
+                                            if ui.small_button("Dismiss").clicked() {
+                                                dismiss_err = true;
+                                            }
+                                        });
+                                    });
+                                if dismiss_err {
+                                    self.conn_errors.remove(cid);
+                                }
+                            }
+
                             // Clean Flat Indented Object Tree with crisp high-contrast drill-down chevrons
                             if is_connected && is_expanded {
                                 if let Some(sess) = self.connected.get(cid) {
@@ -2717,6 +2840,8 @@ impl DataAnvilApp {
                                             db_groups.entry(tbl.schema.clone()).or_default().push(*tbl);
                                         }
                                         if prof.engine.is_mongo_wire()
+                                            || (prof.engine.is_mysql_wire()
+                                                && prof.database.trim().is_empty())
                                             || matches!(
                                                 prof.engine,
                                                 EngineKind::BigQuery
@@ -2731,7 +2856,10 @@ impl DataAnvilApp {
                                             }
                                         }
                                         let show_grouped_by_db = db_groups.len() > 1
-                                            || (prof.engine.is_mongo_wire() && !db_groups.is_empty());
+                                            || ((prof.engine.is_mongo_wire()
+                                                || (prof.engine.is_mysql_wire()
+                                                    && prof.database.trim().is_empty()))
+                                                && !db_groups.is_empty());
 
                                         // Tables or Collections (for Document Stores!)
                                         let tbl_folder_label = if show_grouped_by_db {
@@ -2845,15 +2973,27 @@ impl DataAnvilApp {
                                                             .inner_margin(Margin::symmetric(3, 1));
 
                                                         row_frame.show(ui, |ui| {
-                                                            let row_s = tbl
-                                                                .row_count_estimate
-                                                                .map(|n| format!("  {}", n))
-                                                                .unwrap_or_default();
+                                                            let stats_s = match (tbl.row_count_estimate, tbl.size_bytes) {
+                                                                (Some(n), Some(sz)) if sz > 0 => format!(
+                                                                    "  {} · {}",
+                                                                    crate::models::format_compact_count(n),
+                                                                    crate::models::format_compact_bytes(sz)
+                                                                ),
+                                                                (Some(n), _) => format!(
+                                                                    "  {}",
+                                                                    crate::models::format_compact_count(n)
+                                                                ),
+                                                                (None, Some(sz)) if sz > 0 => format!(
+                                                                    "  {}",
+                                                                    crate::models::format_compact_bytes(sz)
+                                                                ),
+                                                                _ => String::new(),
+                                                            };
                                                             let qkey = tbl.qualified_key();
                                                             let hdr = egui::CollapsingHeader::new(
                                                                 RichText::new(format!(
                                                                     "{}{}",
-                                                                    tbl.name, row_s
+                                                                    tbl.name, stats_s
                                                                 ))
                                                                 .size(11.5)
                                                                 .color(if is_sel {
@@ -3147,9 +3287,23 @@ impl DataAnvilApp {
                                                 };
 
                                             if show_grouped_by_db {
+                                                let mut lazy_load_db: Option<String> = None;
                                                 for (db_key, grp_tables) in &db_groups {
+                                                    let supports_lazy_db = prof.engine.is_mongo_wire()
+                                                        || (prof.engine.is_mysql_wire()
+                                                            && prof.database.trim().is_empty());
+                                                    let is_db_loaded = !supports_lazy_db
+                                                        || !grp_tables.is_empty()
+                                                        || self.loaded_dbs.contains(&(cid.clone(), db_key.clone()));
+                                                    let is_db_loading = self
+                                                        .loading_dbs
+                                                        .contains(&(cid.clone(), db_key.clone()));
                                                     let grp_label = if db_key.is_empty() {
                                                         format!("default ({})", grp_tables.len())
+                                                    } else if is_db_loading {
+                                                        format!("{} (loading...)", db_key)
+                                                    } else if !is_db_loaded {
+                                                        db_key.clone()
                                                     } else {
                                                         format!("{} ({})", db_key, grp_tables.len())
                                                     };
@@ -3180,9 +3334,26 @@ impl DataAnvilApp {
                                                         );
                                                     })
                                                     .id_salt(("dg_dbgrp", cid, db_key))
-                                                    .default_open(db_groups.len() <= 6)
+                                                    .default_open(db_groups.len() <= 5)
                                                     .show(ui, |ui| {
-                                                        if grp_tables.is_empty() {
+                                                        if !is_db_loaded {
+                                                            if !is_db_loading {
+                                                                lazy_load_db = Some(db_key.clone());
+                                                            }
+                                                            ui.horizontal(|ui| {
+                                                                ui.spinner();
+                                                                ui.label(
+                                                                    RichText::new(if prof.engine.is_document_store() {
+                                                                        "Loading collections..."
+                                                                    } else {
+                                                                        "Loading tables..."
+                                                                    })
+                                                                    .italics()
+                                                                    .size(10.5)
+                                                                    .color(p.text_muted),
+                                                                );
+                                                            });
+                                                        } else if grp_tables.is_empty() {
                                                             ui.label(
                                                                 RichText::new("(empty database)")
                                                                     .italics()
@@ -3200,6 +3371,13 @@ impl DataAnvilApp {
                                                                 &mut maint_req,
                                                             );
                                                         }
+                                                    });
+                                                }
+                                                if let Some(db_to_load) = lazy_load_db {
+                                                    self.loading_dbs.insert((cid.clone(), db_to_load.clone()));
+                                                    let _ = self.cmd_tx.send(DbCommand::LoadDatabaseObjects {
+                                                        conn_id: cid.clone(),
+                                                        database: db_to_load,
                                                     });
                                                 }
                                             } else {
@@ -3313,71 +3491,7 @@ impl DataAnvilApp {
                                             });
                                         }
 
-                                        // Indexes
-                                        if !sess.schema.indexes.is_empty() {
-                                            egui::CollapsingHeader::new(
-                                                RichText::new(format!(
-                                                    "Indexes ({})",
-                                                    sess.schema.indexes.len()
-                                                ))
-                                                .strong()
-                                                .size(11.5)
-                                                .color(p.warning),
-                                            )
-                                            .icon(move |ui, openness, resp| {
-                                                paint_chevron(
-                                                    ui.painter(),
-                                                    resp.rect,
-                                                    openness,
-                                                    if resp.hovered() {
-                                                        chev_accent
-                                                    } else {
-                                                        chev_main
-                                                    },
-                                                );
-                                            })
-                                            .id_salt(("dg_all_idx", cid))
-                                            .default_open(false)
-                                            .show(ui, |ui| {
-                                                for ix in &sess.schema.indexes {
-                                                    if !filter.is_empty()
-                                                        && !prof.name.to_lowercase().contains(&filter)
-                                                        && !ix.name.to_lowercase().contains(&filter)
-                                                        && !ix
-                                                            .table_name
-                                                            .to_lowercase()
-                                                            .contains(&filter)
-                                                    {
-                                                        continue;
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!(
-                                                                    "{} · {}",
-                                                                    ix.table_name, ix.name
-                                                                ))
-                                                                .monospace()
-                                                                .size(10.5)
-                                                                .color(p.text_secondary),
-                                                            )
-                                                            .truncate()
-                                                            .sense(Sense::click()),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        open_table = Some((
-                                                            cid.clone(),
-                                                            ix.table_schema.clone(),
-                                                            ix.table_name.clone(),
-                                                            TableBrowserSubTab::Indexes,
-                                                        ));
-                                                    }
-                                                }
-                                            });
-                                        }
-
-                                        // Table Triggers
+                                        // Table Triggers (Indexes are shown under their owning table/collection)
                                         if !sess.schema.triggers.is_empty() {
                                             egui::CollapsingHeader::new(
                                                 RichText::new(format!(
@@ -4048,13 +4162,23 @@ impl DataAnvilApp {
                     .schema
                     .tables
                     .iter()
-                    .find(|t| t.name.eq_ignore_ascii_case(&table_name))
+                    .find(|t| {
+                        t.name.eq_ignore_ascii_case(&table_name)
+                            && (schema_name.is_empty()
+                                || t.schema.is_empty()
+                                || t.schema.eq_ignore_ascii_case(&schema_name))
+                    })
                     .cloned();
                 let idxs: Vec<_> = s
                     .schema
                     .indexes
                     .iter()
-                    .filter(|ix| ix.table_name.eq_ignore_ascii_case(&table_name))
+                    .filter(|ix| {
+                        ix.table_name.eq_ignore_ascii_case(&table_name)
+                            && (schema_name.is_empty()
+                                || ix.table_schema.is_empty()
+                                || ix.table_schema.eq_ignore_ascii_case(&schema_name))
+                    })
                     .cloned()
                     .collect();
                 let fks: Vec<_> = s
@@ -4139,6 +4263,43 @@ impl DataAnvilApp {
                             if ui.add(btn).clicked() {
                                 *active_subtab = st;
                             }
+                        }
+                    }
+
+                    // Compact O(1) record count & size pill + one-click refresh (NoSQLBooster / DataGrip style)
+                    if let Some(tm) = &tbl_meta {
+                        let unit = if engine.is_document_store() { "docs" } else { "rows" };
+                        let pill_txt = match (tm.row_count_estimate, tm.size_bytes) {
+                            (Some(n), Some(sz)) if sz > 0 => Some(format!(
+                                "~{} {} · {}",
+                                crate::models::format_compact_count(n),
+                                unit,
+                                crate::models::format_compact_bytes(sz)
+                            )),
+                            (Some(n), _) => Some(format!(
+                                "~{} {}",
+                                crate::models::format_compact_count(n),
+                                unit
+                            )),
+                            (None, Some(sz)) if sz > 0 => {
+                                Some(crate::models::format_compact_bytes(sz))
+                            }
+                            _ => None,
+                        };
+                        if let Some(txt) = pill_txt {
+                            ui.add_space(4.0);
+                            pill_badge(ui, &txt, p.subtle_bg, p.text_secondary);
+                        }
+                        if ui
+                            .small_button("↻")
+                            .on_hover_text("Refresh O(1) record count & storage size")
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(DbCommand::LoadTableStats {
+                                conn_id: conn_id.clone(),
+                                schema: schema_name.clone(),
+                                table: table_name.clone(),
+                            });
                         }
                     }
 
@@ -6962,9 +7123,46 @@ impl DataAnvilApp {
                                                 ui.end_row();
                                             });
                                     } else {
+                                        let eng = self.editing_profile.engine;
+                                        let auth_mode = self.editing_profile.auth.mode;
+                                        let host_hint = match eng {
+                                            EngineKind::DocumentDb => "mycluster.cluster-xxxx.us-east-1.docdb.amazonaws.com",
+                                            EngineKind::MongoDb => "127.0.0.1 or cluster0.xxxxx.mongodb.net",
+                                            EngineKind::BigQuery => "bigquery.googleapis.com",
+                                            EngineKind::Snowflake => "xy12345.us-east-1.snowflakecomputing.com",
+                                            EngineKind::Databricks => "adb-1234567890.12.azuredatabricks.net",
+                                            EngineKind::DynamoDb => "dynamodb.us-east-1.amazonaws.com",
+                                            _ => "127.0.0.1 or db.example.com",
+                                        };
+                                        let db_hint = match eng {
+                                            EngineKind::DocumentDb | EngineKind::MongoDb => {
+                                                "Optional — leave blank to list all databases"
+                                            }
+                                            EngineKind::MySql
+                                            | EngineKind::MariaDb
+                                            | EngineKind::AuroraMySql
+                                            | EngineKind::TiDb
+                                            | EngineKind::SingleStore
+                                            | EngineKind::ClickHouse
+                                            | EngineKind::InfluxDb
+                                            | EngineKind::CouchDb => {
+                                                "Optional — leave blank to list all databases"
+                                            }
+                                            EngineKind::Cassandra => {
+                                                "Optional — leave blank to list all keyspaces"
+                                            }
+                                            EngineKind::Trino => "Optional — e.g. memory/default",
+                                            EngineKind::BigQuery => "my-gcp-project or project/dataset",
+                                            EngineKind::Databricks => "SQL Warehouse ID (e.g. 1a2b3c4d5e6f)",
+                                            EngineKind::DynamoDb => "us-east-1",
+                                            EngineKind::Redis => "0",
+                                            EngineKind::Oracle => "FREEPDB1 or ORCL",
+                                            _ => "Database name",
+                                        };
+
                                         egui::Grid::new("wiz_host_grid")
                                             .num_columns(2)
-                                            .spacing([16.0, 10.0])
+                                            .spacing([16.0, 8.0])
                                             .show(ui, |ui| {
                                                 ui.label("Host & Port:");
                                                 ui.horizontal(|ui| {
@@ -6972,6 +7170,7 @@ impl DataAnvilApp {
                                                         egui::TextEdit::singleline(
                                                             &mut self.editing_profile.host,
                                                         )
+                                                        .hint_text(host_hint)
                                                         .desired_width(340.0),
                                                     );
                                                     ui.label("Port:");
@@ -6991,7 +7190,7 @@ impl DataAnvilApp {
                                                 });
                                                 ui.end_row();
 
-                                                ui.label(match self.editing_profile.engine {
+                                                ui.label(match eng {
                                                     EngineKind::Redis => "DB Index (0-15):",
                                                     EngineKind::DynamoDb => "AWS Region:",
                                                     EngineKind::Cassandra => "Keyspace:",
@@ -7005,38 +7204,112 @@ impl DataAnvilApp {
                                                     egui::TextEdit::singleline(
                                                         &mut self.editing_profile.database,
                                                     )
+                                                    .hint_text(db_hint)
                                                     .desired_width(455.0),
                                                 );
                                                 ui.end_row();
 
-                                                ui.label(if self.editing_profile.engine == EngineKind::DynamoDb {
-                                                    "Access Key ID:"
-                                                } else {
-                                                    "Username:"
-                                                });
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.editing_profile.username,
-                                                    )
-                                                    .desired_width(455.0),
+                                                let show_user = !matches!(
+                                                    auth_mode,
+                                                    AuthMode::None
+                                                        | AuthMode::GcpServiceAccount
+                                                        | AuthMode::BearerToken
+                                                        | AuthMode::ApiKey
                                                 );
-                                                ui.end_row();
+                                                let show_pass = !matches!(
+                                                    auth_mode,
+                                                    AuthMode::None
+                                                        | AuthMode::GcpServiceAccount
+                                                        | AuthMode::SnowflakeKeyPair
+                                                        | AuthMode::ClientCertMtls
+                                                );
 
-                                                ui.label(match self.editing_profile.engine {
-                                                    EngineKind::DynamoDb => "Secret Key:",
-                                                    EngineKind::Snowflake
-                                                    | EngineKind::BigQuery
-                                                    | EngineKind::Databricks
-                                                    | EngineKind::InfluxDb => "Access Token / Pass:",
-                                                    _ => "Password:",
+                                                if show_user {
+                                                    ui.label(if eng == EngineKind::DynamoDb {
+                                                        "Access Key ID:"
+                                                    } else {
+                                                        "Username:"
+                                                    });
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.username,
+                                                        )
+                                                        .hint_text(if auth_mode == AuthMode::WindowsIntegrated {
+                                                            "Optional — blank uses current Windows session"
+                                                        } else {
+                                                            "Database username"
+                                                        })
+                                                        .desired_width(455.0),
+                                                    );
+                                                    ui.end_row();
+                                                }
+
+                                                if show_pass {
+                                                    let is_tok = matches!(
+                                                        auth_mode,
+                                                        AuthMode::BearerToken | AuthMode::ApiKey
+                                                    );
+                                                    ui.label(if eng == EngineKind::DynamoDb {
+                                                        "Secret Key:"
+                                                    } else if is_tok
+                                                        || matches!(
+                                                            eng,
+                                                            EngineKind::Snowflake
+                                                                | EngineKind::BigQuery
+                                                                | EngineKind::Databricks
+                                                                | EngineKind::InfluxDb
+                                                        )
+                                                    {
+                                                        "Access Token / Pass:"
+                                                    } else {
+                                                        "Password:"
+                                                    });
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.password,
+                                                        )
+                                                        .password(true)
+                                                        .hint_text(if is_tok {
+                                                            "Paste API key / OAuth token (or configure on Auth tab)"
+                                                        } else {
+                                                            "Encrypted at rest via OS credential vault"
+                                                        })
+                                                        .desired_width(455.0),
+                                                    );
+                                                    ui.end_row();
+                                                }
+
+                                                // Inline SSL/TLS + Save Password row (DBeaver / DataGrip style)
+                                                ui.label("SSL / TLS:");
+                                                ui.horizontal(|ui| {
+                                                    egui::ComboBox::from_id_salt("wiz_main_ssl")
+                                                        .width(210.0)
+                                                        .selected_text(
+                                                            self.editing_profile.ssl_mode.label(),
+                                                        )
+                                                        .show_ui(ui, |ui| {
+                                                            for mode in SslMode::all() {
+                                                                ui.selectable_value(
+                                                                    &mut self.editing_profile.ssl_mode,
+                                                                    mode,
+                                                                    mode.label(),
+                                                                );
+                                                            }
+                                                        });
+                                                    ui.add_space(12.0);
+                                                    ui.checkbox(
+                                                        &mut self.editing_profile.save_password,
+                                                        "Save credentials",
+                                                    );
+                                                    if self.editing_profile.ssl_mode != SslMode::Disable
+                                                        && self.editing_profile.ssl_mode != SslMode::VerifyCa
+                                                    {
+                                                        ui.checkbox(
+                                                            &mut self.editing_profile.trust_server_cert,
+                                                            "Trust cert",
+                                                        );
+                                                    }
                                                 });
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.editing_profile.password,
-                                                    )
-                                                    .password(true)
-                                                    .desired_width(455.0),
-                                                );
                                                 ui.end_row();
                                             });
                                     }

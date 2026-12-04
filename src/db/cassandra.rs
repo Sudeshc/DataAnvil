@@ -64,9 +64,10 @@ impl CassandraClient {
             || !profile.auth.client_cert_path.trim().is_empty();
         let stream = if use_tls {
             let connector = crate::db::auth::build_tls_connector(profile)?;
+            let tls_domain = profile.host.trim();
             let tls = connector
-                .connect(host, tcp)
-                .map_err(|e| format!("CQL TLS handshake failed: {}", e))?;
+                .connect(tls_domain, tcp)
+                .map_err(|e| format!("CQL TLS handshake failed ({}): {}", tls_domain, e))?;
             CqlStream::Tls(Box::new(tls))
         } else {
             CqlStream::Plain(tcp)
@@ -228,6 +229,7 @@ impl CassandraClient {
                     name: tn,
                     is_view: false,
                     row_count_estimate: None,
+                    size_bytes: None,
                     columns,
                     ddl: None,
                 });

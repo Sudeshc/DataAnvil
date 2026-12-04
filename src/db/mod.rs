@@ -95,6 +95,15 @@ pub enum DbCommand {
     RefreshSchema {
         conn_id: String,
     },
+    LoadDatabaseObjects {
+        conn_id: String,
+        database: String,
+    },
+    LoadTableStats {
+        conn_id: String,
+        schema: String,
+        table: String,
+    },
     ExecuteQuery {
         conn_id: String,
         tab_id: u64,
@@ -188,6 +197,20 @@ pub enum DbEvent {
     SchemaRefreshed {
         conn_id: String,
         schema: SchemaGraph,
+    },
+    DatabaseObjectsLoaded {
+        conn_id: String,
+        database: String,
+        tables: Vec<crate::models::TableMeta>,
+        indexes: Vec<crate::models::IndexMeta>,
+        error: Option<String>,
+    },
+    TableStatsLoaded {
+        conn_id: String,
+        schema: String,
+        table: String,
+        row_count: Option<i64>,
+        size_bytes: Option<i64>,
     },
     QueryFinished {
         conn_id: String,
@@ -414,27 +437,28 @@ pub fn spawn_db_worker(
                         steps.push("[SKIP] TLS/Cert: Disabled or local file".into());
                     }
 
-                    // Step 3 & 4: Authentication + Server Handshake + Schema Introspection
+                    // Step 3 & 4: Authentication + Server Handshake + Schema Introspection (hard timeouts)
                     let auth_started = Instant::now();
-                    match rt.block_on(open_session(&profile)) {
-                        Ok(mut sess) => {
+                    let open_res = open_session_with_timeout(rt.handle(), &profile, 20);
+                    match open_res {
+                        Ok(sess) => {
                             let auth_ms = auth_started.elapsed().as_millis() as u64;
                             steps.push(format!(
                                 "[PASS] Auth & Handshake ({}): {} ms",
                                 profile.auth.mode.label(),
                                 auth_ms
                             ));
-                            let ver = rt
-                                .block_on(introspect_session(&mut sess))
-                                .map(|s| {
-                                    format!(
-                                        "{} ({} tables, {} indexes)",
-                                        s.server_version,
-                                        s.tables.len(),
-                                        s.indexes.len()
-                                    )
-                                })
-                                .unwrap_or_else(|_| "Connected".into());
+                            let ver = match introspect_session_with_timeout(rt.handle(), sess, 15) {
+                                Ok((_, Ok(s))) => format!(
+                                    "{} ({} dbs, {} tables, {} indexes)",
+                                    s.server_version,
+                                    s.databases.len(),
+                                    s.tables.len(),
+                                    s.indexes.len()
+                                ),
+                                Ok((_, Err(e))) => format!("Connected (introspect note: {})", e),
+                                Err(e) => format!("Connected (introspect warning: {})", e),
+                            };
                             steps.push(format!(
                                 "[PASS] Server: {} · Total {} ms",
                                 ver,
@@ -464,11 +488,11 @@ pub fn spawn_db_worker(
                     let conn_id = profile.id.clone();
                     sessions.remove(&conn_id);
                     let started = Instant::now();
-                    match rt.block_on(open_session(&profile)) {
-                        Ok(mut sess) => {
+                    match open_session_with_timeout(rt.handle(), &profile, 20) {
+                        Ok(sess) => {
                             let latency_ms = started.elapsed().as_millis() as u64;
-                            match rt.block_on(introspect_session(&mut sess)) {
-                                Ok(schema) => {
+                            match introspect_session_with_timeout(rt.handle(), sess, 15) {
+                                Ok((sess, Ok(schema))) => {
                                     let p_clone = sess.profile.clone();
                                     sessions.insert(conn_id, sess);
                                     let _ = evt_tx.send(DbEvent::Connected {
@@ -477,10 +501,20 @@ pub fn spawn_db_worker(
                                         latency_ms,
                                     });
                                 }
-                                Err(err) => {
+                                Ok((_, Err(err))) => {
                                     let _ = evt_tx.send(DbEvent::ConnectionError {
                                         conn_id,
-                                        message: err,
+                                        message: format!(
+                                            "Connected to {}, but schema introspection failed: {}",
+                                            profile.summary_endpoint(),
+                                            err
+                                        ),
+                                    });
+                                }
+                                Err(timeout_err) => {
+                                    let _ = evt_tx.send(DbEvent::ConnectionError {
+                                        conn_id,
+                                        message: timeout_err,
                                     });
                                 }
                             }
@@ -513,6 +547,54 @@ pub fn spawn_db_worker(
                             let _ = evt_tx.send(DbEvent::SchemaRefreshed { conn_id, schema });
                             ctx.request_repaint();
                         }
+                    }
+                }
+
+                DbCommand::LoadDatabaseObjects { conn_id, database } => {
+                    let (tables, indexes, error) = match sessions.get_mut(&conn_id) {
+                        None => (
+                            Vec::new(),
+                            Vec::new(),
+                            Some("Connection is not active.".into()),
+                        ),
+                        Some(sess) => match &mut sess.backend {
+                            ActiveBackend::Mongo(client) => match client.introspect_database(&database) {
+                                Ok((t, i)) => (t, i, None),
+                                Err(e) => (Vec::new(), Vec::new(), Some(e)),
+                            },
+                            ActiveBackend::MySql(conn) => match mysql::introspect_mysql(conn, &database) {
+                                Ok(sg) => (sg.tables, sg.indexes, None),
+                                Err(e) => (Vec::new(), Vec::new(), Some(e)),
+                            },
+                            _ => (Vec::new(), Vec::new(), None),
+                        },
+                    };
+                    let _ = evt_tx.send(DbEvent::DatabaseObjectsLoaded {
+                        conn_id,
+                        database,
+                        tables,
+                        indexes,
+                        error,
+                    });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::LoadTableStats {
+                    conn_id,
+                    schema,
+                    table,
+                } => {
+                    if let Some(sess) = sessions.get_mut(&conn_id) {
+                        let (row_count, size_bytes) =
+                            rt.block_on(fetch_single_table_stats(sess, &schema, &table));
+                        let _ = evt_tx.send(DbEvent::TableStatsLoaded {
+                            conn_id,
+                            schema,
+                            table,
+                            row_count,
+                            size_bytes,
+                        });
+                        ctx.request_repaint();
                     }
                 }
 
@@ -2329,6 +2411,57 @@ fn is_ddl_sql(sql: &str) -> bool {
     up.contains("CREATE ") || up.contains("DROP ") || up.contains("ALTER ")
 }
 
+fn open_session_with_timeout(
+    handle: &tokio::runtime::Handle,
+    profile: &ConnectionProfile,
+    timeout_secs: u64,
+) -> Result<LiveSession, String> {
+    let (tx, rx) = mpsc::channel();
+    let prof = profile.clone();
+    let h = handle.clone();
+    thread::spawn(move || {
+        let res = h.block_on(open_session(&prof));
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "Connection timed out after {}s connecting to {} ({}, SSL: {:?}). Verify host/port, VPN/VPC security group, SSH tunnel, or TLS settings.",
+            timeout_secs,
+            profile.summary_endpoint(),
+            profile.engine.label(),
+            profile.ssl_mode
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Connection worker thread terminated unexpectedly.".into())
+        }
+    }
+}
+
+fn introspect_session_with_timeout(
+    handle: &tokio::runtime::Handle,
+    mut sess: LiveSession,
+    timeout_secs: u64,
+) -> Result<(LiveSession, Result<SchemaGraph, String>), String> {
+    let endpoint = sess.profile.summary_endpoint();
+    let (tx, rx) = mpsc::channel();
+    let h = handle.clone();
+    thread::spawn(move || {
+        let res = h.block_on(introspect_session(&mut sess));
+        let _ = tx.send((sess, res));
+    });
+    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+        Ok(pair) => Ok(pair),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "Connected to {}, but schema introspection timed out after {}s. Try specifying a Database name or checking network latency.",
+            endpoint, timeout_secs
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Schema introspection worker thread terminated unexpectedly.".into())
+        }
+    }
+}
+
 async fn open_session(profile: &ConnectionProfile) -> Result<LiveSession, String> {
     let tunnel = if profile.ssh_tunnel.enabled && !profile.engine.is_file_based() {
         Some(open_ssh_tunnel(profile)?)
@@ -2401,6 +2534,105 @@ async fn open_session(profile: &ConnectionProfile) -> Result<LiveSession, String
         backend,
         _tunnel: tunnel,
     })
+}
+
+/// Fetches O(1) catalog/storage-engine row count and byte size for a single table or collection
+/// without ever scanning live table data (NoSQLBooster / DataGrip / DBeaver style).
+async fn fetch_single_table_stats(
+    sess: &mut LiveSession,
+    schema: &str,
+    table: &str,
+) -> (Option<i64>, Option<i64>) {
+    match &mut sess.backend {
+        ActiveBackend::Mongo(client) => {
+            let db = if schema.is_empty() {
+                sess.profile.database.as_str()
+            } else {
+                schema
+            };
+            client.collection_stats(db, table).unwrap_or((None, None))
+        }
+        ActiveBackend::Postgres(client) => {
+            let sch = if schema.is_empty() { "public" } else { schema };
+            client
+                .query_opt(
+                    "SELECT GREATEST(c.reltuples, 0)::bigint, pg_total_relation_size(c.oid)::bigint
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = $1 AND c.relname = $2",
+                    &[&sch, &table],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| (r.try_get::<_, i64>(0).ok(), r.try_get::<_, i64>(1).ok()))
+                .unwrap_or((None, None))
+        }
+        ActiveBackend::MySql(conn) => {
+            use ::mysql::prelude::Queryable;
+            let sch = if schema.is_empty() {
+                sess.profile.database.as_str()
+            } else {
+                schema
+            };
+            let sql = format!(
+                "SELECT COALESCE(TABLE_ROWS, 0), COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)
+                 FROM information_schema.TABLES
+                 WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}'",
+                sch.replace('\'', "''"),
+                table.replace('\'', "''")
+            );
+            conn.query_first::<(i64, i64), _>(sql)
+                .ok()
+                .flatten()
+                .map(|(r, b)| (Some(r), Some(b)))
+                .unwrap_or((None, None))
+        }
+        ActiveBackend::MsSql(client) => {
+            let sch = if schema.is_empty() { "dbo" } else { schema };
+            let sql = format!(
+                "SELECT CAST(SUM(p.rows) AS BIGINT), CAST(SUM(a.total_pages) * 8192 AS BIGINT)
+                 FROM sys.tables t
+                 JOIN sys.schemas s ON t.schema_id = s.schema_id
+                 JOIN sys.indexes i ON t.object_id = i.object_id AND i.index_id IN (0, 1)
+                 JOIN sys.partitions p ON i.object_id = p.object_id AND i.index_id = p.index_id
+                 JOIN sys.allocation_units a ON p.partition_id = a.container_id
+                 WHERE s.name = '{}' AND t.name = '{}'",
+                sch.replace('\'', "''"),
+                table.replace('\'', "''")
+            );
+            if let Ok(stream) = client.simple_query(sql).await {
+                if let Ok(Some(row)) = stream.into_row().await {
+                    return (row.get::<i64, _>(0), row.get::<i64, _>(1));
+                }
+            }
+            (None, None)
+        }
+        ActiveBackend::ClickHouse(client) => {
+            let db = if schema.is_empty() {
+                sess.profile.database.as_str()
+            } else {
+                schema
+            };
+            let sql = format!(
+                "SELECT total_rows, total_bytes FROM system.tables WHERE database = '{}' AND name = '{}'",
+                db.replace('\'', "''"),
+                table.replace('\'', "''")
+            );
+            if let Ok(res) = client.execute_query(&sql, None, None).await {
+                if let Some(r) = res.rows.first() {
+                    if r.len() >= 2 {
+                        return (
+                            r[0].as_f64().map(|n| n as i64),
+                            r[1].as_f64().map(|n| n as i64),
+                        );
+                    }
+                }
+            }
+            (None, None)
+        }
+        _ => (None, None),
+    }
 }
 
 async fn introspect_session(sess: &mut LiveSession) -> Result<SchemaGraph, String> {
@@ -2530,6 +2762,42 @@ async fn run_explain_on_session(sess: &mut LiveSession, sql: &str) -> Result<Que
 mod tests {
     use super::*;
     use crate::connections::docker_dev_profiles;
+
+    #[test]
+    fn hard_connect_timeout_breaks_stalled_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blackhole");
+        let port = listener.local_addr().unwrap().port();
+        // Accept one connection and intentionally hold it open without responding
+        let _server = std::thread::spawn(move || {
+            if let Ok((_sock, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let mut prof = ConnectionProfile::new_default(EngineKind::DocumentDb);
+        prof.host = "127.0.0.1".into();
+        prof.port = port;
+        prof.ssl_mode = crate::models::SslMode::Require;
+
+        let started = Instant::now();
+        let res = open_session_with_timeout(rt.handle(), &prof, 2);
+        let elapsed = started.elapsed();
+        let err = res.err().expect("expected timeout error on stalled socket");
+        assert!(
+            err.contains("timed out"),
+            "expected clear timeout error message, got: {}",
+            err
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "hard timeout should abort quickly, took {:?}",
+            elapsed
+        );
+    }
 
     #[test]
     fn read_only_guard_detects_mutating_statements() {

@@ -100,9 +100,10 @@ impl RedisClient {
             || !profile.auth.client_cert_path.trim().is_empty();
         let stream = if use_tls {
             let connector = crate::db::auth::build_tls_connector(profile)?;
+            let tls_domain = profile.host.trim();
             let tls = connector
-                .connect(host, tcp)
-                .map_err(|e| format!("Redis TLS handshake failed: {}", e))?;
+                .connect(tls_domain, tcp)
+                .map_err(|e| format!("Redis TLS handshake failed ({}): {}", tls_domain, e))?;
             RedisStream::Tls(Box::new(BufReader::new(tls)))
         } else {
             RedisStream::Plain(BufReader::new(tcp))
@@ -215,6 +216,7 @@ impl RedisClient {
             name: "all_keys".into(),
             is_view: false,
             row_count_estimate: Some(keys.len() as i64),
+            size_bytes: None,
             columns: std_cols(),
             ddl: Some(format!("-- Redis db{} keyspace ({} sampled keys)", self.db_index, keys.len())),
         }];
@@ -228,6 +230,7 @@ impl RedisClient {
                 name: prefix.clone(),
                 is_view: false,
                 row_count_estimate: Some(count as i64),
+                size_bytes: None,
                 columns: std_cols(),
                 ddl: Some(format!("-- Redis key namespace `{}:*` ({} keys)", prefix, count)),
             });

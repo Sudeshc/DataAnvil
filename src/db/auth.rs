@@ -686,6 +686,8 @@ pub fn fetch_gcp_service_account_token(sa_json_path: &str) -> Result<String, Str
         .ok_or_else(|| format!("Cannot resolve {}", host))?;
     let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
         .map_err(|e| format!("GCP OAuth connect failed: {}", e))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(12)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
     let connector = native_tls::TlsConnector::new()
         .map_err(|e| format!("TLS error for GCP OAuth: {}", e))?;
     let mut tls = connector
@@ -859,6 +861,8 @@ fn https_post_form(token_url: &str, form_body: &str, label: &str) -> Result<serd
         .ok_or_else(|| format!("Cannot resolve {}", host))?;
     let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(12))
         .map_err(|e| format!("{} TCP connect failed: {}", label, e))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(12)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
     let connector = native_tls::TlsConnector::new()
         .map_err(|e| format!("TLS init error for {}: {}", label, e))?;
     let mut tls = connector

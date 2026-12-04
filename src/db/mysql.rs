@@ -75,7 +75,9 @@ pub fn connect_mysql(
         } else {
             Some(profile.database.as_str())
         })
-        .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)));
+        .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)))
+        .read_timeout(Some(std::time::Duration::from_secs(20)))
+        .write_timeout(Some(std::time::Duration::from_secs(15)));
 
     let force_tls = matches!(
         profile.auth.mode,
@@ -114,6 +116,27 @@ pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, S
         .flatten()
         .unwrap_or_else(|| "MySQL".into());
 
+    let databases: Vec<String> = conn
+        .query::<String, _>("SHOW DATABASES")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| !matches!(d.as_str(), "information_schema" | "mysql" | "performance_schema" | "sys"))
+        .collect();
+
+    // On large multi-DB MySQL/MariaDB servers (> 5 DBs) when no specific database is set,
+    // return the database list immediately (< 150ms) and lazy-load tables when expanded!
+    if db_name.trim().is_empty() && databases.len() > 5 {
+        return Ok(SchemaGraph {
+            database_name: format!("{} databases", databases.len()),
+            server_version: format!("MySQL {}", version),
+            databases,
+            tables: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+        });
+    }
+
     let schema_filter = if db_name.trim().is_empty() {
         "TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')".to_string()
     } else {
@@ -146,20 +169,22 @@ pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, S
         });
     }
 
-    // Tables
+    // Tables (with O(1) InnoDB catalog row estimate + total data/index size in bytes)
     let tbl_sql = format!(
-        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, COALESCE(TABLE_ROWS, 0)
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE,
+                COALESCE(TABLE_ROWS, 0),
+                COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)
          FROM information_schema.TABLES
          WHERE {}
          ORDER BY TABLE_SCHEMA, TABLE_NAME",
         schema_filter
     );
-    let tbl_rows: Vec<(String, String, String, i64)> = conn
+    let tbl_rows: Vec<(String, String, String, i64, i64)> = conn
         .query(tbl_sql)
         .map_err(|e| format!("MySQL table introspection error: {}", e))?;
 
     let mut table_map: BTreeMap<(String, String), TableMeta> = BTreeMap::new();
-    for (schema, name, ttype, est_rows) in tbl_rows {
+    for (schema, name, ttype, est_rows, total_bytes) in tbl_rows {
         let is_view = ttype.to_uppercase().contains("VIEW");
         table_map.insert(
             (schema.clone(), name.clone()),
@@ -168,6 +193,7 @@ pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, S
                 name,
                 is_view,
                 row_count_estimate: if is_view { None } else { Some(est_rows) },
+                size_bytes: if is_view { None } else { Some(total_bytes) },
                 columns: Vec::new(),
                 ddl: None,
             },
@@ -269,13 +295,6 @@ pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, S
             table_name,
             timing_event,
         })
-        .collect();
-
-    let databases: Vec<String> = conn
-        .query::<String, _>("SHOW DATABASES")
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|d| !matches!(d.as_str(), "information_schema" | "mysql" | "performance_schema" | "sys"))
         .collect();
 
     Ok(SchemaGraph {

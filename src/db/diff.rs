@@ -572,6 +572,7 @@ mod tests {
                     name: "users".into(),
                     is_view: false,
                     row_count_estimate: Some(10),
+                    size_bytes: None,
                     columns: vec![
                         ColumnMeta {
                             name: "id".into(),
@@ -597,6 +598,7 @@ mod tests {
                     name: "audit_logs".into(),
                     is_view: false,
                     row_count_estimate: Some(0),
+                    size_bytes: None,
                     columns: vec![ColumnMeta {
                         name: "id".into(),
                         data_type: "BIGINT".into(),
@@ -627,6 +629,7 @@ mod tests {
                 name: "users".into(),
                 is_view: false,
                 row_count_estimate: Some(5),
+                size_bytes: None,
                 columns: vec![ColumnMeta {
                     name: "id".into(),
                     data_type: "INTEGER".into(),

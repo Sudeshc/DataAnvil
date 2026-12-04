@@ -10,7 +10,6 @@ use crate::models::{
 };
 use base64::Engine as _;
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -98,9 +97,10 @@ impl CouchDbClient {
         let mut raw = Vec::new();
         if self.use_tls {
             let connector = build_tls_connector(&self.profile)?;
+            let tls_domain = self.profile.host.trim();
             let mut tls = connector
-                .connect(&self.host, tcp)
-                .map_err(|e| format!("CouchDB TLS handshake failed: {}", e))?;
+                .connect(tls_domain, tcp)
+                .map_err(|e| format!("CouchDB TLS handshake failed ({}): {}", tls_domain, e))?;
             tls.write_all(req.as_bytes())
                 .map_err(|e| format!("CouchDB write error: {}", e))?;
             tls.read_to_end(&mut raw)
@@ -139,89 +139,80 @@ impl CouchDbClient {
         let mut indexes = Vec::new();
 
         let databases = dbs.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
         for db in dbs {
-            let info = self.http_json("GET", &format!("/{}", db), None).ok();
+            let within_budget = Instant::now() < deadline;
+            let info = if within_budget {
+                self.http_json("GET", &format!("/{}", db), None).ok()
+            } else {
+                None
+            };
             let doc_count = info
                 .as_ref()
                 .and_then(|v| v.get("doc_count"))
                 .and_then(|v| v.as_i64());
+            let size_bytes = info.as_ref().and_then(|v| {
+                v.pointer("/sizes/active")
+                    .or_else(|| v.pointer("/sizes/file"))
+                    .or_else(|| v.get("disk_size"))
+                    .and_then(|s| s.as_i64())
+            });
 
-            let mut cols_map: BTreeMap<String, String> = BTreeMap::new();
-            if let Ok(sample) = self.http_json(
-                "GET",
-                &format!("/{}/_all_docs?include_docs=true&limit=10", db),
-                None,
-            ) {
-                if let Some(rows) = sample.get("rows").and_then(|v| v.as_array()) {
-                    for r in rows {
-                        if let Some(Value::Object(doc)) = r.get("doc") {
-                            for (k, v) in doc {
-                                cols_map.entry(k.clone()).or_insert_with(|| match v {
-                                    Value::Bool(_) => "Boolean".into(),
-                                    Value::Number(_) => "Number".into(),
-                                    Value::Array(_) => "Array".into(),
-                                    Value::Object(_) => "Document".into(),
-                                    _ => "String".into(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut columns = Vec::new();
-            if let Some(ty) = cols_map.remove("_id") {
-                columns.push(ColumnMeta {
+            // Metadata-only: never fetch `_all_docs?include_docs=true` payloads during introspection!
+            let columns = vec![
+                ColumnMeta {
                     name: "_id".into(),
-                    data_type: ty,
+                    data_type: "String".into(),
                     nullable: false,
                     is_primary_key: true,
                     is_foreign_key: false,
                     default_value: None,
-                });
-            }
-            for (k, ty) in cols_map {
-                columns.push(ColumnMeta {
-                    name: k,
-                    data_type: ty,
+                },
+                ColumnMeta {
+                    name: "_rev".into(),
+                    data_type: "String".into(),
                     nullable: true,
                     is_primary_key: false,
                     is_foreign_key: false,
                     default_value: None,
-                });
-            }
+                },
+            ];
 
-            if let Ok(ix_res) = self.http_json("GET", &format!("/{}/_index", db), None) {
-                if let Some(arr) = ix_res.get("indexes").and_then(|v| v.as_array()) {
-                    for ix in arr {
-                        let name = ix
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("index")
-                            .to_string();
-                        let fields: Vec<String> = ix
-                            .pointer("/def/fields")
-                            .and_then(|v| v.as_array())
-                            .map(|farr| {
-                                farr.iter()
-                                    .filter_map(|o| o.as_object().and_then(|m| m.keys().next().cloned()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        indexes.push(IndexMeta {
-                            name: name.clone(),
-                            table_schema: "couchdb".into(),
-                            table_name: db.clone(),
-                            columns: fields,
-                            is_primary: name == "_all_docs",
-                            is_unique: name == "_all_docs",
-                            method: ix
-                                .get("type")
+            if Instant::now() < deadline {
+                if let Ok(ix_res) = self.http_json("GET", &format!("/{}/_index", db), None) {
+                    if let Some(arr) = ix_res.get("indexes").and_then(|v| v.as_array()) {
+                        for ix in arr {
+                            let name = ix
+                                .get("name")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or("json")
-                                .to_uppercase(),
-                            definition: ix.to_string(),
-                        });
+                                .unwrap_or("index")
+                                .to_string();
+                            let fields: Vec<String> = ix
+                                .pointer("/def/fields")
+                                .and_then(|v| v.as_array())
+                                .map(|farr| {
+                                    farr.iter()
+                                        .filter_map(|o| {
+                                            o.as_object().and_then(|m| m.keys().next().cloned())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            indexes.push(IndexMeta {
+                                name: name.clone(),
+                                table_schema: "couchdb".into(),
+                                table_name: db.clone(),
+                                columns: fields,
+                                is_primary: name == "_all_docs",
+                                is_unique: name == "_all_docs",
+                                method: ix
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("json")
+                                    .to_uppercase(),
+                                definition: ix.to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -231,6 +222,7 @@ impl CouchDbClient {
                 name: db.clone(),
                 is_view: false,
                 row_count_estimate: doc_count,
+                size_bytes,
                 columns,
                 ddl: Some(format!(
                     "// CouchDB Database `{}` ({} docs)\n// Run SQL: SELECT * FROM {} LIMIT 50;",

@@ -98,9 +98,13 @@ pub async fn connect_mssql(
     .map_err(|e| format!("MSSQL TCP connect error: {}", e))?;
     tcp.set_nodelay(true).ok();
 
-    Client::connect(config, tcp.compat_write())
-        .await
-        .map_err(|e| format!("MSSQL login error: {}", e))
+    tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        Client::connect(config, tcp.compat_write()),
+    )
+    .await
+    .map_err(|_| "MSSQL TLS/login handshake timed out after 12s".to_string())?
+    .map_err(|e| format!("MSSQL login error: {}", e))
 }
 
 pub async fn introspect_mssql(
@@ -218,10 +222,40 @@ pub async fn introspect_mssql(
                 name,
                 is_view: ttype.to_uppercase().contains("VIEW"),
                 row_count_estimate: None,
+                size_bytes: None,
                 columns: Vec::new(),
                 ddl: None,
             },
         );
+    }
+
+    // O(1) DMV catalog stats (row counts + total allocated bytes) in a single metadata query — zero table scans!
+    if let Ok(stat_stream) = client
+        .simple_query(
+            "SELECT s.name, t.name,
+                    CAST(SUM(p.rows) AS BIGINT),
+                    CAST(SUM(a.total_pages) * 8192 AS BIGINT)
+             FROM sys.tables t
+             JOIN sys.schemas s ON t.schema_id = s.schema_id
+             JOIN sys.indexes i ON t.object_id = i.object_id AND i.index_id IN (0, 1)
+             JOIN sys.partitions p ON i.object_id = p.object_id AND i.index_id = p.index_id
+             JOIN sys.allocation_units a ON p.partition_id = a.container_id
+             GROUP BY s.name, t.name",
+        )
+        .await
+    {
+        if let Ok(stat_rows) = stat_stream.into_first_result().await {
+            for r in stat_rows {
+                let s = r.get::<&str, _>(0).unwrap_or("dbo").to_string();
+                let t = r.get::<&str, _>(1).unwrap_or_default().to_string();
+                let est = r.get::<i64, _>(2);
+                let sz = r.get::<i64, _>(3);
+                if let Some(tbl) = table_map.get_mut(&(s, t)) {
+                    tbl.row_count_estimate = est;
+                    tbl.size_bytes = sz;
+                }
+            }
+        }
     }
 
     // Columns

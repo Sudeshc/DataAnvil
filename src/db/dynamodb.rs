@@ -173,9 +173,10 @@ impl DynamoDbClient {
         let mut raw = Vec::new();
         if self.use_tls {
             let connector = build_tls_connector(&self.profile)?;
+            let tls_domain = self.profile.host.trim();
             let mut tls = connector
-                .connect(&self.host, tcp)
-                .map_err(|e| format!("DynamoDB TLS handshake failed: {}", e))?;
+                .connect(tls_domain, tcp)
+                .map_err(|e| format!("DynamoDB TLS handshake failed ({}): {}", tls_domain, e))?;
             tls.write_all(req.as_bytes())
                 .map_err(|e| format!("DynamoDB write error: {}", e))?;
             tls.read_to_end(&mut raw)
@@ -206,14 +207,21 @@ impl DynamoDbClient {
 
         let mut tables = Vec::new();
         let mut indexes = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
 
         for tname in names {
-            let desc = self
-                .call_api("DescribeTable", serde_json::json!({ "TableName": tname }))
-                .ok();
+            let desc = if Instant::now() < deadline {
+                self.call_api("DescribeTable", serde_json::json!({ "TableName": tname }))
+                    .ok()
+            } else {
+                None
+            };
             let tbl_obj = desc.as_ref().and_then(|d| d.get("Table"));
             let item_count = tbl_obj
                 .and_then(|t| t.get("ItemCount"))
+                .and_then(|v| v.as_i64());
+            let size_bytes = tbl_obj
+                .and_then(|t| t.get("TableSizeBytes"))
                 .and_then(|v| v.as_i64());
 
             let pk_names: Vec<String> = tbl_obj
@@ -291,6 +299,7 @@ impl DynamoDbClient {
                 name: tname,
                 is_view: false,
                 row_count_estimate: item_count,
+                size_bytes,
                 columns,
                 ddl: desc.map(|d| serde_json::to_string_pretty(&d).unwrap_or_default()),
             });

@@ -778,8 +778,49 @@ pub struct TableMeta {
     pub name: String,
     pub is_view: bool,
     pub row_count_estimate: Option<i64>,
+    #[serde(default)]
+    pub size_bytes: Option<i64>,
     pub columns: Vec<ColumnMeta>,
     pub ddl: Option<String>,
+}
+
+/// Formats a row/document count compactly for sidebar & header badges (e.g., `14.2K`, `3.1M`).
+pub fn format_compact_count(n: i64) -> String {
+    if n < 0 {
+        return "0".into();
+    }
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Formats byte sizes compactly for sidebar & header badges (e.g., `4.8 MB`, `1.2 GB`).
+pub fn format_compact_bytes(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "0 B".into();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.1} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
 }
 
 impl TableMeta {

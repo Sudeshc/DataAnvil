@@ -216,22 +216,13 @@ pub fn introspect_sqlite(conn: &Connection, db_label: &str) -> Result<SchemaGrap
             );
         }
 
-        let row_count_estimate = if !is_view {
-            conn.query_row(
-                &format!("SELECT COUNT(*) FROM \"{}\"", escaped),
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .ok()
-        } else {
-            None
-        };
-
+        // Pure metadata-only introspection: never run `SELECT COUNT(*)` full table scans on connect!
         tables.push(TableMeta {
             schema: "main".into(),
             name: table_name,
             is_view,
-            row_count_estimate,
+            row_count_estimate: None,
+            size_bytes: None,
             columns,
             ddl: table_ddl,
         });

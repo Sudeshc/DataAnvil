@@ -103,9 +103,10 @@ impl ElasticsearchClient {
         let mut raw = Vec::new();
         if self.use_tls {
             let connector = build_tls_connector(&self.profile)?;
+            let tls_domain = self.profile.host.trim();
             let mut tls = connector
-                .connect(&self.host, tcp)
-                .map_err(|e| format!("Elasticsearch TLS handshake failed: {}", e))?;
+                .connect(tls_domain, tcp)
+                .map_err(|e| format!("Elasticsearch TLS handshake failed ({}): {}", tls_domain, e))?;
             tls.write_all(req.as_bytes())
                 .map_err(|e| format!("ES write error: {}", e))?;
             tls.read_to_end(&mut raw)
@@ -140,7 +141,7 @@ impl ElasticsearchClient {
             .unwrap_or("Elasticsearch");
 
         let indices = self
-            .http_json("GET", "/_cat/indices?format=json", None)
+            .http_json("GET", "/_cat/indices?format=json&bytes=b", None)
             .ok()
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
@@ -157,6 +158,10 @@ impl ElasticsearchClient {
             }
             let docs_count = idx
                 .get("docs.count")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<i64>().ok());
+            let store_bytes = idx
+                .get("store.size")
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse::<i64>().ok());
 
@@ -197,6 +202,7 @@ impl ElasticsearchClient {
                 name: name.to_string(),
                 is_view: false,
                 row_count_estimate: docs_count,
+                size_bytes: store_bytes,
                 columns,
                 ddl: Some(format!(
                     "// Elasticsearch Index `{}` ({} docs)\n// Run SQL: SELECT * FROM {} LIMIT 50;\n// Or native DSL: GET /{}/_search {{ \"query\": {{ \"match_all\": {{}} }} }}",

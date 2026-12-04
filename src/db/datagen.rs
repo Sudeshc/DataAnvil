@@ -471,6 +471,7 @@ mod tests {
             name: "suppliers".into(),
             is_view: false,
             row_count_estimate: Some(0),
+            size_bytes: None,
             columns: vec![
                 ColumnMeta {
                     name: "supplier_id".into(),

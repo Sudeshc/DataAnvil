@@ -103,9 +103,12 @@ impl ClickHouseClient {
             std_tcp
                 .set_nonblocking(false)
                 .map_err(|e| format!("TCP blocking error: {}", e))?;
+            let _ = std_tcp.set_read_timeout(Some(Duration::from_secs(20)));
+            let _ = std_tcp.set_write_timeout(Some(Duration::from_secs(10)));
+            let tls_domain = self.profile.host.trim();
             let mut tls = connector
-                .connect(&self.host, std_tcp)
-                .map_err(|e| format!("ClickHouse TLS handshake failed: {}", e))?;
+                .connect(tls_domain, std_tcp)
+                .map_err(|e| format!("ClickHouse TLS handshake failed ({}): {}", tls_domain, e))?;
             use std::io::{Read, Write};
             tls.write_all(req.as_bytes())
                 .map_err(|e| format!("ClickHouse TLS write error: {}", e))?;
@@ -159,7 +162,7 @@ impl ClickHouseClient {
         };
 
         let tbl_sql = format!(
-            "SELECT database, name, engine, total_rows, create_table_query \
+            "SELECT database, name, engine, total_rows, total_bytes, create_table_query \
              FROM system.tables \
              WHERE {} \
              ORDER BY database, name FORMAT JSONCompact",
@@ -203,13 +206,14 @@ impl ClickHouseClient {
 
         let mut tables = Vec::new();
         for r in tbl_res.rows {
-            if r.len() >= 5 {
+            if r.len() >= 6 {
                 let schema = r[0].display_text();
                 let name = r[1].display_text();
                 let engine = r[2].display_text();
                 let is_view = engine.contains("View");
                 let row_est = r[3].as_f64().map(|n| n as i64);
-                let ddl = r[4].display_text();
+                let size_est = r[4].as_f64().map(|n| n as i64);
+                let ddl = r[5].display_text();
                 let columns = cols_by_table
                     .remove(&(schema.clone(), name.clone()))
                     .unwrap_or_default();
@@ -218,6 +222,7 @@ impl ClickHouseClient {
                     name,
                     is_view,
                     row_count_estimate: row_est,
+                    size_bytes: size_est,
                     columns,
                     ddl: if ddl.is_empty() { None } else { Some(ddl) },
                 });
