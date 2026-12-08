@@ -276,6 +276,7 @@ impl CassandraClient {
                 self.keyspace.clone()
             },
             server_version: format!("Cassandra {}", ver),
+            schemas: databases.clone(),
             databases,
             tables,
             foreign_keys: Vec::new(),

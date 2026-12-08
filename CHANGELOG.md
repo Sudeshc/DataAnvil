@@ -2,6 +2,33 @@
 
 All notable changes to **DataAnvil** are documented in this file.
 
+## [1.2.0] - 2026-12-08
+
+### Added
+- **Modern Studio Unified UI & Workspace Redesign**:
+  - Empty-by-default Studio startup canvas with symmetric Quick Action cards, universal closable workspace tabs (`Ctrl+W`, middle-click, `Close All`), horizontal scrollable tab strip, and single-row Unified Top Bar (`Ctrl+K` Command Bar, active connection switcher, Read-Only guard, Inspector toggle).
+  - Multi-Connection Explorer Scope Switcher (`All` or focus any single connected server) and sharpened cross-OS fonts (Windows/macOS/Linux).
+  - **4-View Data Switcher (`Table | Tree | JSON | Record`)**: Adds DBeaver-style Vertical Record View alongside Table Grid, Studio 3T Hierarchical Tree View, and Pretty JSON View, plus Live Auto-Refresh (`Off / 5s / 10s / 30s`) and FK Back/Forward (`←` / `→`) navigation.
+- **MongoDB Stage-by-Stage Aggregation Pipeline Builder** (`src/agg_builder.rs`):
+  - Visual multi-stage pipeline editor (`$match`, `$group`, `$project`, `$sort`, `$limit`, `$unwind`, `$lookup`, `$addFields`, `$count`) with per-stage **Preview** up to stage *N*, **Run Full Pipeline**, **Open in Shell**, and **Export Code**.
+- **6-Language Query-to-Code Generator** (`src/codegen.rs`):
+  - One-click driver code generation from SQL or MongoDB queries into **Python**, **Node.js**, **Rust**, **Go**, **Java**, and **C#**.
+- **Universal Multi-Object Copy/Paste & NoSQL ↔ SQL Auto-Schema Engine**:
+  - Multi-select (`Ctrl+Click`) and copy 1 or more tables/collections from the Explorer or Database Overview (`Ctrl+C` / `Ctrl+V`) and paste within the same DB, across DBs, or across different database engines via the **Paste Objects Modal** (Structure + Data or Structure Only, editable target names, index copying).
+  - **Auto-Schema (NoSQL → SQL)** & **Auto-Document (SQL → NoSQL)**: Automatically infers SQL column types (`BOOLEAN`, `BIGINT`, `DOUBLE PRECISION`, `JSONB`/`LONGTEXT`/`NVARCHAR(MAX)`, `_id` PK) from schema-less NoSQL documents, auto-creates missing target schemas/databases, preserves SQL JSON/JSONB columns as true nested BSON sub-documents in MongoDB, and supports native Redis, Elasticsearch, and CouchDB targets.
+  - **Paste JSON Row(s) / Document(s) Modal** & **Multi-Line Cell / JSON Popup Editor Modal** (`Format JSON`, `Minify JSON`, `Copy`, `Set NULL`, `Stage Update`).
+- **Proper Multi-Database & Schema Hierarchy in Explorer**:
+  - Blank-by-default `Database (optional)` in new connections so PostgreSQL, MySQL/MariaDB, SQL Server, MongoDB, ClickHouse, etc. display **all databases & schemas** unless a single database is explicitly chosen in the connection profile.
+  - Full schema discovery including empty schemas (`pg_namespace`, `sys.schemas`), live database switching (`DbCommand::SwitchDatabase`) for PostgreSQL & SQL Server, and nested `Tables`, `Views`, and `Triggers` under their owning schema/database.
+- **3-Subtab DBA Server Admin Console**:
+  - **Sessions & Storage** (live active queries + `Kill` + disk share), **Databases Manager** (Create/Drop databases, Open Overview, Paste Objects), and **Server Variables & Config** (searchable server settings with click-to-copy).
+
+### Fixed
+- **SQL Server DMV Row Count Fan-Out**: Fixed 3× row count multiplication on SQL Server tables with `NVARCHAR(MAX)` / LOB columns by pre-aggregating `sys.allocation_units` by `container_id` before summing partition rows.
+- **PostgreSQL Un-Analyzed Table Row Counts**: Joined `pg_stat_user_tables.n_live_tup` as an O(1) fallback so newly populated tables show real counts before `ANALYZE`.
+- **27-Screen Live GPU UI Audit Fixes**: Resolved `egui` `horizontal_wrapped` + `right_to_left` layout collisions and vertical box expansion across Table Browser, SQL Workbench, Results Pane, Aggregation Builder, Document Tree Viewer, Connections Hub, Database Overview, Data Transfer, Server Admin, and Users & Roles; fixed `segmented_pill` ordering and Light Theme pill contrast; replaced missing-glyph non-BMP emojis.
+- **Redis Quoted Schema Identifier Parsing**: Stripped quotes per segment on schema-qualified Redis queries (`"db0"."prefix"`).
+
 ## [1.1.2] - 2026-12-03
 
 ### Fixed

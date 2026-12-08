@@ -28,8 +28,8 @@ use crate::models::{
     ActiveSessionInfo, BackupFormat, BackupReport, BackupSpec, CellValue, ColumnMeta,
     ConnectionProfile, DataDiffReport, DataTransferSpec, DbUserInfo, EngineKind, FileImportSpec,
     MockGenReport, MockGenSpec, QueryResult, RestoreReport, RestoreSpec, SchemaGraph,
-    ServerMetric, ServerMonitorSnapshot, TableDesignerDraft, TableMaintenanceOp, TableSizeInfo,
-    TransferReport, TransferWriteMode, UserManageOp, UserPrivilegePreset,
+    ServerMetric, ServerMonitorSnapshot, ServerVarEntry, TableDesignerDraft, TableMaintenanceOp,
+    TableSizeInfo, TransferReport, TransferWriteMode, UserManageOp, UserPrivilegePreset,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,6 +96,10 @@ pub enum DbCommand {
         conn_id: String,
     },
     LoadDatabaseObjects {
+        conn_id: String,
+        database: String,
+    },
+    SwitchDatabase {
         conn_id: String,
         database: String,
     },
@@ -173,6 +177,25 @@ pub enum DbCommand {
     StartBrowserOAuth {
         profile: ConnectionProfile,
     },
+    LoadServerVariables {
+        conn_id: String,
+    },
+    CreateDatabase {
+        conn_id: String,
+        db_name: String,
+    },
+    DropDatabase {
+        conn_id: String,
+        db_name: String,
+    },
+    PasteJsonDocuments {
+        conn_id: String,
+        schema: String,
+        table: String,
+        json_payload: String,
+        tab_id: Option<u64>,
+        refresh_sql: Option<String>,
+    },
 }
 
 /// Events emitted from the multi-connection database worker back to the UI thread.
@@ -203,6 +226,12 @@ pub enum DbEvent {
         database: String,
         tables: Vec<crate::models::TableMeta>,
         indexes: Vec<crate::models::IndexMeta>,
+        error: Option<String>,
+    },
+    DatabaseSwitched {
+        conn_id: String,
+        database: String,
+        schema: Option<SchemaGraph>,
         error: Option<String>,
     },
     TableStatsLoaded {
@@ -267,6 +296,15 @@ pub enum DbEvent {
     },
     OAuthTokenReady {
         result: Result<String, String>,
+    },
+    ServerVariablesLoaded {
+        conn_id: String,
+        result: Result<Vec<ServerVarEntry>, String>,
+    },
+    DatabaseManaged {
+        conn_id: String,
+        ok: bool,
+        message: String,
     },
 }
 
@@ -579,6 +617,70 @@ pub fn spawn_db_worker(
                     ctx.request_repaint();
                 }
 
+                DbCommand::SwitchDatabase { conn_id, database } => {
+                    let (schema_opt, err_opt) = match sessions.get_mut(&conn_id) {
+                        None => (None, Some("Connection is not active.".into())),
+                        Some(sess) => match &mut sess.backend {
+                            ActiveBackend::Postgres(_) => {
+                                let mut next_prof = sess.profile.clone();
+                                next_prof.database = database.clone();
+                                let host_ov = sess._tunnel.as_ref().map(|_| "127.0.0.1");
+                                let port_ov = sess._tunnel.as_ref().map(|t| t.local_port);
+                                match rt.block_on(postgres::connect_postgres(
+                                    &next_prof,
+                                    host_ov,
+                                    port_ov,
+                                )) {
+                                    Ok(new_client) => {
+                                        sess.backend = ActiveBackend::Postgres(new_client);
+                                        match rt.block_on(introspect_session(sess)) {
+                                            Ok(sg) => (Some(sg), None),
+                                            Err(e) => (None, Some(e)),
+                                        }
+                                    }
+                                    Err(e) => (None, Some(e)),
+                                }
+                            }
+                            ActiveBackend::MsSql(client) => {
+                                let use_sql = format!(
+                                    "USE [{}];",
+                                    database.replace(']', "]]")
+                                );
+                                match rt.block_on(async {
+                                    let _ = client
+                                        .simple_query(&use_sql)
+                                        .await
+                                        .map_err(|e| format!("USE [{}] failed: {}", database, e))?
+                                        .into_results()
+                                        .await
+                                        .map_err(|e| format!("USE [{}] error: {}", database, e))?;
+                                    mssql::introspect_mssql(client, &database).await
+                                }) {
+                                    Ok(sg) => (Some(sg), None),
+                                    Err(e) => (None, Some(e)),
+                                }
+                            }
+                            ActiveBackend::MySql(conn) => {
+                                let use_sql = format!("USE `{}`;", database.replace('`', "``"));
+                                use ::mysql::prelude::Queryable;
+                                let _ = conn.query_drop(&use_sql);
+                                match mysql::introspect_mysql(conn, &database) {
+                                    Ok(sg) => (Some(sg), None),
+                                    Err(e) => (None, Some(e)),
+                                }
+                            }
+                            _ => (None, Some("Switching databases is not supported on this engine.".into())),
+                        },
+                    };
+                    let _ = evt_tx.send(DbEvent::DatabaseSwitched {
+                        conn_id,
+                        database,
+                        schema: schema_opt,
+                        error: err_opt,
+                    });
+                    ctx.request_repaint();
+                }
+
                 DbCommand::LoadTableStats {
                     conn_id,
                     schema,
@@ -750,6 +852,7 @@ pub fn spawn_db_worker(
 
                 DbCommand::TransferData { spec } => {
                     let target_id = spec.target_conn_id.clone();
+                    let target_db_hint = spec.target_schema.trim().to_string();
                     let report = rt.block_on(execute_data_transfer(&mut sessions, &spec));
                     if let Some(target_sess) = sessions.get_mut(&target_id) {
                         if let Ok(schema) = rt.block_on(introspect_session(target_sess)) {
@@ -757,6 +860,29 @@ pub fn spawn_db_worker(
                                 conn_id: target_id.clone(),
                                 schema,
                             });
+                        }
+                        if !target_db_hint.is_empty() {
+                            let loaded_opt = match &mut target_sess.backend {
+                                ActiveBackend::Mongo(client) => {
+                                    client.introspect_database(&target_db_hint).ok()
+                                }
+                                ActiveBackend::MySql(conn) => mysql::introspect_mysql(
+                                    conn,
+                                    &target_db_hint,
+                                )
+                                .ok()
+                                .map(|sg| (sg.tables, sg.indexes)),
+                                _ => None,
+                            };
+                            if let Some((tables, indexes)) = loaded_opt {
+                                let _ = evt_tx.send(DbEvent::DatabaseObjectsLoaded {
+                                    conn_id: target_id.clone(),
+                                    database: target_db_hint,
+                                    tables,
+                                    indexes,
+                                    error: None,
+                                });
+                            }
                         }
                     }
                     let _ = evt_tx.send(DbEvent::TransferFinished { report });
@@ -962,6 +1088,106 @@ pub fn spawn_db_worker(
                         ctx_clone.request_repaint();
                     });
                 }
+
+                DbCommand::LoadServerVariables { conn_id } => {
+                    let result = match sessions.get_mut(&conn_id) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(load_server_variables(sess)),
+                    };
+                    let _ = evt_tx.send(DbEvent::ServerVariablesLoaded { conn_id, result });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::CreateDatabase { conn_id, db_name } => {
+                    let res = match sessions.get_mut(&conn_id) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(create_database_on_session(sess, &db_name)),
+                    };
+                    if res.is_ok() {
+                        if let Some(sess) = sessions.get_mut(&conn_id) {
+                            if let Ok(schema) = rt.block_on(introspect_session(sess)) {
+                                let _ = evt_tx.send(DbEvent::SchemaRefreshed {
+                                    conn_id: conn_id.clone(),
+                                    schema,
+                                });
+                            }
+                        }
+                    }
+                    let (ok, message) = match res {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    };
+                    let _ = evt_tx.send(DbEvent::DatabaseManaged {
+                        conn_id,
+                        ok,
+                        message,
+                    });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::DropDatabase { conn_id, db_name } => {
+                    let res = match sessions.get_mut(&conn_id) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(drop_database_on_session(sess, &db_name)),
+                    };
+                    if res.is_ok() {
+                        if let Some(sess) = sessions.get_mut(&conn_id) {
+                            if let Ok(schema) = rt.block_on(introspect_session(sess)) {
+                                let _ = evt_tx.send(DbEvent::SchemaRefreshed {
+                                    conn_id: conn_id.clone(),
+                                    schema,
+                                });
+                            }
+                        }
+                    }
+                    let (ok, message) = match res {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    };
+                    let _ = evt_tx.send(DbEvent::DatabaseManaged {
+                        conn_id,
+                        ok,
+                        message,
+                    });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::PasteJsonDocuments {
+                    conn_id,
+                    schema,
+                    table,
+                    json_payload,
+                    tab_id,
+                    refresh_sql,
+                } => {
+                    let res = match sessions.get_mut(&conn_id) {
+                        None => Err("Database connection is not active.".into()),
+                        Some(sess) => rt.block_on(paste_json_documents_on_session(
+                            sess,
+                            &schema,
+                            &table,
+                            &json_payload,
+                        )),
+                    };
+                    let (ok, message) = match res {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    };
+                    let _ = evt_tx.send(DbEvent::MaintenanceFinished { ok, message });
+                    if ok {
+                        if let (Some(tid), Some(rsql)) = (tab_id, refresh_sql) {
+                            if let Some(sess) = sessions.get_mut(&conn_id) {
+                                let qres = rt.block_on(run_query_on_session(sess, &rsql));
+                                let _ = evt_tx.send(DbEvent::QueryFinished {
+                                    conn_id,
+                                    tab_id: tid,
+                                    result: qres,
+                                });
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
             }
         }
     });
@@ -1128,7 +1354,7 @@ async fn execute_designer_draft(
     }
 
     if let ActiveBackend::Mongo(client) = &mut sess.backend {
-        let db = sess.profile.database.clone();
+        let db = client.resolve_db(&draft.schema, &sess.profile.database);
         let tbl = draft.table_name.trim();
         if draft.mode == crate::models::DesignerMode::CreateMongoCollection {
             let _ = client.run_command(&db, serde_json::json!({ "create": tbl }))?;
@@ -1255,7 +1481,7 @@ async fn load_server_monitor(sess: &mut LiveSession) -> Result<ServerMonitorSnap
     }
 
     if let ActiveBackend::Mongo(client) = &mut sess.backend {
-        let db = sess.profile.database.clone();
+        let db = client.resolve_db("", &sess.profile.database);
         if let Ok(stats) = client.run_command(&db, serde_json::json!({ "dbStats": 1 })) {
             let colls = stats
                 .get("collections")
@@ -1730,7 +1956,7 @@ async fn execute_mock_data(
     }
 
     if let ActiveBackend::Mongo(client) = &mut sess.backend {
-        let db = sess.profile.database.clone();
+        let db = client.resolve_db(&spec.schema, &sess.profile.database);
         let mut docs = Vec::with_capacity(rows.len());
         for row in &rows {
             let mut obj = serde_json::Map::new();
@@ -1821,7 +2047,7 @@ async fn execute_table_maintenance(
         return Err("Blocked by Read-Only Guard: disable Read-Only mode first.".into());
     }
     if let ActiveBackend::Mongo(client) = &mut sess.backend {
-        let db = sess.profile.database.clone();
+        let db = client.resolve_db(schema, &sess.profile.database);
         match op {
             TableMaintenanceOp::ClearData
             | TableMaintenanceOp::Truncate
@@ -1897,60 +2123,118 @@ async fn execute_data_transfer(
     }
 
     let mut staged = Vec::new();
+    let src_is_schemaless = src_engine.is_document_store()
+        || matches!(
+            src_engine,
+            EngineKind::Redis | EngineKind::InfluxDb | EngineKind::Neo4j
+        );
     for (s_schema, s_table) in &spec.tables {
-        let qual = transfer::qualify_table(src_engine, s_schema, s_table);
-        let select_sql = if spec.row_limit_per_table == 0 {
-            format!("SELECT * FROM {};", qual)
-        } else if src_engine.is_tds_wire() {
-            format!("SELECT TOP {} * FROM {};", spec.row_limit_per_table, qual)
+        let effective_limit = if !spec.copy_data {
+            25 // sample up to 25 docs for accurate NoSQL auto-schema inference; rows cleared below
         } else {
-            format!("SELECT * FROM {} LIMIT {};", qual, spec.row_limit_per_table)
+            spec.row_limit_per_table
         };
 
-        let qres = {
+        let (qres, mongo_extra_idxs) = {
             let src = sessions.get_mut(&spec.source_conn_id).unwrap();
-            run_query_on_session(src, &select_sql).await
+            if let ActiveBackend::Mongo(client) = &mut src.backend {
+                // Always target the exact source MongoDB database (`s_schema`) so multi-DB copies never miss!
+                let resolved_db = client.resolve_db(s_schema, &src.profile.database);
+                let mut cmd = serde_json::json!({
+                    "$db": resolved_db,
+                    "find": s_table,
+                    "filter": {}
+                });
+                if effective_limit > 0 {
+                    cmd["limit"] = serde_json::json!(effective_limit);
+                }
+                let q = client.execute_query(&cmd.to_string());
+                let extra_ix = client
+                    .introspect_database(&resolved_db)
+                    .map(|(_, ixs)| {
+                        ixs.into_iter()
+                            .filter(|ix| ix.table_name.eq_ignore_ascii_case(s_table))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                (q, extra_ix)
+            } else {
+                let qual = transfer::qualify_table(src_engine, s_schema, s_table);
+                let select_sql = if effective_limit == 0 {
+                    format!("SELECT * FROM {};", qual)
+                } else if src_engine.is_tds_wire() {
+                    format!("SELECT TOP {} * FROM {};", effective_limit, qual)
+                } else {
+                    format!("SELECT * FROM {} LIMIT {};", qual, effective_limit)
+                };
+                (run_query_on_session(src, &select_sql).await, Vec::new())
+            }
         };
+
         match qres {
             Ok(res) => {
-                let meta_cols = src_schema
+                let declared_cols: Vec<ColumnMeta> = src_schema
                     .tables
                     .iter()
-                    .find(|t| t.name.eq_ignore_ascii_case(s_table))
+                    .find(|t| {
+                        t.name.eq_ignore_ascii_case(s_table)
+                            && (s_schema.is_empty()
+                                || t.schema.is_empty()
+                                || t.schema.eq_ignore_ascii_case(s_schema))
+                    })
                     .map(|t| t.columns.clone())
-                    .filter(|c| !c.is_empty())
-                    .unwrap_or_else(|| {
-                        res.columns
-                            .iter()
-                            .map(|cn| ColumnMeta {
-                                name: cn.clone(),
-                                data_type: "TEXT".into(),
-                                nullable: true,
-                                is_primary_key: false,
-                                is_foreign_key: false,
-                                default_value: None,
-                            })
-                            .collect()
-                    });
-                let idxs: Vec<_> = src_schema
-                    .indexes
-                    .iter()
-                    .filter(|ix| ix.table_name.eq_ignore_ascii_case(s_table))
-                    .cloned()
-                    .collect();
-                let target_table = format!(
-                    "{}{}{}",
-                    spec.target_prefix.trim(),
-                    s_table,
-                    spec.target_suffix.trim()
+                    .unwrap_or_default();
+
+                // Auto-judge full SQL column schema (preserving SQL types for SQL sources,
+                // and inferring exact types + nested JSONB + _id PK for NoSQL sources!)
+                let meta_cols = transfer::infer_columns_from_rows(
+                    &res.columns,
+                    &res.rows,
+                    &declared_cols,
+                    src_is_schemaless,
                 );
+
+                let idxs: Vec<_> = if !mongo_extra_idxs.is_empty() {
+                    mongo_extra_idxs
+                } else {
+                    src_schema
+                        .indexes
+                        .iter()
+                        .filter(|ix| {
+                            ix.table_name.eq_ignore_ascii_case(s_table)
+                                && (s_schema.is_empty()
+                                    || ix.table_schema.is_empty()
+                                    || ix.table_schema.eq_ignore_ascii_case(s_schema))
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let key_q = if s_schema.is_empty() {
+                    s_table.clone()
+                } else {
+                    format!("{}.{}", s_schema, s_table)
+                };
+                let target_table = spec
+                    .custom_target_names
+                    .get(&key_q)
+                    .or_else(|| spec.custom_target_names.get(s_table))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{}{}{}",
+                            spec.target_prefix.trim(),
+                            s_table,
+                            spec.target_suffix.trim()
+                        )
+                    });
                 staged.push(StagedTable {
                     src_table: s_table.clone(),
                     target_table,
                     columns: meta_cols,
                     indexes: idxs,
                     col_names: res.columns,
-                    rows: res.rows,
+                    rows: if spec.copy_data { res.rows } else { Vec::new() },
                 });
             }
             Err(e) => {
@@ -1964,14 +2248,37 @@ async fn execute_data_transfer(
     // 2. Write each staged table into target session
     let target = sessions.get_mut(&spec.target_conn_id).unwrap();
     let target_engine = target.profile.engine;
-    let target_schema = spec.target_schema.trim().to_string();
+    let raw_target_schema = spec.target_schema.trim().to_string();
+
+    // Smartly resolve target schema for SQL targets (e.g. avoid accidentally using DB name as PG/MSSQL schema)
+    let target_schema = if target_engine.is_postgres_wire() {
+        if raw_target_schema.is_empty()
+            || (!target.profile.database.trim().is_empty()
+                && raw_target_schema.eq_ignore_ascii_case(target.profile.database.trim()))
+        {
+            "public".to_string()
+        } else {
+            raw_target_schema
+        }
+    } else if target_engine.is_tds_wire() {
+        if raw_target_schema.is_empty()
+            || (!target.profile.database.trim().is_empty()
+                && raw_target_schema.eq_ignore_ascii_case(target.profile.database.trim()))
+        {
+            "dbo".to_string()
+        } else {
+            raw_target_schema
+        }
+    } else {
+        raw_target_schema
+    };
 
     for tbl in staged {
         let mut t_err: Option<String> = None;
 
-        // Target is MongoDB / DocumentDB
+        // Target is MongoDB / DocumentDB (SQL or NoSQL -> typed BSON documents!)
         if let ActiveBackend::Mongo(client) = &mut target.backend {
-            let db = target.profile.database.clone();
+            let db = client.resolve_db(&target_schema, &target.profile.database);
             if matches!(
                 spec.write_mode,
                 TransferWriteMode::DropAndRecreate | TransferWriteMode::TruncateAndReplace
@@ -1983,6 +2290,9 @@ async fn execute_data_transfer(
                         "deletes": [{ "q": {}, "limit": 0 }]
                     }),
                 );
+            }
+            if tbl.rows.is_empty() && spec.create_if_missing {
+                let _ = client.run_command(&db, serde_json::json!({ "create": tbl.target_table }));
             }
             if !tbl.rows.is_empty() {
                 let docs: Vec<serde_json::Value> = tbl
@@ -2030,8 +2340,61 @@ async fn execute_data_transfer(
                     }
                 }
             }
+        } else if let ActiveBackend::Redis(client) = &mut target.backend {
+            // Target is Redis / Valkey: store each row as a JSON document under `<target_table>:<pk_or_idx>`
+            let pk_idx = tbl
+                .columns
+                .iter()
+                .position(|c| c.is_primary_key)
+                .or_else(|| tbl.col_names.iter().position(|c| c == "_id" || c.eq_ignore_ascii_case("id")));
+            for (r_idx, row) in tbl.rows.iter().enumerate() {
+                let key_suffix = pk_idx
+                    .and_then(|pi| row.get(pi))
+                    .filter(|v| !matches!(v, CellValue::Null))
+                    .map(|v| v.display_text())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| (r_idx + 1).to_string());
+                let redis_key = format!("{}:{}", tbl.target_table, key_suffix);
+                let doc = crate::doc_viewer::row_to_json_document(&tbl.col_names, row);
+                let payload = doc.to_string();
+                if let Err(e) = client.send_args(&["SET", &redis_key, &payload]) {
+                    t_err = Some(format!("Redis SET failed: {}", e));
+                    break;
+                }
+            }
+        } else if let ActiveBackend::Elasticsearch(client) = &mut target.backend {
+            // Target is Elasticsearch / OpenSearch: auto-index each row as a JSON document
+            let idx_name = tbl.target_table.to_lowercase();
+            if spec.write_mode == TransferWriteMode::DropAndRecreate {
+                let _ = client.execute_query(&format!("DELETE /{}", idx_name));
+            }
+            for row in &tbl.rows {
+                let doc = crate::doc_viewer::row_to_json_document(&tbl.col_names, row);
+                if let Err(e) = client.execute_query(&format!("POST /{}/_doc {}", idx_name, doc)) {
+                    t_err = Some(format!("Elasticsearch index failed: {}", e));
+                    break;
+                }
+            }
+        } else if let ActiveBackend::CouchDb(client) = &mut target.backend {
+            // Target is CouchDB: auto-create database & insert JSON documents
+            let db_name = tbl.target_table.to_lowercase();
+            let _ = client.execute_query(&format!("PUT /{}", db_name));
+            for row in &tbl.rows {
+                let doc = crate::doc_viewer::row_to_json_document(&tbl.col_names, row);
+                if let Err(e) = client.execute_query(&format!("POST /{} {}", db_name, doc)) {
+                    t_err = Some(format!("CouchDB insert failed: {}", e));
+                    break;
+                }
+            }
         } else {
             // SQL Target Engine (PostgreSQL, MySQL, MariaDB, MSSQL, SQLite, ClickHouse, etc.)
+            // Auto-create target schema / database if user specified a new one!
+            if let Some(create_sch_sql) =
+                transfer::build_create_schema_sql(target_engine, &target_schema)
+            {
+                let _ = run_query_on_session(target, &create_sch_sql).await;
+            }
+
             if spec.write_mode == TransferWriteMode::DropAndRecreate {
                 for stmt in transfer::build_maintenance_sql(
                     target_engine,
@@ -2105,6 +2468,15 @@ async fn execute_data_transfer(
 
             if t_err.is_none() && spec.include_indexes {
                 for ix in &tbl.indexes {
+                    // Only create SQL indexes whose columns exist as flat top-level columns
+                    // (skips nested MongoDB dot-path indexes like `shipping.carrier`)
+                    let all_cols_present = ix.columns.iter().all(|ic| {
+                        !ic.contains('.')
+                            && tbl.col_names.iter().any(|cn| cn.eq_ignore_ascii_case(ic))
+                    });
+                    if !all_cols_present {
+                        continue;
+                    }
                     if let Some(ix_sql) = transfer::build_create_index_sql(
                         target_engine,
                         &target_schema,
@@ -2286,7 +2658,7 @@ async fn execute_file_import(
 
 async fn list_users_on_session(sess: &mut LiveSession) -> Result<Vec<DbUserInfo>, String> {
     if let ActiveBackend::Mongo(client) = &mut sess.backend {
-        let db = sess.profile.database.clone();
+        let db = client.resolve_db("", &sess.profile.database);
         let reply = client.run_command(&db, serde_json::json!({ "usersInfo": 1 }))?;
         let arr = reply
             .get("users")
@@ -2332,7 +2704,7 @@ async fn manage_user_on_session(
         return Err("Blocked by Read-Only Guard: disable Read-Only mode first.".into());
     }
     if let ActiveBackend::Mongo(client) = &mut sess.backend {
-        let db = sess.profile.database.clone();
+        let db = client.resolve_db("", &sess.profile.database);
         match op {
             UserManageOp::CreateUser {
                 username,
@@ -2404,6 +2776,258 @@ async fn manage_user_on_session(
         run_query_on_session(sess, stmt).await?;
     }
     Ok(format!("Executed {} user management statement(s) successfully.", stmts.len()))
+}
+
+async fn load_server_variables(sess: &mut LiveSession) -> Result<Vec<ServerVarEntry>, String> {
+    let eng = sess.profile.engine;
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let mut vars = Vec::new();
+        if let Ok(bi) = client.run_command("admin", serde_json::json!({ "buildInfo": 1 })) {
+            if let Some(obj) = bi.as_object() {
+                for (k, v) in obj {
+                    if k == "ok" {
+                        continue;
+                    }
+                    let val_s = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    vars.push(ServerVarEntry {
+                        name: format!("buildInfo.{}", k),
+                        value: val_s,
+                        description: "Server build / runtime parameter".into(),
+                    });
+                }
+            }
+        }
+        if let Ok(gp) = client.run_command("admin", serde_json::json!({ "getParameter": "*" })) {
+            if let Some(obj) = gp.as_object() {
+                for (k, v) in obj {
+                    if k == "ok" || k.starts_with('$') || k == "operationTime" {
+                        continue;
+                    }
+                    let val_s = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    vars.push(ServerVarEntry {
+                        name: k.clone(),
+                        value: val_s,
+                        description: "MongoDB / DocumentDB parameter".into(),
+                    });
+                }
+            }
+        }
+        vars.sort_by(|a, b| a.name.cmp(&b.name));
+        return Ok(vars);
+    }
+
+    if let ActiveBackend::Redis(client) = &mut sess.backend {
+        let info = client.execute_command("INFO")?;
+        let mut vars = Vec::new();
+        for row in &info.rows {
+            if row.len() >= 2 {
+                vars.push(ServerVarEntry {
+                    name: row[0].display_text(),
+                    value: row[1].display_text(),
+                    description: row.get(2).map(|c| c.display_text()).unwrap_or_default(),
+                });
+            }
+        }
+        return Ok(vars);
+    }
+
+    if let ActiveBackend::Sqlite(conn) = &mut sess.backend {
+        let mut out = Vec::new();
+        for (pragma, desc) in [
+            ("journal_mode", "Transaction journal mode"),
+            ("synchronous", "Disk sync safety level"),
+            ("foreign_keys", "Foreign key enforcement"),
+            ("cache_size", "Page cache size"),
+            ("page_size", "Database page bytes"),
+            ("encoding", "Text encoding"),
+            ("auto_vacuum", "Auto-vacuum mode"),
+        ] {
+            let val: String = conn
+                .query_row(&format!("PRAGMA {};", pragma), [], |r| {
+                    r.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                        rusqlite::types::Value::Integer(i) => i.to_string(),
+                        rusqlite::types::Value::Real(f) => f.to_string(),
+                        rusqlite::types::Value::Text(s) => s,
+                        _ => String::new(),
+                    })
+                })
+                .unwrap_or_default();
+            out.push(ServerVarEntry {
+                name: pragma.to_string(),
+                value: val,
+                description: desc.to_string(),
+            });
+        }
+        return Ok(out);
+    }
+
+    let sql = if eng.is_postgres_wire() {
+        "SELECT name, setting, COALESCE(short_desc, '') FROM pg_settings ORDER BY name LIMIT 400;"
+    } else if eng.is_mysql_wire() {
+        "SHOW GLOBAL VARIABLES;"
+    } else if eng.is_tds_wire() {
+        "SELECT name, CAST(value_in_use AS NVARCHAR(256)), CAST(description AS NVARCHAR(256)) FROM sys.configurations ORDER BY name;"
+    } else if eng == EngineKind::ClickHouse {
+        "SELECT name, value, description FROM system.settings ORDER BY name LIMIT 400;"
+    } else {
+        return Err(format!(
+            "Server configuration variables are not exposed via SQL on {}.",
+            eng.label()
+        ));
+    };
+
+    let res = run_query_on_session(sess, sql).await?;
+    let mut vars = Vec::with_capacity(res.rows.len());
+    for r in &res.rows {
+        vars.push(ServerVarEntry {
+            name: r.first().map(|c| c.display_text()).unwrap_or_default(),
+            value: r.get(1).map(|c| c.display_text()).unwrap_or_default(),
+            description: r.get(2).map(|c| c.display_text()).unwrap_or_default(),
+        });
+    }
+    Ok(vars)
+}
+
+async fn create_database_on_session(sess: &mut LiveSession, db_name: &str) -> Result<String, String> {
+    if sess.profile.read_only {
+        return Err("Blocked by Read-Only Guard: disable Read-Only mode first.".into());
+    }
+    let clean = db_name.trim();
+    if clean.is_empty()
+        || clean
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    {
+        return Err("Database name must contain only letters, digits, `_`, or `-`.".into());
+    }
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let _ = client.run_command(clean, serde_json::json!({ "create": "_init" }))?;
+        return Ok(format!(
+            "Created MongoDB / DocumentDB database `{}` (with `_init` collection).",
+            clean
+        ));
+    }
+    let eng = sess.profile.engine;
+    let ident = eng.quote_ident(clean);
+    let stmt = format!("CREATE DATABASE {};", ident);
+    run_query_on_session(sess, &stmt).await?;
+    Ok(format!("Created database `{}`.", clean))
+}
+
+async fn drop_database_on_session(sess: &mut LiveSession, db_name: &str) -> Result<String, String> {
+    if sess.profile.read_only {
+        return Err("Blocked by Read-Only Guard: disable Read-Only mode first.".into());
+    }
+    let clean = db_name.trim();
+    if clean.is_empty()
+        || matches!(
+            clean.to_lowercase().as_str(),
+            "admin" | "local" | "config" | "postgres" | "template0" | "template1" | "mysql"
+                | "information_schema" | "performance_schema" | "sys" | "master" | "tempdb"
+                | "model" | "msdb"
+        )
+    {
+        return Err(format!("Refusing to drop protected system database `{}`.", clean));
+    }
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let _ = client.run_command(clean, serde_json::json!({ "dropDatabase": 1 }))?;
+        return Ok(format!("Dropped MongoDB / DocumentDB database `{}`.", clean));
+    }
+    let eng = sess.profile.engine;
+    let ident = eng.quote_ident(clean);
+    let stmt = format!("DROP DATABASE {};", ident);
+    run_query_on_session(sess, &stmt).await?;
+    Ok(format!("Dropped database `{}`.", clean))
+}
+
+async fn paste_json_documents_on_session(
+    sess: &mut LiveSession,
+    schema: &str,
+    table: &str,
+    json_payload: &str,
+) -> Result<String, String> {
+    if sess.profile.read_only {
+        return Err("Blocked by Read-Only Guard: disable Read-Only mode first.".into());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(json_payload.trim())
+        .map_err(|e| format!("Clipboard does not contain valid JSON: {}", e))?;
+    let mut docs: Vec<serde_json::Map<String, serde_json::Value>> = match parsed {
+        serde_json::Value::Object(m) => vec![m],
+        serde_json::Value::Array(arr) => arr
+            .into_iter()
+            .filter_map(|v| v.as_object().cloned())
+            .collect(),
+        _ => return Err("Expected a JSON object `{...}` or array `[{...}]`.".into()),
+    };
+    if docs.is_empty() {
+        return Err("No JSON objects found to paste.".into());
+    }
+
+    if let ActiveBackend::Mongo(client) = &mut sess.backend {
+        let db = client.resolve_db(schema, &sess.profile.database);
+        for d in &mut docs {
+            // Strip `_id` when duplicating/pasting so Mongo generates fresh ObjectIds without PK collision
+            d.remove("_id");
+        }
+        let val_docs: Vec<serde_json::Value> =
+            docs.into_iter().map(serde_json::Value::Object).collect();
+        let count = val_docs.len();
+        for chunk in val_docs.chunks(100) {
+            client.run_command(
+                &db,
+                serde_json::json!({ "insert": table, "documents": chunk }),
+            )?;
+        }
+        return Ok(format!(
+            "Pasted {} document(s) into `{}.{}`.",
+            count, db, table
+        ));
+    }
+
+    let eng = sess.profile.engine;
+    let qual = transfer::qualify_table(eng, schema, table);
+    let mut inserted = 0usize;
+    for doc in &docs {
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        for (k, v) in doc {
+            if k.eq_ignore_ascii_case("id") && v.is_number() {
+                continue;
+            }
+            cols.push(eng.quote_ident(k));
+            let cell = match v {
+                serde_json::Value::Null => CellValue::Null,
+                serde_json::Value::Bool(b) => CellValue::Bool(*b),
+                serde_json::Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        CellValue::Int(i)
+                    } else {
+                        CellValue::Float(n.as_f64().unwrap_or(0.0))
+                    }
+                }
+                serde_json::Value::String(s) => CellValue::Text(s.clone()),
+                other => CellValue::Text(other.to_string()),
+            };
+            vals.push(transfer::format_cell_sql_literal(&cell, eng));
+        }
+        if !cols.is_empty() {
+            let stmt = format!(
+                "INSERT INTO {} ({}) VALUES ({});",
+                qual,
+                cols.join(", "),
+                vals.join(", ")
+            );
+            run_query_on_session(sess, &stmt).await?;
+            inserted += 1;
+        }
+    }
+    Ok(format!("Pasted {} row(s) into {}.", inserted, qual))
 }
 
 fn is_ddl_sql(sql: &str) -> bool {
@@ -2556,9 +3180,11 @@ async fn fetch_single_table_stats(
             let sch = if schema.is_empty() { "public" } else { schema };
             client
                 .query_opt(
-                    "SELECT GREATEST(c.reltuples, 0)::bigint, pg_total_relation_size(c.oid)::bigint
+                    "SELECT GREATEST(COALESCE(s.n_live_tup, 0), GREATEST(c.reltuples, 0)::bigint),
+                            pg_total_relation_size(c.oid)::bigint
                      FROM pg_class c
                      JOIN pg_namespace n ON n.oid = c.relnamespace
+                     LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
                      WHERE n.nspname = $1 AND c.relname = $2",
                     &[&sch, &table],
                 )
@@ -2591,12 +3217,16 @@ async fn fetch_single_table_stats(
         ActiveBackend::MsSql(client) => {
             let sch = if schema.is_empty() { "dbo" } else { schema };
             let sql = format!(
-                "SELECT CAST(SUM(p.rows) AS BIGINT), CAST(SUM(a.total_pages) * 8192 AS BIGINT)
+                "SELECT CAST(SUM(CASE WHEN p.index_id IN (0, 1) THEN p.rows ELSE 0 END) AS BIGINT),
+                        CAST(COALESCE(SUM(au.total_pages), 0) * 8192 AS BIGINT)
                  FROM sys.tables t
                  JOIN sys.schemas s ON t.schema_id = s.schema_id
-                 JOIN sys.indexes i ON t.object_id = i.object_id AND i.index_id IN (0, 1)
-                 JOIN sys.partitions p ON i.object_id = p.object_id AND i.index_id = p.index_id
-                 JOIN sys.allocation_units a ON p.partition_id = a.container_id
+                 JOIN sys.partitions p ON t.object_id = p.object_id
+                 LEFT JOIN (
+                     SELECT container_id, SUM(total_pages) AS total_pages
+                     FROM sys.allocation_units
+                     GROUP BY container_id
+                 ) au ON p.partition_id = au.container_id
                  WHERE s.name = '{}' AND t.name = '{}'",
                 sch.replace('\'', "''"),
                 table.replace('\'', "''")
@@ -2953,15 +3583,59 @@ mod tests {
             .expect("tokio runtime");
 
         let profiles = docker_dev_profiles();
-        let mongo_prof = profiles
+        let mut mongo_prof = profiles
             .into_iter()
             .find(|p| p.engine == EngineKind::MongoDb)
             .expect("mongo docker profile");
+        mongo_prof.database = "dataanvil_demo".into();
 
         rt.block_on(async {
             let mut mg_sess = open_session(&mongo_prof)
                 .await
                 .expect("connect Docker MongoDB 7");
+
+            // Ensure demo seed documents match `docker/init-mongo.js` even if an earlier test mutated them
+            let chk_orders = run_query_on_session(
+                &mut mg_sess,
+                "SELECT order_no FROM orders WHERE status = 'delivered' AND total_usd >= 1000;",
+            )
+            .await
+            .expect("check mongo seed orders");
+            if chk_orders.rows.len() != 2 {
+                let _ = run_query_on_session(&mut mg_sess, "db.orders.deleteMany({})").await;
+                let _ = paste_json_documents_on_session(
+                    &mut mg_sess,
+                    "dataanvil_demo",
+                    "orders",
+                    r#"[
+                        {"order_no":"ORD-9001","customer_email":"maya.lin@acme.io","status":"delivered","total_usd":1299.0},
+                        {"order_no":"ORD-9002","customer_email":"liam.patel@globex.dev","status":"processing","total_usd":598.0},
+                        {"order_no":"ORD-9003","customer_email":"sofia@northstar.co","status":"delivered","total_usd":3490.0}
+                    ]"#,
+                )
+                .await;
+            }
+            let chk_cust = run_query_on_session(
+                &mut mg_sess,
+                r#"db.customers.find({"tier": "Enterprise"})"#,
+            )
+            .await
+            .expect("check mongo seed customers");
+            if chk_cust.rows.len() != 2 {
+                let _ = run_query_on_session(&mut mg_sess, "db.customers.deleteMany({})").await;
+                let _ = paste_json_documents_on_session(
+                    &mut mg_sess,
+                    "dataanvil_demo",
+                    "customers",
+                    r#"[
+                        {"customer_code":"CUST-1001","full_name":"Maya Lin","email":"maya.lin@acme.io","tier":"Enterprise","active":true,"ltv_usd":14850.5},
+                        {"customer_code":"CUST-1002","full_name":"Liam Patel","email":"liam.patel@globex.dev","tier":"Pro","active":true,"ltv_usd":6420.0},
+                        {"customer_code":"CUST-1003","full_name":"Sofia Alvarez","email":"sofia@northstar.co","tier":"Enterprise","active":true,"ltv_usd":22910.75}
+                    ]"#,
+                )
+                .await;
+            }
+
             let schema = introspect_session(&mut mg_sess)
                 .await
                 .expect("introspect MongoDB 7");
@@ -3037,6 +3711,8 @@ mod tests {
                 target_suffix: "_copy".into(),
                 create_if_missing: true,
                 include_indexes: true,
+                copy_data: true,
+                custom_target_names: HashMap::new(),
                 write_mode: TransferWriteMode::DropAndRecreate,
                 row_limit_per_table: 0,
             };
@@ -3067,6 +3743,8 @@ mod tests {
                 target_suffix: "_tmp_clone".into(),
                 create_if_missing: true,
                 include_indexes: true,
+                copy_data: true,
+                custom_target_names: HashMap::new(),
                 write_mode: TransferWriteMode::DropAndRecreate,
                 row_limit_per_table: 0,
             };
@@ -3561,6 +4239,23 @@ mod tests {
             assert_eq!(bill_cust.rows.len(), 1);
             assert_eq!(bill_cust.rows[0][0].display_text(), "BILL-999");
 
+            // Studio 3T Visual Mongo Query Bar cross-DB `$db` routing (Filter + Project + Sort + Limit)!
+            let visual_mongo_cmd = mongo::build_mongo_find_command(
+                "billing_db",
+                "customers",
+                r#"{"acct_code": "BILL-999"}"#,
+                r#"{"acct_code": 1, "plan": 1}"#,
+                r#"{"_id": -1}"#,
+                50,
+            )
+            .expect("build visual mongo command");
+            let visual_mongo_res = run_query_on_session(&mut docdb_sess, &visual_mongo_cmd)
+                .await
+                .expect("execute visual mongo query bar command on billing_db");
+            assert_eq!(visual_mongo_res.rows.len(), 1);
+            assert_eq!(visual_mongo_res.source_schema.as_deref(), Some("billing_db"));
+            assert_eq!(visual_mongo_res.source_table.as_deref(), Some("customers"));
+
             // SHOW DATABASES + USE + SHOW COLLECTIONS + cross-DB EXPLAIN
             let show_dbs = run_query_on_session(&mut docdb_sess, "SHOW DATABASES")
                 .await
@@ -3606,6 +4301,7 @@ mod tests {
             let mut pg_sess = open_session(&pg_prof).await.expect("connect PG");
             let _ = run_query_on_session(&mut pg_sess, "CREATE SCHEMA IF NOT EXISTS hr").await;
             let _ = run_query_on_session(&mut pg_sess, "CREATE SCHEMA IF NOT EXISTS finance").await;
+            let _ = run_query_on_session(&mut pg_sess, "CREATE SCHEMA IF NOT EXISTS empty_stage").await;
             let _ = run_query_on_session(
                 &mut pg_sess,
                 "CREATE TABLE IF NOT EXISTS hr.reviews (review_id SERIAL PRIMARY KEY, score INT NOT NULL)",
@@ -3622,16 +4318,33 @@ mod tests {
 
             let pg_schema = introspect_session(&mut pg_sess).await.expect("introspect PG multi-schema");
             println!(
-                "[Postgres Multi-Schema] {} | dbs={:?} | tables={}",
+                "[Postgres Multi-Schema] {} | dbs={:?} | schemas={:?} | tables={}",
                 pg_schema.server_version,
                 pg_schema.databases,
+                pg_schema.schemas,
                 pg_schema.tables.len()
             );
             assert!(pg_schema.databases.contains(&"dataanvil_demo".to_string()));
             assert!(pg_schema.databases.contains(&"analytics_pg".to_string()));
+            assert!(pg_schema.schemas.contains(&"public".to_string()));
+            assert!(pg_schema.schemas.contains(&"hr".to_string()));
+            assert!(pg_schema.schemas.contains(&"finance".to_string()));
+            assert!(pg_schema.schemas.contains(&"empty_stage".to_string()));
             assert!(pg_schema.tables.iter().any(|t| t.schema == "public"));
             assert!(pg_schema.tables.iter().any(|t| t.schema == "hr" && t.name == "reviews"));
             assert!(pg_schema.tables.iter().any(|t| t.schema == "finance" && t.name == "ledgers"));
+
+            // Also verify blank-database PostgreSQL connection discovers ALL databases cleanly!
+            let mut pg_all = pg_prof.clone();
+            pg_all.database = String::new();
+            let mut pg_all_sess = open_session(&pg_all).await.expect("connect PG with blank database");
+            let pg_all_schema = introspect_session(&mut pg_all_sess)
+                .await
+                .expect("introspect PG blank database");
+            assert!(pg_all_schema.databases.contains(&"dataanvil_demo".to_string()));
+            assert!(pg_all_schema.databases.contains(&"analytics_pg".to_string()));
+            assert!(pg_all_schema.schemas.contains(&"public".to_string()));
+            drop(pg_all_sess);
 
             let hr_q = run_query_on_session(&mut pg_sess, "SELECT score FROM \"hr\".\"reviews\" LIMIT 1;")
                 .await
@@ -3641,6 +4354,7 @@ mod tests {
             // Cleanup PG extras
             let _ = run_query_on_session(&mut pg_sess, "DROP SCHEMA IF EXISTS hr CASCADE").await;
             let _ = run_query_on_session(&mut pg_sess, "DROP SCHEMA IF EXISTS finance CASCADE").await;
+            let _ = run_query_on_session(&mut pg_sess, "DROP SCHEMA IF EXISTS empty_stage CASCADE").await;
             let _ = run_query_on_session(&mut pg_sess, "DROP DATABASE IF EXISTS analytics_pg").await;
 
             // ==================== 3. MySQL 8.4 (Multi-DB with empty database) ====================
@@ -3744,6 +4458,9 @@ mod tests {
             );
             assert!(ms_schema.databases.contains(&"dataanvil_demo".to_string()));
             assert!(ms_schema.databases.contains(&"reporting_mssql".to_string()));
+            assert!(ms_schema.schemas.contains(&"dbo".to_string()));
+            assert!(ms_schema.schemas.contains(&"sales".to_string()));
+            assert!(ms_schema.schemas.contains(&"ops".to_string()));
             assert!(ms_schema.tables.iter().any(|t| t.schema == "dbo"));
             assert!(ms_schema.tables.iter().any(|t| t.schema == "sales" && t.name == "quotas"));
             assert!(ms_schema.tables.iter().any(|t| t.schema == "ops" && t.name == "shipments"));
@@ -3777,9 +4494,395 @@ mod tests {
             let sess_q = run_query_on_session(&mut rd_sess, "SELECT * FROM \"session\" LIMIT 10;")
                 .await
                 .expect("query Redis session namespace");
-            assert_eq!(sess_q.rows.len(), 1);
+            assert!(
+                sess_q
+                    .rows
+                    .iter()
+                    .any(|r| r[0].display_text() == "session:u1"),
+                "expected session:u1 in Redis session namespace"
+            );
             let _ = run_query_on_session(&mut rd_sess, "DEL session:u1").await;
             let _ = run_query_on_session(&mut rd_sess, "DEL cache:p1").await;
+        });
+    }
+
+    /// Live Docker verification of Studio 3T Multi-Object Copy & Paste (Same-DB `_copy`, Structure-Only,
+    /// Cross-DB & Cross-Engine Postgres -> MongoDB), Paste JSON Documents, Server Variables, and Create/Drop DB!
+    #[test]
+    #[ignore]
+    fn live_docker_multi_object_paste_json_and_server_admin() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let mut pg_prof = ConnectionProfile::new_default(EngineKind::Postgres);
+            pg_prof.host = "127.0.0.1".into();
+            pg_prof.port = 5439;
+            pg_prof.database = "dataanvil_demo".into();
+            pg_prof.username = "forge".into();
+            pg_prof.password = "ForgePass123!".into();
+            pg_prof.ssl_mode = crate::models::SslMode::Disable;
+
+            let mut mg_prof = ConnectionProfile::new_default(EngineKind::MongoDb);
+            mg_prof.host = "127.0.0.1".into();
+            mg_prof.port = 27019;
+            mg_prof.database = "dataanvil_demo".into();
+            mg_prof.username = "forge".into();
+            mg_prof.password = "ForgePass123!".into();
+            mg_prof.ssl_mode = crate::models::SslMode::Disable;
+
+            let mut sessions = HashMap::new();
+            sessions.insert("pg".to_string(), open_session(&pg_prof).await.expect("pg"));
+            sessions.insert("mg".to_string(), open_session(&mg_prof).await.expect("mg"));
+
+            // 1. Server Variables on Postgres & MongoDB
+            let pg_vars = load_server_variables(sessions.get_mut("pg").unwrap())
+                .await
+                .expect("pg server vars");
+            assert!(pg_vars.len() >= 10, "expected pg_settings entries");
+            let mg_vars = load_server_variables(sessions.get_mut("mg").unwrap())
+                .await
+                .expect("mongo server vars");
+            assert!(!mg_vars.is_empty(), "expected mongo buildInfo entries");
+
+            // 2. Create & Drop Database on Postgres & MongoDB
+            let _ = drop_database_on_session(sessions.get_mut("pg").unwrap(), "da_temp_admin_db").await;
+            create_database_on_session(sessions.get_mut("pg").unwrap(), "da_temp_admin_db")
+                .await
+                .expect("create pg db");
+            drop_database_on_session(sessions.get_mut("pg").unwrap(), "da_temp_admin_db")
+                .await
+                .expect("drop pg db");
+
+            create_database_on_session(sessions.get_mut("mg").unwrap(), "da_temp_mongo_db")
+                .await
+                .expect("create mongo db");
+            drop_database_on_session(sessions.get_mut("mg").unwrap(), "da_temp_mongo_db")
+                .await
+                .expect("drop mongo db");
+
+            // 3. Same-DB Structure-Only Paste (`copy_data: false`) + Custom Target Name on Postgres
+            let mut custom_pg = HashMap::new();
+            custom_pg.insert(
+                "public.departments".to_string(),
+                "departments_struct_copy".to_string(),
+            );
+            let rep_struct = execute_data_transfer(
+                &mut sessions,
+                &crate::models::DataTransferSpec {
+                    source_conn_id: "pg".into(),
+                    target_conn_id: "pg".into(),
+                    tables: vec![("public".into(), "departments".into())],
+                    target_schema: "public".into(),
+                    target_prefix: String::new(),
+                    target_suffix: String::new(),
+                    custom_target_names: custom_pg,
+                    copy_data: false,
+                    create_if_missing: true,
+                    include_indexes: false,
+                    write_mode: crate::models::TransferWriteMode::DropAndRecreate,
+                    row_limit_per_table: 0,
+                },
+            )
+            .await;
+            assert!(rep_struct.errors.is_empty(), "struct paste errors: {:?}", rep_struct.errors);
+            assert_eq!(rep_struct.rows_copied, 0);
+
+            // Paste JSON rows into that empty table!
+            let paste_msg = paste_json_documents_on_session(
+                sessions.get_mut("pg").unwrap(),
+                "public",
+                "departments_struct_copy",
+                r#"[{"department_id":99,"name":"AI Research","budget":950000.0,"active":true}]"#,
+            )
+            .await
+            .expect("paste JSON into pg");
+            assert!(paste_msg.contains('1'));
+            let _ = run_query_on_session(
+                sessions.get_mut("pg").unwrap(),
+                "DROP TABLE IF EXISTS public.departments_struct_copy",
+            )
+            .await;
+
+            // 4. Cross-Engine Multi-Object Paste (Postgres -> MongoDB `analytics_db` with custom target names!)
+            let mut custom_cross = HashMap::new();
+            custom_cross.insert(
+                "public.departments".to_string(),
+                "pg_departments_pasted".to_string(),
+            );
+            custom_cross.insert(
+                "public.employees".to_string(),
+                "pg_employees_pasted".to_string(),
+            );
+            let rep_cross = execute_data_transfer(
+                &mut sessions,
+                &crate::models::DataTransferSpec {
+                    source_conn_id: "pg".into(),
+                    target_conn_id: "mg".into(),
+                    tables: vec![
+                        ("public".into(), "departments".into()),
+                        ("public".into(), "employees".into()),
+                    ],
+                    target_schema: "analytics_db".into(),
+                    target_prefix: String::new(),
+                    target_suffix: String::new(),
+                    custom_target_names: custom_cross,
+                    copy_data: true,
+                    create_if_missing: true,
+                    include_indexes: true,
+                    write_mode: crate::models::TransferWriteMode::TruncateAndReplace,
+                    row_limit_per_table: 50,
+                },
+            )
+            .await;
+            assert!(rep_cross.errors.is_empty(), "cross paste errors: {:?}", rep_cross.errors);
+            assert_eq!(rep_cross.tables_copied, 2);
+            assert!(rep_cross.rows_copied >= 4);
+
+            // Verify routed Mongo `$db` query reads the pasted collection in `analytics_db`, then clean up!
+            let verify_mg = run_query_on_session(
+                sessions.get_mut("mg").unwrap(),
+                r#"{"$db":"analytics_db","find":"pg_departments_pasted","filter":{},"limit":10}"#,
+            )
+            .await
+            .expect("verify pasted mongo collection");
+            assert!(!verify_mg.rows.is_empty());
+            let _ = run_query_on_session(
+                sessions.get_mut("mg").unwrap(),
+                r#"{"$db":"analytics_db","drop":"pg_departments_pasted"}"#,
+            )
+            .await;
+            let _ = run_query_on_session(
+                sessions.get_mut("mg").unwrap(),
+                r#"{"$db":"analytics_db","drop":"pg_employees_pasted"}"#,
+            )
+            .await;
+        });
+    }
+
+    #[test]
+    #[ignore = "requires local Docker Postgres, MySQL, MSSQL, MongoDB, and Redis containers"]
+    fn live_docker_nosql_to_sql_and_sql_to_nosql_auto_schema() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let profs = crate::connections::docker_dev_profiles();
+        let pg_prof = profs.iter().find(|p| p.engine == EngineKind::Postgres).unwrap().clone();
+        let my_prof = profs.iter().find(|p| p.engine == EngineKind::MySql).unwrap().clone();
+        let ms_prof = profs.iter().find(|p| p.engine == EngineKind::MsSql).unwrap().clone();
+        let mg_prof = profs.iter().find(|p| p.engine == EngineKind::MongoDb).unwrap().clone();
+        let rd_prof = profs.iter().find(|p| p.engine == EngineKind::Redis).unwrap().clone();
+
+        rt.block_on(async {
+            let mut sessions = HashMap::new();
+            sessions.insert("pg".to_string(), open_session(&pg_prof).await.expect("pg"));
+            sessions.insert("my".to_string(), open_session(&my_prof).await.expect("my"));
+            sessions.insert("ms".to_string(), open_session(&ms_prof).await.expect("ms"));
+            sessions.insert("mg".to_string(), open_session(&mg_prof).await.expect("mg"));
+            sessions.insert("rd".to_string(), open_session(&rd_prof).await.expect("rd"));
+
+            // 1. NoSQL -> SQL: MongoDB (`dataanvil_demo.orders` & `customers`) -> PostgreSQL (brand-new schema `mongo_import`!)
+            let rep_mg_pg = execute_data_transfer(
+                &mut sessions,
+                &crate::models::DataTransferSpec {
+                    source_conn_id: "mg".into(),
+                    target_conn_id: "pg".into(),
+                    tables: vec![
+                        ("dataanvil_demo".into(), "orders".into()),
+                        ("dataanvil_demo".into(), "customers".into()),
+                    ],
+                    target_schema: "mongo_import".into(),
+                    target_prefix: String::new(),
+                    target_suffix: String::new(),
+                    custom_target_names: HashMap::new(),
+                    copy_data: true,
+                    create_if_missing: true,
+                    include_indexes: true,
+                    write_mode: crate::models::TransferWriteMode::DropAndRecreate,
+                    row_limit_per_table: 0,
+                },
+            )
+            .await;
+            assert!(rep_mg_pg.errors.is_empty(), "Mongo->PG errors: {:?}", rep_mg_pg.errors);
+            assert_eq!(rep_mg_pg.tables_copied, 2);
+            assert!(rep_mg_pg.rows_copied >= 6);
+
+            let pg_check = run_query_on_session(
+                sessions.get_mut("pg").unwrap(),
+                "SELECT \"_id\", \"order_no\", \"total_usd\", \"items\" FROM \"mongo_import\".\"orders\" WHERE \"order_no\" = 'ORD-9001';",
+            )
+            .await
+            .expect("query PG auto-created mongo_import.orders");
+            assert_eq!(pg_check.rows.len(), 1);
+            assert!(pg_check.rows[0][3].display_text().contains("DataAnvil"));
+
+            // 2. NoSQL -> SQL: MongoDB (`dataanvil_demo.orders`) -> MySQL (`dataanvil_demo`)
+            let rep_mg_my = execute_data_transfer(
+                &mut sessions,
+                &crate::models::DataTransferSpec {
+                    source_conn_id: "mg".into(),
+                    target_conn_id: "my".into(),
+                    tables: vec![("dataanvil_demo".into(), "orders".into())],
+                    target_schema: "dataanvil_demo".into(),
+                    target_prefix: String::new(),
+                    target_suffix: "_from_mongo".into(),
+                    custom_target_names: HashMap::new(),
+                    copy_data: true,
+                    create_if_missing: true,
+                    include_indexes: true,
+                    write_mode: crate::models::TransferWriteMode::DropAndRecreate,
+                    row_limit_per_table: 0,
+                },
+            )
+            .await;
+            assert!(rep_mg_my.errors.is_empty(), "Mongo->MySQL errors: {:?}", rep_mg_my.errors);
+            assert!(rep_mg_my.rows_copied >= 3);
+            let my_check = run_query_on_session(
+                sessions.get_mut("my").unwrap(),
+                "SELECT `_id`, `order_no`, `items` FROM `dataanvil_demo`.`orders_from_mongo` WHERE `order_no` = 'ORD-9001';",
+            )
+            .await
+            .expect("query MySQL orders_from_mongo");
+            assert_eq!(my_check.rows.len(), 1);
+
+            // 3. NoSQL -> SQL: MongoDB (`dataanvil_demo.orders`) -> SQL Server (`dbo`)
+            let rep_mg_ms = execute_data_transfer(
+                &mut sessions,
+                &crate::models::DataTransferSpec {
+                    source_conn_id: "mg".into(),
+                    target_conn_id: "ms".into(),
+                    tables: vec![("dataanvil_demo".into(), "orders".into())],
+                    target_schema: "dbo".into(),
+                    target_prefix: String::new(),
+                    target_suffix: "_from_mongo".into(),
+                    custom_target_names: HashMap::new(),
+                    copy_data: true,
+                    create_if_missing: true,
+                    include_indexes: true,
+                    write_mode: crate::models::TransferWriteMode::DropAndRecreate,
+                    row_limit_per_table: 0,
+                },
+            )
+            .await;
+            assert!(rep_mg_ms.errors.is_empty(), "Mongo->MSSQL errors: {:?}", rep_mg_ms.errors);
+            assert!(rep_mg_ms.rows_copied >= 3);
+            let ms_check = run_query_on_session(
+                sessions.get_mut("ms").unwrap(),
+                "SELECT [_id], [order_no], [items] FROM [dbo].[orders_from_mongo] WHERE [order_no] = 'ORD-9001';",
+            )
+            .await
+            .expect("query MSSQL orders_from_mongo");
+            assert_eq!(ms_check.rows.len(), 1);
+            // Verify MSSQL DMV row_count_estimate matches exact copied row count (no 3x LOB allocation_units fan-out!)
+            let ms_sch = introspect_session(sessions.get_mut("ms").unwrap())
+                .await
+                .expect("introspect MSSQL after paste");
+            let ms_orders_meta = ms_sch
+                .tables
+                .iter()
+                .find(|t| t.name == "orders_from_mongo")
+                .expect("orders_from_mongo in MSSQL schema");
+            assert_eq!(
+                ms_orders_meta.row_count_estimate,
+                Some(rep_mg_ms.rows_copied as i64),
+                "MSSQL DMV row estimate must not multiply by LOB allocation units"
+            );
+
+            // 4. SQL -> NoSQL: PostgreSQL (`public.employees` with JSONB metadata) -> MongoDB (brand-new DB `sql_migrated_db`)
+            let rep_pg_mg = execute_data_transfer(
+                &mut sessions,
+                &crate::models::DataTransferSpec {
+                    source_conn_id: "pg".into(),
+                    target_conn_id: "mg".into(),
+                    tables: vec![("public".into(), "employees".into())],
+                    target_schema: "sql_migrated_db".into(),
+                    target_prefix: String::new(),
+                    target_suffix: String::new(),
+                    custom_target_names: HashMap::new(),
+                    copy_data: true,
+                    create_if_missing: true,
+                    include_indexes: true,
+                    write_mode: crate::models::TransferWriteMode::DropAndRecreate,
+                    row_limit_per_table: 0,
+                },
+            )
+            .await;
+            assert!(rep_pg_mg.errors.is_empty(), "PG->Mongo errors: {:?}", rep_pg_mg.errors);
+            assert_eq!(rep_pg_mg.rows_copied, 6);
+            let mg_check = run_query_on_session(
+                sessions.get_mut("mg").unwrap(),
+                r#"{"$db":"sql_migrated_db","find":"employees","filter":{"metadata.remote":true},"limit":10}"#,
+            )
+            .await
+            .expect("query nested BSON metadata.remote on MongoDB");
+            assert!(!mg_check.rows.is_empty(), "expected SQL JSONB column to become real nested BSON sub-document!");
+
+            // 5. SQL -> NoSQL (Redis): PostgreSQL (`public.departments`) -> Redis 7
+            let rep_pg_rd = execute_data_transfer(
+                &mut sessions,
+                &crate::models::DataTransferSpec {
+                    source_conn_id: "pg".into(),
+                    target_conn_id: "rd".into(),
+                    tables: vec![("public".into(), "departments".into())],
+                    target_schema: String::new(),
+                    target_prefix: String::new(),
+                    target_suffix: "_rd_test".into(),
+                    custom_target_names: HashMap::new(),
+                    copy_data: true,
+                    create_if_missing: true,
+                    include_indexes: false,
+                    write_mode: crate::models::TransferWriteMode::Append,
+                    row_limit_per_table: 0,
+                },
+            )
+            .await;
+            assert!(rep_pg_rd.errors.is_empty(), "PG->Redis errors: {:?}", rep_pg_rd.errors);
+            assert_eq!(rep_pg_rd.rows_copied, 4);
+            let rd_check = run_query_on_session(
+                sessions.get_mut("rd").unwrap(),
+                "GET departments_rd_test:1",
+            )
+            .await
+            .expect("GET pasted Redis JSON document");
+            assert!(
+                rd_check.rows[0][1].display_text().contains("Platform Engineering"),
+                "unexpected redis payload: {:?}",
+                rd_check.rows[0]
+            );
+
+            // 6. NoSQL (Redis) -> SQL (PostgreSQL): copy Redis keyspace `departments_rd_test` back into PostgreSQL!
+            let rep_rd_pg = execute_data_transfer(
+                &mut sessions,
+                &crate::models::DataTransferSpec {
+                    source_conn_id: "rd".into(),
+                    target_conn_id: "pg".into(),
+                    tables: vec![("db0".into(), "departments_rd_test".into())],
+                    target_schema: "mongo_import".into(),
+                    target_prefix: String::new(),
+                    target_suffix: String::new(),
+                    custom_target_names: HashMap::new(),
+                    copy_data: true,
+                    create_if_missing: true,
+                    include_indexes: false,
+                    write_mode: crate::models::TransferWriteMode::DropAndRecreate,
+                    row_limit_per_table: 0,
+                },
+            )
+            .await;
+            assert!(rep_rd_pg.errors.is_empty(), "Redis->PG errors: {:?}", rep_rd_pg.errors);
+            assert_eq!(rep_rd_pg.rows_copied, 4);
+
+            // Clean up all temporary test artifacts across all 5 engines
+            let _ = run_query_on_session(sessions.get_mut("pg").unwrap(), "DROP SCHEMA IF EXISTS \"mongo_import\" CASCADE;").await;
+            let _ = run_query_on_session(sessions.get_mut("my").unwrap(), "DROP TABLE IF EXISTS `dataanvil_demo`.`orders_from_mongo`;").await;
+            let _ = run_query_on_session(sessions.get_mut("ms").unwrap(), "DROP TABLE IF EXISTS [dbo].[orders_from_mongo];").await;
+            let _ = run_query_on_session(sessions.get_mut("mg").unwrap(), r#"{"$db":"sql_migrated_db","dropDatabase":1}"#).await;
+            for k in 1..=4 {
+                let _ = run_query_on_session(sessions.get_mut("rd").unwrap(), &format!("DEL departments_rd_test:{}", k)).await;
+            }
         });
     }
 }

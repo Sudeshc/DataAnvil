@@ -5,7 +5,7 @@
 ; Build with: iscc /DMyAppVersion=1.0.0 installer\DataAnvil.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.2"
+  #define MyAppVersion "1.2.0"
 #endif
 
 [Setup]

@@ -240,6 +240,7 @@ impl CouchDbClient {
                 self.default_db.clone()
             },
             server_version: format!("CouchDB {}", ver),
+            schemas: databases.clone(),
             databases,
             tables,
             foreign_keys: Vec::new(),

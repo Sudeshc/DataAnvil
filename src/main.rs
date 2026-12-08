@@ -3,8 +3,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agg_builder;
 mod app;
 mod charts;
+mod codegen;
 mod connections;
 mod db;
 mod doc_viewer;

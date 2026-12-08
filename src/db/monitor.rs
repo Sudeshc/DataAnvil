@@ -78,13 +78,16 @@ pub fn table_sizes_sql(engine: EngineKind, database: &str) -> Option<String> {
     } else if engine.is_tds_wire() {
         Some(
             "SELECT (s.name + '.' + t.name) AS name, \
-             SUM(p.rows) AS rows_est, \
-             SUM(a.total_pages) * 8192 AS size_bytes \
+             SUM(CASE WHEN p.index_id IN (0, 1) THEN p.rows ELSE 0 END) AS rows_est, \
+             COALESCE(SUM(au.total_pages), 0) * 8192 AS size_bytes \
              FROM sys.tables t \
              INNER JOIN sys.schemas s ON t.schema_id = s.schema_id \
-             INNER JOIN sys.indexes i ON t.object_id = i.object_id \
-             INNER JOIN sys.partitions p ON i.object_id = p.object_id AND i.index_id = p.index_id \
-             INNER JOIN sys.allocation_units a ON p.partition_id = a.container_id \
+             INNER JOIN sys.partitions p ON t.object_id = p.object_id \
+             LEFT JOIN ( \
+                 SELECT container_id, SUM(total_pages) AS total_pages \
+                 FROM sys.allocation_units \
+                 GROUP BY container_id \
+             ) au ON p.partition_id = au.container_id \
              GROUP BY s.name, t.name \
              ORDER BY size_bytes DESC"
                 .into(),

@@ -265,6 +265,7 @@ impl ClickHouseClient {
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: format!("ClickHouse {}", ver),
+            schemas: databases.clone(),
             databases,
             tables,
             foreign_keys: Vec::new(),

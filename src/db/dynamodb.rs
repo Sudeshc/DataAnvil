@@ -309,6 +309,7 @@ impl DynamoDbClient {
             database_name: self.region.clone(),
             server_version: format!("Amazon DynamoDB ({})", self.region),
             databases: vec![self.region.clone()],
+            schemas: vec![self.region.clone()],
             tables,
             foreign_keys: Vec::new(),
             indexes,

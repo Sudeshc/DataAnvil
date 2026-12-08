@@ -129,6 +129,7 @@ pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, S
         return Ok(SchemaGraph {
             database_name: format!("{} databases", databases.len()),
             server_version: format!("MySQL {}", version),
+            schemas: databases.clone(),
             databases,
             tables: Vec::new(),
             foreign_keys: Vec::new(),
@@ -297,10 +298,17 @@ pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, S
         })
         .collect();
 
+    let schemas = if db_name.trim().is_empty() {
+        databases.clone()
+    } else {
+        vec![db_name.trim().to_string()]
+    };
+
     Ok(SchemaGraph {
         database_name: db_name.to_string(),
         server_version: format!("MySQL {}", version),
         databases,
+        schemas,
         tables: table_map.into_values().collect(),
         foreign_keys,
         indexes,

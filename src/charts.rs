@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::models::QueryResult;
-use crate::theme::{card_frame, pill_badge, StudioPalette};
+use crate::theme::{card_frame, pill_badge, segmented_pill, StudioPalette};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText, ScrollArea,
     Sense, Stroke, Ui, Vec2,
@@ -20,6 +20,7 @@ pub enum ChartKind {
 }
 
 impl ChartKind {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             ChartKind::VerticalBar => "Bar Chart",
@@ -129,16 +130,17 @@ pub fn render_result_charts(
 
     // Chart Controls Bar
     ui.horizontal_wrapped(|ui| {
-        for kind in [
-            ChartKind::VerticalBar,
-            ChartKind::HorizontalBar,
-            ChartKind::LineArea,
-            ChartKind::DonutShare,
-        ] {
-            if ui.selectable_label(cfg.kind == kind, kind.label()).clicked() {
-                cfg.kind = kind;
-            }
-        }
+        segmented_pill(
+            ui,
+            p,
+            &mut cfg.kind,
+            &[
+                (ChartKind::VerticalBar, "Bar"),
+                (ChartKind::HorizontalBar, "H-Bar"),
+                (ChartKind::LineArea, "Line / Trend"),
+                (ChartKind::DonutShare, "Donut"),
+            ],
+        );
         ui.separator();
         ui.label(RichText::new("Label (X):").size(12.0).color(p.text_muted));
         egui::ComboBox::from_id_salt("chart_x_col")

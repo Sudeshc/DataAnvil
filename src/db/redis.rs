@@ -240,6 +240,7 @@ impl RedisClient {
             database_name: format!("db{}", self.db_index),
             server_version: version,
             databases: vec![format!("db{}", self.db_index)],
+            schemas: Vec::new(),
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -332,10 +333,13 @@ impl RedisClient {
             let tbl_tok = after_from
                 .split_whitespace()
                 .next()
-                .unwrap_or("all_keys")
+                .unwrap_or("all_keys");
+            let tbl = tbl_tok
+                .rsplit('.')
+                .next()
+                .unwrap_or(tbl_tok)
                 .trim_matches('"')
                 .trim_matches('`');
-            let tbl = tbl_tok.rsplit('.').next().unwrap_or(tbl_tok);
             let pattern = if tbl.eq_ignore_ascii_case("all_keys") || tbl.eq_ignore_ascii_case("keys") {
                 "*".to_string()
             } else {

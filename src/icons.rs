@@ -302,6 +302,177 @@ pub fn paint_chevron(painter: &egui::Painter, rect: Rect, openness: f32, color: 
     painter.add(Shape::line(pts, Stroke::new(1.8_f32, color)));
 }
 
+/// Crisp vector icons for the Slim Left Activity Rail & Unified Header Bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityIcon {
+    Workbench,
+    Connections,
+    ErDiagram,
+    DataTransfer,
+    SchemaDiff,
+    ServerMonitor,
+    Users,
+    SidebarToggle,
+    ThemeSun,
+    ThemeMoon,
+    DatabaseOverview,
+}
+
+/// Paints a crisp anti-aliased vector icon centered inside `rect`.
+pub fn paint_activity_icon(painter: &egui::Painter, rect: Rect, icon: ActivityIcon, color: Color32) {
+    let c = rect.center();
+    let s = (rect.width().min(rect.height()) * 0.40).clamp(5.5, 9.5);
+    let stroke = Stroke::new(1.6_f32, color);
+    let thin = Stroke::new(1.3_f32, color);
+
+    match icon {
+        ActivityIcon::Workbench => {
+            // 2x2 studio workspace grid + SQL terminal prompt feel
+            let r = Rect::from_center_size(c, Vec2::splat(s * 1.85));
+            painter.rect_stroke(r, 2.5, stroke, egui::StrokeKind::Inside);
+            let top_y = r.top() + r.height() * 0.34;
+            painter.line_segment([pos2(r.left(), top_y), pos2(r.right(), top_y)], thin);
+            let mid_x = r.left() + r.width() * 0.36;
+            painter.line_segment([pos2(mid_x, top_y), pos2(mid_x, r.bottom())], thin);
+        }
+        ActivityIcon::Connections => {
+            // Database cylinder stack
+            let w = s * 1.65;
+            let top = pos2(c.x, c.y - s * 0.58);
+            let bot = pos2(c.x, c.y + s * 0.58);
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(w, s * 1.55)),
+                3.5,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [pos2(c.x - w * 0.48, c.y - s * 0.14), pos2(c.x + w * 0.48, c.y - s * 0.14)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(c.x - w * 0.48, c.y + s * 0.30), pos2(c.x + w * 0.48, c.y + s * 0.30)],
+                thin,
+            );
+            let _ = (top, bot);
+        }
+        ActivityIcon::ErDiagram => {
+            // 3 linked entity nodes
+            let n1 = Rect::from_center_size(pos2(c.x - s * 0.52, c.y - s * 0.46), Vec2::new(s * 0.78, s * 0.62));
+            let n2 = Rect::from_center_size(pos2(c.x + s * 0.54, c.y - s * 0.46), Vec2::new(s * 0.78, s * 0.62));
+            let n3 = Rect::from_center_size(pos2(c.x, c.y + s * 0.54), Vec2::new(s * 0.90, s * 0.62));
+            painter.line_segment([pos2(n1.right(), n1.center().y), pos2(n2.left(), n2.center().y)], thin);
+            painter.line_segment([pos2(n1.center().x, n1.bottom()), pos2(n3.center().x - s * 0.18, n3.top())], thin);
+            painter.line_segment([pos2(n2.center().x, n2.bottom()), pos2(n3.center().x + s * 0.18, n3.top())], thin);
+            painter.rect_stroke(n1, 1.8, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(n2, 1.8, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(n3, 1.8, stroke, egui::StrokeKind::Inside);
+        }
+        ActivityIcon::DataTransfer => {
+            // Opposing horizontal sync arrows
+            let y1 = c.y - s * 0.38;
+            let y2 = c.y + s * 0.38;
+            painter.line_segment([pos2(c.x - s * 0.82, y1), pos2(c.x + s * 0.78, y1)], stroke);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x + s * 0.36, y1 - s * 0.34),
+                    pos2(c.x + s * 0.82, y1),
+                    pos2(c.x + s * 0.36, y1 + s * 0.34),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pos2(c.x + s * 0.82, y2), pos2(c.x - s * 0.78, y2)], stroke);
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - s * 0.36, y2 - s * 0.34),
+                    pos2(c.x - s * 0.82, y2),
+                    pos2(c.x - s * 0.36, y2 + s * 0.34),
+                ],
+                stroke,
+            ));
+        }
+        ActivityIcon::SchemaDiff => {
+            // Side-by-side comparison panes
+            let r1 = Rect::from_center_size(pos2(c.x - s * 0.46, c.y), Vec2::new(s * 0.76, s * 1.65));
+            let r2 = Rect::from_center_size(pos2(c.x + s * 0.46, c.y), Vec2::new(s * 0.76, s * 1.65));
+            painter.rect_stroke(r1, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(r2, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment([pos2(r1.left() + 2.0, c.y - s * 0.25), pos2(r1.right() - 2.0, c.y - s * 0.25)], thin);
+            painter.line_segment([pos2(r2.left() + 2.0, c.y + s * 0.25), pos2(r2.right() - 2.0, c.y + s * 0.25)], thin);
+        }
+        ActivityIcon::ServerMonitor => {
+            // Live pulse waveform
+            let pts = vec![
+                pos2(c.x - s * 0.92, c.y + s * 0.10),
+                pos2(c.x - s * 0.45, c.y + s * 0.10),
+                pos2(c.x - s * 0.20, c.y - s * 0.75),
+                pos2(c.x + s * 0.18, c.y + s * 0.75),
+                pos2(c.x + s * 0.44, c.y - s * 0.18),
+                pos2(c.x + s * 0.92, c.y - s * 0.18),
+            ];
+            painter.add(Shape::line(pts, stroke));
+        }
+        ActivityIcon::Users => {
+            // Head + shoulders silhouette
+            painter.circle_stroke(pos2(c.x, c.y - s * 0.36), s * 0.40, stroke);
+            let pts = vec![
+                pos2(c.x - s * 0.78, c.y + s * 0.80),
+                pos2(c.x - s * 0.56, c.y + s * 0.28),
+                pos2(c.x, c.y + s * 0.16),
+                pos2(c.x + s * 0.56, c.y + s * 0.28),
+                pos2(c.x + s * 0.78, c.y + s * 0.80),
+            ];
+            painter.add(Shape::line(pts, stroke));
+        }
+        ActivityIcon::SidebarToggle => {
+            let r = Rect::from_center_size(c, Vec2::new(s * 1.80, s * 1.50));
+            painter.rect_stroke(r, 2.5, stroke, egui::StrokeKind::Inside);
+            let sx = r.left() + r.width() * 0.35;
+            painter.line_segment([pos2(sx, r.top()), pos2(sx, r.bottom())], stroke);
+        }
+        ActivityIcon::ThemeSun => {
+            painter.circle_stroke(c, s * 0.44, stroke);
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = a.sin_cos();
+                painter.line_segment(
+                    [pos2(c.x + cs * s * 0.64, c.y + sn * s * 0.64), pos2(c.x + cs * s * 0.90, c.y + sn * s * 0.90)],
+                    thin,
+                );
+            }
+        }
+        ActivityIcon::ThemeMoon => {
+            // Crisp geometric crescent moon polygon
+            let mut pts = Vec::with_capacity(26);
+            let start = -std::f32::consts::FRAC_PI_3;
+            let end = std::f32::consts::PI + std::f32::consts::FRAC_PI_4;
+            for i in 0..=12 {
+                let t = start + (end - start) * (i as f32 / 12.0);
+                let (sn, cs) = t.sin_cos();
+                pts.push(pos2(c.x + cs * s * 0.72, c.y + sn * s * 0.72));
+            }
+            let ic = pos2(c.x + s * 0.30, c.y - s * 0.24);
+            for i in (0..=12).rev() {
+                let t = start + (end - start) * (i as f32 / 12.0);
+                let (sn, cs) = t.sin_cos();
+                let p = pos2(c.x + cs * s * 0.72, c.y + sn * s * 0.72);
+                let dir = (p - ic).normalized();
+                pts.push(ic + dir * (s * 0.56));
+            }
+            painter.add(Shape::closed_line(pts, stroke));
+        }
+        ActivityIcon::DatabaseOverview => {
+            let r = Rect::from_center_size(c, Vec2::splat(s * 1.65));
+            let half = s * 0.68;
+            for (dx, dy) in [(-0.44, -0.44), (0.44, -0.44), (-0.44, 0.44), (0.44, 0.44)] {
+                let sub = Rect::from_center_size(pos2(c.x + s * dx, c.y + s * dy), Vec2::splat(half));
+                painter.rect_stroke(sub, 1.5, thin, egui::StrokeKind::Inside);
+            }
+            let _ = r;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

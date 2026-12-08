@@ -250,6 +250,21 @@ impl MongoClient {
         Ok(client)
     }
 
+    /// Resolves the target database name across multi-DB clusters:
+    /// prefers `schema_hint` (when operating on a specific DB's collection), then `profile_db`,
+    /// then the active session database (or `"admin"`).
+    pub fn resolve_db(&self, schema_hint: &str, profile_db: &str) -> String {
+        if !schema_hint.trim().is_empty() {
+            schema_hint.trim().to_string()
+        } else if !profile_db.trim().is_empty() {
+            profile_db.trim().to_string()
+        } else if !self.database.trim().is_empty() {
+            self.database.trim().to_string()
+        } else {
+            "admin".to_string()
+        }
+    }
+
     pub fn run_command(&mut self, db: &str, cmd: Value) -> Result<Value, String> {
         let bson_body = encode_bson_command_with_db(&cmd, db)?;
         let req_id = self.req_id;
@@ -803,6 +818,7 @@ impl MongoClient {
         Ok(SchemaGraph {
             database_name: db_label,
             server_version: ver,
+            schemas: databases.clone(),
             databases,
             tables,
             foreign_keys: Vec::new(),
@@ -1047,24 +1063,47 @@ impl MongoClient {
             ));
         }
 
-        // 3. Raw MongoDB command JSON (`{ "ping": 1 }`, `{ "find": "orders", "filter": {} }`)
+        // 3. Raw MongoDB command JSON (`{ "ping": 1 }`, `{ "$db": "analytics", "find": "orders", "filter": {} }`)
         if trimmed.starts_with('{') {
-            let cmd: Value = serde_json::from_str(&trimmed)
+            let mut cmd: Value = serde_json::from_str(&trimmed)
                 .map_err(|e| format!("Invalid MongoDB command JSON: {}", e))?;
-            let reply = self.run_command(&db, cmd)?;
+            let mut target_db = db.clone();
+            let mut coll_hint: Option<String> = None;
+            if let Some(obj) = cmd.as_object_mut() {
+                if let Some(explicit_db) = obj
+                    .remove("$db")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                {
+                    if !explicit_db.trim().is_empty() {
+                        target_db = explicit_db;
+                    }
+                }
+                coll_hint = obj
+                    .get("find")
+                    .or_else(|| obj.get("aggregate"))
+                    .or_else(|| obj.get("count"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+            let reply = self.run_command(&target_db, cmd)?;
             let docs = reply
                 .pointer("/cursor/firstBatch")
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_else(|| vec![reply]);
+            let msg = if let Some(ref c) = coll_hint {
+                format!("Mongo find `{}.{}`", target_db, c)
+            } else {
+                format!("Mongo command on `{}`", target_db)
+            };
             return Ok(documents_to_query_result(
                 &docs,
                 &[],
                 started.elapsed().as_millis() as u64,
                 raw_input.to_string(),
-                Some(db),
-                None,
-                Some("Raw MongoDB command".into()),
+                Some(target_db),
+                coll_hint,
+                Some(msg),
             ));
         }
 
@@ -1521,6 +1560,49 @@ fn md5_hex(input: &[u8]) -> String {
     out
 }
 
+/// Builds a native cross-database MongoDB `find` command JSON string from Studio 3T-style
+/// `Filter { }`, `Project { }`, `Sort { }`, and `Limit` inputs.
+pub fn build_mongo_find_command(
+    schema: &str,
+    collection: &str,
+    filter_str: &str,
+    project_str: &str,
+    sort_str: &str,
+    limit: usize,
+) -> Result<String, String> {
+    let parse_opt_obj = |raw: &str, field_name: &str| -> Result<Option<Value>, String> {
+        let t = raw.trim();
+        if t.is_empty() || t == "{}" {
+            return Ok(None);
+        }
+        let v: Value = serde_json::from_str(t)
+            .map_err(|e| format!("Invalid JSON in {} {{ }}: {}", field_name, e))?;
+        if !v.is_object() {
+            return Err(format!("{} must be a JSON object {{ ... }}", field_name));
+        }
+        Ok(Some(v))
+    };
+
+    let filter = parse_opt_obj(filter_str, "Filter")?.unwrap_or_else(|| serde_json::json!({}));
+    let projection = parse_opt_obj(project_str, "Project")?;
+    let sort = parse_opt_obj(sort_str, "Sort")?;
+
+    let mut cmd = Map::new();
+    if !schema.trim().is_empty() {
+        cmd.insert("$db".into(), Value::String(schema.trim().to_string()));
+    }
+    cmd.insert("find".into(), Value::String(collection.to_string()));
+    cmd.insert("filter".into(), filter);
+    if let Some(proj) = projection {
+        cmd.insert("projection".into(), proj);
+    }
+    if let Some(s) = sort {
+        cmd.insert("sort".into(), s);
+    }
+    cmd.insert("limit".into(), Value::Number((limit.max(1) as i64).into()));
+    serde_json::to_string(&Value::Object(cmd)).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1553,5 +1635,22 @@ mod tests {
         let gm_bytes = encode_bson_command_with_db(&gm, "mydb").expect("encode getMore");
         // First key starts at byte 5 (after 4-byte doc len + 1-byte type tag)
         assert!(gm_bytes[5..].starts_with(b"getMore\0"));
+
+        // Verify Studio 3T query bar command builder
+        let q_cmd = build_mongo_find_command(
+            "audit_db",
+            "audit_logs",
+            r#"{"status": "ok"}"#,
+            r#"{"_id": 1, "status": 1}"#,
+            r#"{"_id": -1}"#,
+            100,
+        )
+        .expect("build mongo find");
+        let parsed: Value = serde_json::from_str(&q_cmd).expect("valid json");
+        assert_eq!(parsed["$db"], "audit_db");
+        assert_eq!(parsed["find"], "audit_logs");
+        assert_eq!(parsed["filter"]["status"], "ok");
+        assert_eq!(parsed["sort"]["_id"], -1);
+        assert_eq!(parsed["limit"], 100);
     }
 }

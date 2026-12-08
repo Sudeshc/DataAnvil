@@ -229,17 +229,21 @@ pub async fn introspect_mssql(
         );
     }
 
-    // O(1) DMV catalog stats (row counts + total allocated bytes) in a single metadata query — zero table scans!
+    // O(1) DMV catalog stats (exact partition row counts + total allocated bytes, pre-aggregating
+    // sys.allocation_units by container_id so LOB/NVARCHAR(MAX) allocation units never fan out p.rows!)
     if let Ok(stat_stream) = client
         .simple_query(
             "SELECT s.name, t.name,
-                    CAST(SUM(p.rows) AS BIGINT),
-                    CAST(SUM(a.total_pages) * 8192 AS BIGINT)
+                    CAST(SUM(CASE WHEN p.index_id IN (0, 1) THEN p.rows ELSE 0 END) AS BIGINT),
+                    CAST(COALESCE(SUM(au.total_pages), 0) * 8192 AS BIGINT)
              FROM sys.tables t
              JOIN sys.schemas s ON t.schema_id = s.schema_id
-             JOIN sys.indexes i ON t.object_id = i.object_id AND i.index_id IN (0, 1)
-             JOIN sys.partitions p ON i.object_id = p.object_id AND i.index_id = p.index_id
-             JOIN sys.allocation_units a ON p.partition_id = a.container_id
+             JOIN sys.partitions p ON t.object_id = p.object_id
+             LEFT JOIN (
+                 SELECT container_id, SUM(total_pages) AS total_pages
+                 FROM sys.allocation_units
+                 GROUP BY container_id
+             ) au ON p.partition_id = au.container_id
              GROUP BY s.name, t.name",
         )
         .await
@@ -383,6 +387,38 @@ pub async fn introspect_mssql(
         }
     }
 
+    let active_db_name = if let Ok(stream) = client.simple_query("SELECT DB_NAME()").await {
+        stream
+            .into_row()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.get::<&str, _>(0).map(|s| s.to_string()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| db_name.to_string())
+    } else {
+        db_name.to_string()
+    };
+
+    let mut schemas: Vec<String> = Vec::new();
+    if let Ok(sch_stream) = client
+        .simple_query(
+            "SELECT name FROM sys.schemas
+             WHERE schema_id < 16384
+               AND name NOT IN ('guest', 'INFORMATION_SCHEMA', 'sys')
+             ORDER BY name",
+        )
+        .await
+    {
+        if let Ok(rows) = sch_stream.into_first_result().await {
+            for r in rows {
+                if let Some(n) = r.get::<&str, _>(0) {
+                    schemas.push(n.to_string());
+                }
+            }
+        }
+    }
+
     let mut databases = Vec::new();
     if let Ok(db_stream) = client
         .simple_query("SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name")
@@ -396,12 +432,25 @@ pub async fn introspect_mssql(
             }
         }
     }
+    if !active_db_name.is_empty() && !databases.iter().any(|d| d.eq_ignore_ascii_case(&active_db_name)) {
+        databases.insert(0, active_db_name.clone());
+    }
+
+    let tables: Vec<TableMeta> = table_map.into_values().collect();
+    for t in &tables {
+        if !t.schema.is_empty() && !schemas.iter().any(|s| s.eq_ignore_ascii_case(&t.schema)) {
+            schemas.push(t.schema.clone());
+        }
+    }
+    schemas.sort();
+    schemas.dedup();
 
     Ok(SchemaGraph {
-        database_name: db_name.to_string(),
+        database_name: active_db_name,
         server_version: version,
         databases,
-        tables: table_map.into_values().collect(),
+        schemas,
+        tables,
         foreign_keys,
         indexes,
         triggers,

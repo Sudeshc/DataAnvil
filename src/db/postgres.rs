@@ -162,8 +162,12 @@ pub async fn connect_postgres(
     if let Some(pwd) = &effective_password {
         cfg.password(pwd);
     }
-    if !profile.database.is_empty() {
-        cfg.dbname(&profile.database);
+    if !profile.database.trim().is_empty() {
+        cfg.dbname(profile.database.trim());
+    } else {
+        // Connect to standard maintenance DB when no specific database is chosen,
+        // so we can discover and browse ALL databases & schemas on the server.
+        cfg.dbname("postgres");
     }
     cfg.connect_timeout(std::time::Duration::from_secs(10));
 
@@ -289,10 +293,32 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
         .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect();
 
+    let active_db_name = client
+        .query_one("SELECT current_database()", &[])
+        .await
+        .ok()
+        .and_then(|r| r.try_get::<_, String>(0).ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| db_name.to_string());
+
     // Discover available databases on the server (best-effort; some wire-compat engines like QuestDB omit pg_database)
     let databases: Vec<String> = client
         .query(
             "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname",
+            &[],
+        )
+        .await
+        .ok()
+        .map(|rows| rows.into_iter().filter_map(|r| r.try_get::<_, String>(0).ok()).collect())
+        .unwrap_or_default();
+
+    // Discover ALL user schemas in the current database (including empty schemas!)
+    let mut schemas: Vec<String> = client
+        .query(
+            "SELECT nspname FROM pg_namespace
+             WHERE nspname NOT IN ('pg_catalog', 'information_schema')
+               AND nspname NOT LIKE 'pg_%'
+             ORDER BY nspname",
             &[],
         )
         .await
@@ -331,14 +357,15 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
                     },
                 );
             }
-            // O(1) catalog stats (estimated rows + total relation size) in a single metadata query — zero table scans!
+            // O(1) catalog stats (estimated rows + total relation size) using pg_stat_user_tables fallback before ANALYZE!
             if let Ok(stat_rows) = client
                 .query(
                     "SELECT n.nspname, c.relname,
-                            GREATEST(c.reltuples, 0)::bigint,
+                            GREATEST(COALESCE(s.n_live_tup, 0), GREATEST(c.reltuples, 0)::bigint),
                             pg_total_relation_size(c.oid)::bigint
                      FROM pg_class c
                      JOIN pg_namespace n ON n.oid = c.relnamespace
+                     LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
                      WHERE c.relkind IN ('r', 'p', 'm')
                        AND n.nspname NOT IN ('pg_catalog', 'information_schema')
                        AND n.nspname NOT LIKE 'pg_%'",
@@ -510,11 +537,21 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
         })
         .collect();
 
+    let tables: Vec<TableMeta> = table_map.into_values().collect();
+    for t in &tables {
+        if !t.schema.is_empty() && !schemas.iter().any(|s| s == &t.schema) {
+            schemas.push(t.schema.clone());
+        }
+    }
+    schemas.sort();
+    schemas.dedup();
+
     Ok(SchemaGraph {
-        database_name: db_name.to_string(),
+        database_name: active_db_name,
         server_version: version,
         databases,
-        tables: table_map.into_values().collect(),
+        schemas,
+        tables,
         foreign_keys,
         indexes,
         triggers,

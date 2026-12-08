@@ -414,6 +414,7 @@ impl ExtraEngineClient {
             },
             server_version: format!("DuckDB {}", ver),
             databases: vec!["main".into()],
+            schemas: vec!["main".into()],
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -597,6 +598,7 @@ impl ExtraEngineClient {
                 self.database.clone()
             },
             server_version: "Trino / Presto SQL".into(),
+            schemas: databases.clone(),
             databases,
             tables,
             foreign_keys: Vec::new(),
@@ -720,6 +722,7 @@ impl ExtraEngineClient {
             } else {
                 self.database.clone()
             }],
+            schemas: Vec::new(),
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -843,6 +846,7 @@ impl ExtraEngineClient {
                 self.database.clone()
             },
             server_version: "InfluxDB".into(),
+            schemas: dbs.clone(),
             databases: dbs,
             tables,
             foreign_keys: Vec::new(),
@@ -1024,6 +1028,7 @@ impl ExtraEngineClient {
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: "Google BigQuery API v2".into(),
+            schemas: datasets.clone(),
             databases: datasets,
             tables,
             foreign_keys: Vec::new(),
@@ -1181,6 +1186,7 @@ impl ExtraEngineClient {
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: "Oracle Database (ORDS)".into(),
+            schemas: vec![owner.clone()],
             databases: vec![owner],
             tables,
             foreign_keys: Vec::new(),
@@ -1234,6 +1240,7 @@ impl ExtraEngineClient {
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: "Snowflake".into(),
+            schemas: Vec::new(),
             databases,
             tables,
             foreign_keys: Vec::new(),
@@ -1284,6 +1291,7 @@ impl ExtraEngineClient {
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: "Databricks SQL".into(),
+            schemas: Vec::new(),
             databases,
             tables,
             foreign_keys: Vec::new(),

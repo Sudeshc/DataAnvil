@@ -112,7 +112,7 @@ pub fn build_default_mock_rules(
     let pk_count = table.columns.iter().filter(|c| c.is_primary_key).count();
     let ddl_upper = table.ddl.as_deref().unwrap_or("").to_uppercase();
 
-    table
+    let mut rules: Vec<MockColumnRule> = table
         .columns
         .iter()
         .map(|col| {
@@ -188,7 +188,36 @@ pub fn build_default_mock_rules(
                 is_unique,
             }
         })
-        .collect()
+        .collect();
+
+    // For schemaless document collections (MongoDB / DocumentDB / CouchDB) where O(1) metadata
+    // introspection only lists `_id`, seed realistic default document fields so Mock Data Gen works!
+    if table.columns.len() == 1
+        && table.columns[0].name == "_id"
+        && !rules
+            .iter()
+            .any(|r| r.generator != MockGeneratorKind::SkipAutoIncrement)
+    {
+        for (fname, ftype, fgen, uniq) in [
+            ("name", "String", MockGeneratorKind::FullName, false),
+            ("email", "String", MockGeneratorKind::Email, true),
+            ("status", "String", MockGeneratorKind::Status, false),
+            ("created_at", "Date", MockGeneratorKind::Timestamp, false),
+        ] {
+            rules.push(MockColumnRule {
+                column_name: fname.into(),
+                data_type: ftype.into(),
+                generator: fgen,
+                fk_target: None,
+                static_value: String::new(),
+                min_int: 1,
+                max_int: 1000,
+                is_unique: uniq,
+            });
+        }
+    }
+
+    rules
 }
 
 fn infer_generator(name: &str, ty: &str) -> MockGeneratorKind {

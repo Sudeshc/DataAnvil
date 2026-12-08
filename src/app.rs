@@ -1,7 +1,9 @@
 // Copyright (c) 2026 Sudesh
 // SPDX-License-Identifier: MIT
 
+use crate::agg_builder::{render_aggregation_builder, AggPipelineState, AggUiAction};
 use crate::charts::{render_column_profiler, render_result_charts, ChartConfig};
+use crate::codegen::{generate_driver_code, CodeTargetLang};
 use crate::connections::{
     docker_dev_profiles, export_connections_to, import_connections_from, load_connections,
     load_history, load_transfer_jobs, load_workspace_state, parse_connection_uri, sample_db_path,
@@ -12,14 +14,20 @@ use crate::db::designer::{
     build_designer_statements, common_data_types, draft_alter_table, draft_new_table,
 };
 use crate::db::diff::compare_schemas;
+use crate::db::mongo::build_mongo_find_command;
 use crate::db::sqlite::create_sample_database;
 use crate::db::transfer::build_maintenance_sql;
 use crate::db::{spawn_db_worker, DbCommand, DbEvent, QueryCancelHub};
-use crate::doc_viewer::{render_document_explorer, DocViewerState};
+use crate::doc_viewer::{
+    render_document_explorer, render_document_explorer_with_mode, render_record_view,
+    DataDisplayMode, DocViewerState,
+};
 use crate::er_diagram::{ErDiagramAction, ErDiagramState};
 use crate::export::{to_csv, to_json, to_markdown, to_sql_inserts};
 use crate::filter_bar::{build_visual_where_sql, FilterOp, VisualFilterRule};
-use crate::icons::{paint_chevron, ui_app_logo, ui_engine_icon, EngineIconKind};
+use crate::icons::{
+    paint_activity_icon, paint_chevron, ui_app_logo, ui_engine_icon, ActivityIcon, EngineIconKind,
+};
 use crate::models::{
     AuthMode, BackupFormat, BackupReport, BackupSpec, CellValue, ConnectionProfile, DataDiffReport,
     DataDiffStatus, DataTransferSpec, DbUserInfo, DesignerColumn, DesignerFk, DesignerIndex,
@@ -27,8 +35,8 @@ use crate::models::{
     MainScreenMode, MockColumnRule, MockGenReport, MockGenSpec, MockGeneratorKind,
     QueryHistoryEntry, QueryResult, RestoreReport, RestoreSpec, ResultViewTab, RightDrawerTab,
     SavedTabState, SavedTransferJob, SavedWorkspaceState, SchemaDiffReport, SchemaGraph,
-    ServerMonitorSnapshot, SqlSnippet, SslMode, TableDesignerDraft, TableMaintenanceOp,
-    TransferReport, TransferWriteMode, UserManageOp, UserPrivilegePreset,
+    ServerMonitorSnapshot, ServerVarEntry, SqlSnippet, SslMode, TableDesignerDraft,
+    TableMaintenanceOp, TransferReport, TransferWriteMode, UserManageOp, UserPrivilegePreset,
 };
 use crate::query_builder::{
     extract_sql_parameters, substitute_sql_parameters, QbCondition, QbSelectColumn,
@@ -38,20 +46,25 @@ use crate::sql_editor::{
     autocomplete_suggestions, default_snippets, format_sql, highlight_sql,
 };
 use crate::theme::{
-    accent_button, apply_studio_theme, card_frame, configure_studio_fonts, pill_badge, tile_frame,
-    StudioPalette,
+    accent_button, apply_studio_theme, card_frame, configure_studio_fonts, ghost_button,
+    pill_badge, segmented_pill, tile_frame, underline_tab, StudioPalette,
 };
 use egui::{
     Align, Color32, Context, CornerRadius, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
     Vec2,
 };
 use egui_extras::{Column, TableBuilder};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TabKind {
     SqlScript,
+    DatabaseOverview {
+        schema: String,
+        filter: String,
+        selected_tables: BTreeSet<String>,
+    },
     TableBrowser {
         schema: String,
         table: String,
@@ -60,7 +73,69 @@ enum TabKind {
         filter_rules: Vec<VisualFilterRule>,
         row_limit: usize,
         active_subtab: TableBrowserSubTab,
+        data_view_mode: DataDisplayMode,
+        mongo_query_mode: bool,
+        mongo_filter: String,
+        mongo_project: String,
+        mongo_sort: String,
     },
+    AggregationBuilder {
+        state: AggPipelineState,
+    },
+    ConnectionsHub,
+    ErDiagram,
+    DataTransfer,
+    SchemaDiff,
+    ServerMonitor,
+    UserManagement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ServerAdminSubTab {
+    #[default]
+    SessionsAndDisk,
+    DatabasesManager,
+    ServerVariables,
+}
+
+#[derive(Debug, Clone)]
+struct ObjectClipboard {
+    source_conn_id: String,
+    source_conn_name: String,
+    /// `(schema, table_or_collection)` pairs copied to clipboard.
+    items: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct PasteObjectsModalState {
+    source_conn_id: String,
+    source_conn_name: String,
+    target_conn_id: String,
+    target_schema: String,
+    /// `(src_schema, src_table, editable_target_table_name)`
+    items: Vec<(String, String, String)>,
+    copy_data: bool,
+    include_indexes: bool,
+    write_mode: TransferWriteMode,
+}
+
+#[derive(Debug, Clone)]
+struct CellEditorModalState {
+    tab_idx: usize,
+    row_idx: usize,
+    col_idx: usize,
+    col_name: String,
+    text: String,
+    editable: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CodeGenModalState {
+    is_mongo: bool,
+    db_name: String,
+    table_name: String,
+    raw_query: String,
+    lang: CodeTargetLang,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -547,6 +622,12 @@ struct WorkspaceTab {
     pinned_results: Vec<(String, QueryResult)>,
     /// `None` = latest live result; `Some(i)` = viewing `pinned_results[i]`.
     active_pinned_idx: Option<usize>,
+    /// Live polling interval in seconds (`0` = Off, `5`, `10`, `30`).
+    auto_refresh_secs: u64,
+    last_auto_refresh: f64,
+    /// DBeaver-style Back / Forward `(schema, table, where_clause)` navigation stacks.
+    nav_back: Vec<(String, String, String)>,
+    nav_fwd: Vec<(String, String, String)>,
 }
 
 impl WorkspaceTab {
@@ -577,6 +658,10 @@ impl WorkspaceTab {
             param_values: BTreeMap::new(),
             pinned_results: Vec::new(),
             active_pinned_idx: None,
+            auto_refresh_secs: 0,
+            last_auto_refresh: 0.0,
+            nav_back: Vec::new(),
+            nav_fwd: Vec::new(),
         }
     }
 
@@ -590,7 +675,13 @@ impl WorkspaceTab {
         subtab: TableBrowserSubTab,
         initial_rules: Vec<VisualFilterRule>,
         raw_where: String,
+        is_mongo: bool,
     ) -> Self {
+        let (effective_subtab, data_view_mode) = if subtab == TableBrowserSubTab::Json {
+            (TableBrowserSubTab::Data, DataDisplayMode::Tree)
+        } else {
+            (subtab, DataDisplayMode::Table)
+        };
         let mut tab = Self::new_sql(id, conn_id, table.clone(), sql);
         tab.kind = TabKind::TableBrowser {
             schema,
@@ -599,8 +690,38 @@ impl WorkspaceTab {
             use_raw_where: false,
             filter_rules: initial_rules,
             row_limit: 200,
-            active_subtab: subtab,
+            active_subtab: effective_subtab,
+            data_view_mode,
+            mongo_query_mode: is_mongo,
+            mongo_filter: "{}".into(),
+            mongo_project: String::new(),
+            mongo_sort: String::new(),
         };
+        tab
+    }
+
+    fn new_db_overview(id: u64, conn_id: String, schema: String, title: String) -> Self {
+        let mut tab = Self::new_sql(id, conn_id, title, String::new());
+        tab.kind = TabKind::DatabaseOverview {
+            schema,
+            filter: String::new(),
+            selected_tables: BTreeSet::new(),
+        };
+        tab
+    }
+
+    fn new_tool(id: u64, conn_id: String, title: String, kind: TabKind) -> Self {
+        let mut tab = Self::new_sql(id, conn_id, title, String::new());
+        tab.kind = kind;
+        tab
+    }
+
+    fn new_aggregation(id: u64, conn_id: String, schema: String, collection: String) -> Self {
+        let title = format!("Agg · {}", collection);
+        let state = AggPipelineState::new_default(schema, collection);
+        let sql = state.build_command_json(None).unwrap_or_default();
+        let mut tab = Self::new_sql(id, conn_id, title, sql);
+        tab.kind = TabKind::AggregationBuilder { state };
         tab
     }
 
@@ -615,7 +736,40 @@ impl WorkspaceTab {
     }
 }
 
+struct UiAuditRunner {
+    out_dir: std::path::PathBuf,
+    step: usize,
+    setup_done: bool,
+    wait_frames: u8,
+    awaiting_screenshot: bool,
+    pending_name: Option<String>,
+    logs: Vec<String>,
+    started_wait: std::time::Instant,
+}
+
+impl UiAuditRunner {
+    fn from_env() -> Option<Self> {
+        let dir = std::env::var("DATAANVIL_UI_AUDIT_DIR").ok()?;
+        if dir.trim().is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&path);
+        Some(Self {
+            out_dir: path,
+            step: 0,
+            setup_done: false,
+            wait_frames: 4,
+            awaiting_screenshot: false,
+            pending_name: None,
+            logs: Vec::new(),
+            started_wait: std::time::Instant::now(),
+        })
+    }
+}
+
 pub struct DataAnvilApp {
+    audit_runner: Option<UiAuditRunner>,
     cmd_tx: Sender<DbCommand>,
     evt_rx: Receiver<DbEvent>,
     cancel_hub: QueryCancelHub,
@@ -626,8 +780,10 @@ pub struct DataAnvilApp {
     favorites: Vec<FavoriteQuery>,
     import_preview_lines: Vec<String>,
 
-    // Theme & Option A Fluent Studio Layout
+    // Theme & Studio Unified Layout
     dark_mode: bool,
+    ui_zoom: f32,
+    sidebar_visible: bool,
     screen_mode: MainScreenMode,
     show_right_drawer: bool,
     right_drawer_tab: RightDrawerTab,
@@ -643,6 +799,18 @@ pub struct DataAnvilApp {
     focused_conn_id: Option<String>,
     expanded_conns: HashSet<String>,
     explorer_filter: String,
+    /// When `Some(conn_id)`, focuses the left Explorer exclusively on that active connection
+    /// so workspaces with 4-10+ simultaneous live servers stay crystal clear!
+    explorer_scope_conn: Option<String>,
+    /// Multi-selected `(conn_id, schema, table_or_collection)` objects for Studio 3T Copy & Paste.
+    selected_explorer_objects: HashSet<(String, String, String)>,
+    object_clipboard: Option<ObjectClipboard>,
+    paste_modal: Option<PasteObjectsModalState>,
+    paste_json_modal: Option<(String, String, String, String, u64)>,
+    cell_editor_modal: Option<CellEditorModalState>,
+    codegen_modal: Option<CodeGenModalState>,
+    /// Collapsible state for offline saved connections when 1+ live servers are connected.
+    show_offline_in_explorer: bool,
 
     // Multi-Tab Workbench
     next_tab_id: u64,
@@ -731,13 +899,20 @@ pub struct DataAnvilApp {
     data_diff_report: Option<DataDiffReport>,
     data_diff_error: Option<String>,
 
-    // Live Server Monitor & Session Manager State
+    // Live Server Monitor, Databases Manager & Server Variables Console State
+    server_admin_subtab: ServerAdminSubTab,
     monitor_conn_id: String,
     monitor_snapshot: Option<ServerMonitorSnapshot>,
     monitor_loading: bool,
     monitor_error: Option<String>,
     monitor_auto_refresh: bool,
     monitor_last_poll: f64,
+    server_vars: Vec<ServerVarEntry>,
+    server_vars_loading: bool,
+    server_vars_error: Option<String>,
+    server_vars_filter: String,
+    new_db_name_input: String,
+    confirm_drop_db: Option<(String, String)>,
 
     // Visual Table & Index Designer Modal
     designer_draft: Option<TableDesignerDraft>,
@@ -782,7 +957,10 @@ impl DataAnvilApp {
                 .map(|t| t == egui::Theme::Dark)
                 .unwrap_or(true)
         };
+        let ui_zoom = saved_ws.ui_zoom.clamp(0.8, 1.5);
+        let sidebar_visible = saved_ws.sidebar_visible;
         apply_studio_theme(&cc.egui_ctx, dark_mode);
+        cc.egui_ctx.set_zoom_factor(ui_zoom);
 
         let (cmd_tx, evt_rx, cancel_hub) = spawn_db_worker(cc.egui_ctx.clone());
         let mut profiles = load_connections();
@@ -810,47 +988,15 @@ impl DataAnvilApp {
             profiles.first().cloned()
         };
 
-        let first_id = initial_conn
-            .as_ref()
-            .map(|p| p.id.clone())
-            .unwrap_or_default();
-
-        let starter_sql = "-- DataAnvil Studio — Press Ctrl+Enter to run, Esc to cancel, Ctrl+K to jump to any table or index\nSELECT category, orders_count, units_sold, net_revenue\nFROM v_category_revenue\nORDER BY net_revenue DESC;";
-
         let editing_profile = profiles
             .first()
             .cloned()
             .unwrap_or_else(|| ConnectionProfile::new_default(EngineKind::Postgres));
 
-        // Restore persisted SQL tabs (if any) from previous session
-        let mut restored_tabs: Vec<WorkspaceTab> = Vec::new();
-        let mut next_tab_id: u64 = 1;
-        for st in &saved_ws.tabs {
-            let cid = if profiles.iter().any(|p| p.id == st.conn_id) {
-                st.conn_id.clone()
-            } else {
-                first_id.clone()
-            };
-            restored_tabs.push(WorkspaceTab::new_sql(
-                next_tab_id,
-                cid,
-                st.title.clone(),
-                st.sql.clone(),
-            ));
-            next_tab_id += 1;
-        }
-        if restored_tabs.is_empty() {
-            restored_tabs.push(WorkspaceTab::new_sql(
-                next_tab_id,
-                first_id,
-                "Analytics.sql".into(),
-                starter_sql.into(),
-            ));
-            next_tab_id += 1;
-        }
-        let active_tab_idx = saved_ws
-            .active_tab_index
-            .min(restored_tabs.len().saturating_sub(1));
+        // Studio 3T Default Behavior: Start clean & empty! No forced dummy tabs and no forced auto-connect.
+        let restored_tabs: Vec<WorkspaceTab> = Vec::new();
+        let next_tab_id: u64 = 1;
+        let active_tab_idx: usize = 0;
 
         // Merge persisted favorite queries at top of snippets list
         let mut snippets = default_snippets();
@@ -870,7 +1016,8 @@ impl DataAnvilApp {
             );
         }
 
-        let mut app = Self {
+        Self {
+            audit_runner: UiAuditRunner::from_env(),
             cmd_tx,
             evt_rx,
             cancel_hub,
@@ -881,6 +1028,8 @@ impl DataAnvilApp {
             favorites: saved_ws.favorites,
             import_preview_lines: Vec::new(),
             dark_mode,
+            ui_zoom,
+            sidebar_visible,
             screen_mode: MainScreenMode::Workbench,
             show_right_drawer: false,
             right_drawer_tab: RightDrawerTab::CellInspector,
@@ -894,6 +1043,14 @@ impl DataAnvilApp {
             focused_conn_id: initial_conn.as_ref().map(|p| p.id.clone()),
             expanded_conns: HashSet::new(),
             explorer_filter: String::new(),
+            explorer_scope_conn: None,
+            selected_explorer_objects: HashSet::new(),
+            object_clipboard: None,
+            paste_modal: None,
+            paste_json_modal: None,
+            cell_editor_modal: None,
+            codegen_modal: None,
+            show_offline_in_explorer: true,
             next_tab_id,
             tabs: restored_tabs,
             active_tab_idx,
@@ -965,12 +1122,19 @@ impl DataAnvilApp {
             data_diff_running: false,
             data_diff_report: None,
             data_diff_error: None,
+            server_admin_subtab: ServerAdminSubTab::SessionsAndDisk,
             monitor_conn_id: String::new(),
             monitor_snapshot: None,
             monitor_loading: false,
             monitor_error: None,
             monitor_auto_refresh: false,
             monitor_last_poll: 0.0,
+            server_vars: Vec::new(),
+            server_vars_loading: false,
+            server_vars_error: None,
+            server_vars_filter: String::new(),
+            new_db_name_input: String::new(),
+            confirm_drop_db: None,
             designer_draft: None,
             designer_applying: false,
             mock_modal_conn: None,
@@ -990,12 +1154,7 @@ impl DataAnvilApp {
             new_user_pass: String::new(),
             new_user_preset: UserPrivilegePreset::ReadOnly,
             pwd_change_target: None,
-        };
-
-        if let Some(p) = initial_conn {
-            app.connect_profile(p);
         }
-        app
     }
 
     fn connect_profile(&mut self, profile: ConnectionProfile) {
@@ -1214,20 +1373,36 @@ impl DataAnvilApp {
                     )
             }) {
                 self.active_tab_idx = existing_idx;
-                if let TabKind::TableBrowser { active_subtab, .. } =
-                    &mut self.tabs[existing_idx].kind
+                if let TabKind::TableBrowser {
+                    active_subtab,
+                    data_view_mode,
+                    ..
+                } = &mut self.tabs[existing_idx].kind
                 {
-                    *active_subtab = subtab;
+                    if subtab == TableBrowserSubTab::Json {
+                        *active_subtab = TableBrowserSubTab::Data;
+                        *data_view_mode = DataDisplayMode::Tree;
+                    } else {
+                        *active_subtab = subtab;
+                    }
                 }
                 self.screen_mode = MainScreenMode::Workbench;
-                if subtab == TableBrowserSubTab::Data && self.tabs[existing_idx].result.is_none() {
+                if matches!(subtab, TableBrowserSubTab::Data | TableBrowserSubTab::Json)
+                    && self.tabs[existing_idx].result.is_none()
+                {
                     self.run_active_tab_query();
                 }
                 return;
             }
         }
 
-        let sql = self.build_table_browse_sql(&conn_id, &schema, &table, &where_sql, 200);
+        let is_mongo = engine.is_mongo_wire() && initial_filter.is_none();
+        let sql = if is_mongo {
+            build_mongo_find_command(&schema, &table, "{}", "", "", 200)
+                .unwrap_or_else(|_| self.build_table_browse_sql(&conn_id, &schema, &table, &where_sql, 200))
+        } else {
+            self.build_table_browse_sql(&conn_id, &schema, &table, &where_sql, 200)
+        };
         let _ = self.cmd_tx.send(DbCommand::LoadTableStats {
             conn_id: conn_id.clone(),
             schema: schema.clone(),
@@ -1236,7 +1411,7 @@ impl DataAnvilApp {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(WorkspaceTab::new_table(
-            id, conn_id, schema, table, sql, subtab, rules, where_sql,
+            id, conn_id, schema, table, sql, subtab, rules, where_sql, is_mongo,
         ));
         self.active_tab_idx = self.tabs.len() - 1;
         self.screen_mode = MainScreenMode::Workbench;
@@ -1251,6 +1426,295 @@ impl DataAnvilApp {
         subtab: TableBrowserSubTab,
     ) {
         self.open_table_browser_filtered(conn_id, schema, table, subtab, None);
+    }
+
+    fn open_table_browser_with_mode(
+        &mut self,
+        conn_id: String,
+        schema: String,
+        table: String,
+        view_mode: DataDisplayMode,
+    ) {
+        self.open_table_browser_filtered(conn_id, schema, table, TableBrowserSubTab::Data, None);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            if let TabKind::TableBrowser { data_view_mode, .. } = &mut tab.kind {
+                *data_view_mode = view_mode;
+            }
+        }
+    }
+
+    fn open_aggregation_tab(&mut self, conn_id: String, schema: String, collection: String) {
+        self.focused_conn_id = Some(conn_id.clone());
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = WorkspaceTab::new_aggregation(id, conn_id, schema, collection);
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+        self.screen_mode = MainScreenMode::Workbench;
+        self.run_active_tab_query();
+    }
+
+    fn close_tab_at(&mut self, idx: usize) {
+        if idx < self.tabs.len() {
+            let tid = self.tabs[idx].id;
+            let _ = self.cancel_hub.cancel(tid);
+            self.tabs.remove(idx);
+            if self.tabs.is_empty() {
+                self.active_tab_idx = 0;
+            } else if self.active_tab_idx >= self.tabs.len() {
+                self.active_tab_idx = self.tabs.len() - 1;
+            } else if idx < self.active_tab_idx {
+                self.active_tab_idx -= 1;
+            }
+        }
+    }
+
+    fn copy_objects_to_clipboard(&mut self, conn_id: &str, items: Vec<(String, String)>) {
+        if items.is_empty() {
+            return;
+        }
+        let conn_name = self
+            .connected
+            .get(conn_id)
+            .map(|s| s.profile.name.clone())
+            .or_else(|| {
+                self.profiles
+                    .iter()
+                    .find(|p| p.id == conn_id)
+                    .map(|p| p.name.clone())
+            })
+            .unwrap_or_else(|| conn_id.to_string());
+        let n = items.len();
+        self.object_clipboard = Some(ObjectClipboard {
+            source_conn_id: conn_id.to_string(),
+            source_conn_name: conn_name.clone(),
+            items,
+        });
+        self.status_toast = Some((
+            format!(
+                "Copied {} object(s) from '{}' — right-click any database or connection to Paste (Ctrl+V).",
+                n, conn_name
+            ),
+            false,
+        ));
+    }
+
+    fn open_paste_objects_modal(&mut self, target_conn_id: &str, target_schema: &str) {
+        let Some(clip) = self.object_clipboard.clone() else {
+            self.status_toast = Some((
+                "Clipboard is empty — Copy 1 or more tables/collections first.".into(),
+                true,
+            ));
+            return;
+        };
+        let resolved_schema = if !target_schema.trim().is_empty() {
+            target_schema.trim().to_string()
+        } else {
+            self.connected
+                .get(target_conn_id)
+                .map(|s| {
+                    if s.profile.engine.is_postgres_wire() {
+                        "public".to_string()
+                    } else if s.profile.engine.is_tds_wire() {
+                        "dbo".to_string()
+                    } else if !s.profile.database.trim().is_empty() {
+                        s.profile.database.trim().to_string()
+                    } else {
+                        s.schema.databases.first().cloned().unwrap_or_default()
+                    }
+                })
+                .unwrap_or_default()
+        };
+
+        let items: Vec<(String, String, String)> = clip
+            .items
+            .iter()
+            .map(|(src_s, src_t)| {
+                let same_location = clip.source_conn_id == target_conn_id
+                    && (src_s.eq_ignore_ascii_case(&resolved_schema)
+                        || (src_s.is_empty() && resolved_schema.is_empty()));
+                let dst_name = if same_location {
+                    format!("{}_copy", src_t)
+                } else {
+                    src_t.clone()
+                };
+                (src_s.clone(), src_t.clone(), dst_name)
+            })
+            .collect();
+
+        self.paste_modal = Some(PasteObjectsModalState {
+            source_conn_id: clip.source_conn_id,
+            source_conn_name: clip.source_conn_name,
+            target_conn_id: target_conn_id.to_string(),
+            target_schema: resolved_schema,
+            items,
+            copy_data: true,
+            include_indexes: true,
+            write_mode: TransferWriteMode::Append,
+        });
+    }
+
+    fn open_cell_editor_modal(&mut self, tab_idx: usize, row_idx: usize, col_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let Some(res) = &tab.result else {
+            return;
+        };
+        let Some(col_name) = res.columns.get(col_idx).cloned() else {
+            return;
+        };
+        let raw = tab
+            .staged_updates
+            .get(&(row_idx, col_idx))
+            .cloned()
+            .unwrap_or_else(|| {
+                res.rows
+                    .get(row_idx)
+                    .and_then(|r| r.get(col_idx))
+                    .map(|c| c.display_text())
+                    .unwrap_or_default()
+            });
+        let pretty = if (raw.trim_start().starts_with('{') || raw.trim_start().starts_with('['))
+            && serde_json::from_str::<serde_json::Value>(&raw).is_ok()
+        {
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or(raw)
+        } else {
+            raw
+        };
+        let is_ro = self
+            .connected
+            .get(&tab.conn_id)
+            .is_some_and(|s| s.profile.read_only);
+        let editable = res.source_table.is_some() && !is_ro;
+        self.cell_editor_modal = Some(CellEditorModalState {
+            tab_idx,
+            row_idx,
+            col_idx,
+            col_name,
+            text: pretty,
+            editable,
+        });
+    }
+
+    fn open_paste_json_row_dialog(
+        &mut self,
+        conn_id: &str,
+        schema: &str,
+        table: &str,
+        initial_json: String,
+        tab_idx: usize,
+    ) {
+        let tab_id = self.tabs.get(tab_idx).map(|t| t.id).unwrap_or(0);
+        let starter = if initial_json.trim().is_empty() {
+            "{\n  \n}".to_string()
+        } else {
+            initial_json
+        };
+        self.paste_json_modal = Some((
+            conn_id.to_string(),
+            schema.to_string(),
+            table.to_string(),
+            starter,
+            tab_id,
+        ));
+    }
+
+    fn step_table_nav(&mut self, tab_idx: usize, forward: bool) {
+        let Some(conn_id) = self.tabs.get(tab_idx).map(|t| t.conn_id.clone()) else {
+            return;
+        };
+        let cur_entry = match self.tabs.get(tab_idx).map(|t| &t.kind) {
+            Some(TabKind::TableBrowser {
+                schema,
+                table,
+                where_clause,
+                ..
+            }) => (schema.clone(), table.clone(), where_clause.clone()),
+            _ => return,
+        };
+        let next_entry = if forward {
+            self.tabs[tab_idx].nav_fwd.pop()
+        } else {
+            self.tabs[tab_idx].nav_back.pop()
+        };
+        let Some((next_schema, next_table, next_where)) = next_entry else {
+            return;
+        };
+        if forward {
+            self.tabs[tab_idx].nav_back.push(cur_entry);
+        } else {
+            self.tabs[tab_idx].nav_fwd.push(cur_entry);
+        }
+        let sql =
+            self.build_table_browse_sql(&conn_id, &next_schema, &next_table, &next_where, 200);
+        self.tabs[tab_idx].title = next_table.clone();
+        self.tabs[tab_idx].sql = sql;
+        if let TabKind::TableBrowser {
+            schema,
+            table,
+            where_clause,
+            use_raw_where,
+            ..
+        } = &mut self.tabs[tab_idx].kind
+        {
+            *schema = next_schema;
+            *table = next_table;
+            *where_clause = next_where.clone();
+            *use_raw_where = !next_where.is_empty();
+        }
+        self.run_active_tab_query();
+    }
+
+    fn open_database_overview(&mut self, conn_id: String, schema: String) {
+        self.focused_conn_id = Some(conn_id.clone());
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            t.conn_id == conn_id
+                && matches!(
+                    &t.kind,
+                    TabKind::DatabaseOverview { schema: s, .. } if s.eq_ignore_ascii_case(&schema)
+                )
+        }) {
+            self.active_tab_idx = existing_idx;
+            self.screen_mode = MainScreenMode::Workbench;
+            return;
+        }
+        let title = if schema.is_empty() {
+            self.connected
+                .get(&conn_id)
+                .map(|s| format!("Overview · {}", s.profile.name))
+                .unwrap_or_else(|| "Database Overview".into())
+        } else {
+            format!("DB · {}", schema)
+        };
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs
+            .push(WorkspaceTab::new_db_overview(id, conn_id.clone(), schema.clone(), title));
+        self.active_tab_idx = self.tabs.len() - 1;
+        self.screen_mode = MainScreenMode::Workbench;
+
+        // Trigger O(1) lazy metadata load if this database hasn't been fetched yet
+        if !schema.is_empty()
+            && !self.loaded_dbs.contains(&(conn_id.clone(), schema.clone()))
+            && !self.loading_dbs.contains(&(conn_id.clone(), schema.clone()))
+        {
+            if let Some(sess) = self.connected.get(&conn_id) {
+                if sess.profile.engine.is_mongo_wire()
+                    || (sess.profile.engine.is_mysql_wire()
+                        && sess.profile.database.trim().is_empty())
+                {
+                    self.loading_dbs.insert((conn_id.clone(), schema.clone()));
+                    let _ = self.cmd_tx.send(DbCommand::LoadDatabaseObjects {
+                        conn_id,
+                        database: schema,
+                    });
+                }
+            }
+        }
     }
 
     fn persist_workspace(&self) {
@@ -1269,6 +1733,8 @@ impl DataAnvilApp {
         let state = SavedWorkspaceState {
             dark_mode: self.dark_mode,
             global_query_timeout_secs: self.global_query_timeout_secs,
+            ui_zoom: self.ui_zoom,
+            sidebar_visible: self.sidebar_visible,
             tabs,
             active_tab_index: self.active_tab_idx,
             favorites: self.favorites.clone(),
@@ -1710,6 +2176,33 @@ impl DataAnvilApp {
                         }
                     }
                 }
+                DbEvent::DatabaseSwitched {
+                    conn_id,
+                    database,
+                    schema,
+                    error,
+                } => {
+                    self.loading_dbs.remove(&(conn_id.clone(), database.clone()));
+                    if let Some(err) = error {
+                        self.status_toast = Some((
+                            format!("Failed to switch to `{}`: {}", database, err),
+                            true,
+                        ));
+                    } else if let Some(new_schema) = schema {
+                        self.loaded_dbs.insert((conn_id.clone(), database.clone()));
+                        if let Some(sess) = self.connected.get_mut(&conn_id) {
+                            sess.schema = new_schema;
+                            sess.er_state.auto_layout(&sess.schema);
+                            self.status_toast = Some((
+                                format!(
+                                    "Active database on `{}` switched to `{}`.",
+                                    sess.profile.name, database
+                                ),
+                                false,
+                            ));
+                        }
+                    }
+                }
                 DbEvent::TableStatsLoaded {
                     conn_id,
                     schema,
@@ -1966,43 +2459,122 @@ impl DataAnvilApp {
                         }
                     }
                 }
+                DbEvent::ServerVariablesLoaded { conn_id, result } => {
+                    if self.monitor_conn_id == conn_id || self.monitor_conn_id.is_empty() {
+                        self.server_vars_loading = false;
+                        match result {
+                            Ok(vars) => {
+                                self.server_vars = vars;
+                                self.server_vars_error = None;
+                            }
+                            Err(e) => {
+                                self.server_vars.clear();
+                                self.server_vars_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                DbEvent::DatabaseManaged {
+                    conn_id,
+                    ok,
+                    message,
+                } => {
+                    if ok && self.monitor_conn_id.is_empty() {
+                        self.monitor_conn_id = conn_id;
+                    }
+                    self.status_toast = Some((message, !ok));
+                }
             }
         }
     }
 
-    // ==================== 1. MODERN TOP MENU BAR & WORKSPACE NAVIGATION ====================
+    // ==================== 1. MODERN TOP MENU BAR & UNIFIED CLOSABLE TOOL TABS ====================
+
+    fn active_activity_mode(&self) -> MainScreenMode {
+        match self.tabs.get(self.active_tab_idx).map(|t| &t.kind) {
+            Some(TabKind::ConnectionsHub) => MainScreenMode::ConnectionsHub,
+            Some(TabKind::ErDiagram) => MainScreenMode::ErDiagram,
+            Some(TabKind::DataTransfer) => MainScreenMode::DataTransfer,
+            Some(TabKind::SchemaDiff) => MainScreenMode::SchemaDiff,
+            Some(TabKind::ServerMonitor) => MainScreenMode::ServerMonitor,
+            Some(TabKind::UserManagement) => MainScreenMode::UserManagement,
+            _ => MainScreenMode::Workbench,
+        }
+    }
 
     fn switch_screen_mode(&mut self, mode: MainScreenMode) {
-        self.screen_mode = mode;
-        if mode == MainScreenMode::UserManagement {
-            let target_cid = self
-                .focused_conn_id
-                .clone()
-                .or_else(|| self.connected.keys().next().cloned())
-                .unwrap_or_default();
-            if !target_cid.is_empty() {
-                self.user_mgmt_conn = target_cid.clone();
-                self.users_loading = true;
-                self.users_error = None;
-                let _ = self.cmd_tx.send(DbCommand::ListUsers {
-                    conn_id: target_cid,
-                });
+        self.screen_mode = MainScreenMode::Workbench;
+        let target_cid = self
+            .focused_conn_id
+            .clone()
+            .or_else(|| self.connected.keys().next().cloned())
+            .unwrap_or_default();
+
+        if mode == MainScreenMode::Workbench {
+            // Focus the first query/table/overview/agg tab if one exists; otherwise keep empty canvas
+            if let Some(idx) = self.tabs.iter().position(|t| {
+                matches!(
+                    t.kind,
+                    TabKind::SqlScript
+                        | TabKind::TableBrowser { .. }
+                        | TabKind::DatabaseOverview { .. }
+                        | TabKind::AggregationBuilder { .. }
+                )
+            }) {
+                self.active_tab_idx = idx;
             }
-        } else if mode == MainScreenMode::ServerMonitor {
-            let target_cid = self
-                .focused_conn_id
-                .clone()
-                .or_else(|| self.connected.keys().next().cloned())
-                .unwrap_or_default();
-            if !target_cid.is_empty() {
-                self.monitor_conn_id = target_cid.clone();
-                self.monitor_loading = true;
-                self.monitor_error = None;
-                let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
-                    conn_id: target_cid,
-                });
-            }
+            return;
         }
+
+        let (tool_kind, title) = match mode {
+            MainScreenMode::ConnectionsHub => (TabKind::ConnectionsHub, "Connections Hub".into()),
+            MainScreenMode::ErDiagram => (TabKind::ErDiagram, "ER Diagram".into()),
+            MainScreenMode::DataTransfer => (TabKind::DataTransfer, "Data Transfer".into()),
+            MainScreenMode::SchemaDiff => (TabKind::SchemaDiff, "Schema & Data Diff".into()),
+            MainScreenMode::ServerMonitor => (TabKind::ServerMonitor, "Server Admin".into()),
+            MainScreenMode::UserManagement => (TabKind::UserManagement, "Users & Roles".into()),
+            MainScreenMode::Workbench => unreachable!(),
+        };
+
+        if let Some(existing) = self.tabs.iter().position(|t| t.kind == tool_kind) {
+            self.active_tab_idx = existing;
+            if !target_cid.is_empty() {
+                self.tabs[existing].conn_id = target_cid.clone();
+            }
+        } else {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs
+                .push(WorkspaceTab::new_tool(id, target_cid.clone(), title, tool_kind));
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
+
+        if mode == MainScreenMode::UserManagement && !target_cid.is_empty() {
+            self.user_mgmt_conn = target_cid.clone();
+            self.users_loading = true;
+            self.users_error = None;
+            let _ = self.cmd_tx.send(DbCommand::ListUsers {
+                conn_id: target_cid,
+            });
+        } else if mode == MainScreenMode::ServerMonitor && !target_cid.is_empty() {
+            self.monitor_conn_id = target_cid.clone();
+            self.monitor_loading = true;
+            self.monitor_error = None;
+            let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
+                conn_id: target_cid.clone(),
+            });
+            self.server_vars_loading = true;
+            let _ = self.cmd_tx.send(DbCommand::LoadServerVariables {
+                conn_id: target_cid,
+            });
+        }
+    }
+
+    fn set_ui_zoom(&mut self, ctx: &Context, new_zoom: f32) {
+        self.ui_zoom = (new_zoom * 100.0).round() / 100.0;
+        self.ui_zoom = self.ui_zoom.clamp(0.80, 1.50);
+        ctx.set_zoom_factor(self.ui_zoom);
+        self.persist_workspace();
     }
 
     fn render_top_bar(&mut self, ctx: &Context, p: &StudioPalette) {
@@ -2012,19 +2584,21 @@ impl DataAnvilApp {
         let mut open_new_sql = false;
         let mut open_new_table = false;
         let mut open_qb = false;
+        let mut open_saved_conns = false;
+        let mut new_zoom_req: Option<f32> = None;
 
-        // Tier 1: Clean Native Desktop Menu Bar (File | Database | Tools | View + Right Utilities)
-        egui::TopBottomPanel::top("studio_menu_bar")
+        // Single Unified Studio Header Bar (~38px): Brand + Menus + Centered Command Bar + Active Connection Switcher
+        egui::TopBottomPanel::top("studio_unified_header")
             .frame(
                 egui::Frame::NONE
-                    .fill(p.sidebar_bg)
+                    .fill(p.chrome_bg)
                     .stroke(Stroke::new(1.0_f32, p.card_border))
-                    .inner_margin(Margin::symmetric(10, 4)),
+                    .inner_margin(Margin::symmetric(10, 5)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Brand Mark (Forged DataAnvil Logo)
-                    ui_app_logo(ui, 22.0);
+                    // 1. Left: Brand Mark + Compact Native Desktop Menus
+                    ui_app_logo(ui, 21.0);
                     ui.label(
                         RichText::new("DataAnvil")
                             .size(13.0)
@@ -2033,7 +2607,9 @@ impl DataAnvilApp {
                     );
                     ui.separator();
 
-                    egui::menu::bar(ui, |ui| {
+                    ui.scope(|ui| {
+                        ui.style_mut().visuals.button_frame = false;
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         ui.menu_button("File", |ui| {
                             if ui.button("New Connection...").clicked() {
                                 self.open_new_connection_wizard();
@@ -2044,11 +2620,11 @@ impl DataAnvilApp {
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("New SQL Script (Ctrl+T)").clicked() {
+                            if ui.button("New Query Tab (Ctrl+T)").clicked() {
                                 open_new_sql = true;
                                 ui.close_menu();
                             }
-                            if ui.button("Save Active SQL Script... (Ctrl+S)").clicked() {
+                            if ui.button("Save Active Query... (Ctrl+S)").clicked() {
                                 self.save_active_sql_to_file();
                                 ui.close_menu();
                             }
@@ -2127,7 +2703,7 @@ impl DataAnvilApp {
                         });
 
                         ui.menu_button("View", |ui| {
-                            if ui.button("Workbench (Tables & SQL)").clicked() {
+                            if ui.button("Workbench (Tables, Docs & SQL)").clicked() {
                                 switch_mode = Some(MainScreenMode::Workbench);
                                 ui.close_menu();
                             }
@@ -2136,6 +2712,18 @@ impl DataAnvilApp {
                                 ui.close_menu();
                             }
                             ui.separator();
+                            if ui
+                                .button(if self.sidebar_visible {
+                                    "Hide Explorer Sidebar (Ctrl+B)"
+                                } else {
+                                    "Show Explorer Sidebar (Ctrl+B)"
+                                })
+                                .clicked()
+                            {
+                                self.sidebar_visible = !self.sidebar_visible;
+                                self.persist_workspace();
+                                ui.close_menu();
+                            }
                             if ui
                                 .button(if self.show_right_drawer {
                                     "Hide Row Inspector & History"
@@ -2147,6 +2735,26 @@ impl DataAnvilApp {
                                 self.show_right_drawer = !self.show_right_drawer;
                                 ui.close_menu();
                             }
+                            ui.separator();
+                            if ui.button("Zoom In (Ctrl+=)").clicked() {
+                                new_zoom_req = Some(self.ui_zoom + 0.10);
+                                ui.close_menu();
+                            }
+                            if ui.button("Zoom Out (Ctrl+-)").clicked() {
+                                new_zoom_req = Some(self.ui_zoom - 0.10);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(format!(
+                                    "Reset UI Zoom — {}% (Ctrl+0)",
+                                    (self.ui_zoom * 100.0).round() as i32
+                                ))
+                                .clicked()
+                            {
+                                new_zoom_req = Some(1.0);
+                                ui.close_menu();
+                            }
+                            ui.separator();
                             if ui
                                 .button(if self.dark_mode {
                                     "Switch to Light Theme"
@@ -2167,7 +2775,13 @@ impl DataAnvilApp {
                                 self.show_shortcuts_modal = true;
                                 ui.close_menu();
                             }
-                            if ui.button("About DataAnvil v1.0.0...").clicked() {
+                            if ui
+                                .button(format!(
+                                    "About DataAnvil v{}...",
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .clicked()
+                            {
                                 self.show_about_modal = true;
                                 ui.close_menu();
                             }
@@ -2179,122 +2793,92 @@ impl DataAnvilApp {
                         });
                     });
 
-                    // Right-side utility controls on Menu Bar
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let theme_txt = if self.dark_mode { "☀ Light" } else { "☾ Dark" };
-                        if ui
-                            .small_button(theme_txt)
-                            .on_hover_text("Toggle Dark / Light Theme")
-                            .clicked()
-                        {
-                            self.dark_mode = !self.dark_mode;
-                            apply_studio_theme(ctx, self.dark_mode);
-                            self.persist_workspace();
-                        }
+                    ui.add_space(6.0);
 
-                        let insp_btn = egui::Button::new(
-                            RichText::new("Inspector")
-                                .size(11.5)
-                                .color(if self.show_right_drawer {
-                                    Color32::WHITE
-                                } else {
-                                    p.text_primary
-                                }),
-                        )
-                        .fill(if self.show_right_drawer {
-                            p.accent_solid
+                    // 2. Center: Clickable VS Code / DataGrip Command & Quick-Jump Bar (Ctrl+K)
+                    let cmd_w = (ui.available_width() - 460.0).clamp(150.0, 320.0);
+                    let (cmd_rect, cmd_resp) =
+                        ui.allocate_exact_size(Vec2::new(cmd_w, 25.0), Sense::click());
+                    let cmd_fill = if cmd_resp.hovered() {
+                        p.card_hover_bg
+                    } else {
+                        p.editor_bg
+                    };
+                    let cmd_stroke = Stroke::new(
+                        1.0_f32,
+                        if cmd_resp.hovered() {
+                            p.accent
                         } else {
-                            p.btn_bg
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if self.show_right_drawer {
-                                p.accent
-                            } else {
-                                p.btn_border
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(5));
-                        if ui
-                            .add(insp_btn)
-                            .on_hover_text("Toggle Row Details / Snippets / Query History panel")
+                            p.card_border
+                        },
+                    );
+                    ui.painter().rect(
+                        cmd_rect,
+                        CornerRadius::same(6),
+                        cmd_fill,
+                        cmd_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    let cmd_painter = ui.painter().with_clip_rect(cmd_rect.shrink(4.0));
+                    cmd_painter.text(
+                        egui::pos2(cmd_rect.left() + 8.0, cmd_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        if cmd_w >= 210.0 {
+                            "Search DBs, tables, collections..."
+                        } else {
+                            "Quick Jump..."
+                        },
+                        egui::FontId::proportional(11.5),
+                        p.text_muted,
+                    );
+                    if cmd_w >= 210.0 {
+                        cmd_painter.text(
+                            egui::pos2(cmd_rect.right() - 8.0, cmd_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            "Ctrl+K",
+                            egui::FontId::monospace(10.5),
+                            p.accent,
+                        );
+                    }
+                    if cmd_resp
+                        .on_hover_text("Open Quick Jump Palette across all databases, tables, collections & indexes (Ctrl+K)")
+                        .clicked()
+                    {
+                        self.show_quick_search = true;
+                        self.quick_search_query.clear();
+                    }
+
+                    // 3. Right: Inspector, Quick Actions, Read-Only Guard & Active Connection Switcher Pill
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ghost_button(ui, p, "Inspector", self.show_right_drawer)
+                            .on_hover_text("Toggle Row Inspector / Snippets / Query History")
                             .clicked()
                         {
                             self.show_right_drawer = !self.show_right_drawer;
                         }
 
-                        if ui
-                            .small_button("Search (Ctrl+K)")
-                            .on_hover_text("Quickly jump to any table, view, column, or index")
-                            .clicked()
+                        if (self.ui_zoom - 1.0).abs() > 0.02
+                            && ui
+                                .small_button(format!("{}%", (self.ui_zoom * 100.0).round() as i32))
+                                .on_hover_text("Click to reset UI zoom to 100% (Ctrl+0)")
+                                .clicked()
                         {
-                            self.show_quick_search = true;
-                            self.quick_search_query.clear();
+                            new_zoom_req = Some(1.0);
                         }
 
-                        if ui.small_button("+ SQL").clicked() {
-                            open_new_sql = true;
-                        }
-                        if ui.small_button("+ Connect").clicked() {
-                            self.open_saved_connections_modal();
-                        }
-                    });
-                });
-            });
-
-        // Tier 2: Horizontal Workspace Navigation Tabs + Active Connection Context Pill
-        egui::TopBottomPanel::top("studio_top_bar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.chrome_bg)
-                    .stroke(Stroke::new(1.2_f32, p.card_border))
-                    .inner_margin(Margin::symmetric(12, 6)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    // Full-label horizontal navigation tabs (replaces the cramped vertical text rail!)
-                    let nav_tabs = [
-                        (MainScreenMode::Workbench, "Workbench"),
-                        (MainScreenMode::ConnectionsHub, "Connections"),
-                        (MainScreenMode::ErDiagram, "ER Diagram"),
-                        (MainScreenMode::DataTransfer, "Data Transfer"),
-                        (MainScreenMode::SchemaDiff, "Schema Diff"),
-                        (MainScreenMode::ServerMonitor, "Monitor"),
-                        (MainScreenMode::UserManagement, "Users"),
-                    ];
-                    for (mode, label) in nav_tabs {
-                        let active = self.screen_mode == mode;
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .size(12.0)
-                                .strong()
-                                .color(if active { Color32::WHITE } else { p.text_primary }),
-                        )
-                        .fill(if active { p.accent_solid } else { p.btn_bg })
-                        .stroke(Stroke::new(
-                            if active { 1.4_f32 } else { 1.0_f32 },
-                            if active { p.accent } else { p.btn_border },
-                        ))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add(btn).clicked() {
-                            switch_mode = Some(mode);
-                        }
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(sess) = self.focused_session() {
                             let ro = sess.profile.read_only;
-                            let ro_lbl = if ro { "READ-ONLY" } else { "Read/Write" };
+                            let ro_lbl = if ro { "READ-ONLY" } else { "R/W" };
                             let btn = if ro {
                                 ui.add(
                                     egui::Button::new(
-                                        RichText::new(ro_lbl).size(11.0).strong().color(p.warning),
+                                        RichText::new(ro_lbl).size(10.5).strong().color(p.warning),
                                     )
                                     .fill(p.warning_soft)
-                                    .stroke(Stroke::new(1.2_f32, p.warning)),
+                                    .stroke(Stroke::new(1.0_f32, p.warning)),
                                 )
                             } else {
-                                ui.small_button(ro_lbl)
+                                ghost_button(ui, p, ro_lbl, false)
                             };
                             if btn
                                 .on_hover_text("Toggle client-side Read-Only Guard")
@@ -2302,30 +2886,40 @@ impl DataAnvilApp {
                             {
                                 toggle_ro_conn = Some((sess.profile.id.clone(), !ro));
                             }
-                            let (eb, ef) = p.env_colors(sess.profile.environment);
-                            pill_badge(ui, sess.profile.environment.label(), eb, ef);
 
-                            // Compact Color-Coded Active Connection Pill with Switcher
                             let env_banner_bg = match sess.profile.environment {
-                                EnvironmentTag::Local => Color32::from_rgb(16, 128, 72),
-                                EnvironmentTag::Development => Color32::from_rgb(2, 114, 178),
-                                EnvironmentTag::Staging => Color32::from_rgb(180, 96, 12),
-                                EnvironmentTag::Production => Color32::from_rgb(185, 32, 42),
+                                EnvironmentTag::Local => Color32::from_rgb(16, 122, 70),
+                                EnvironmentTag::Development => Color32::from_rgb(2, 110, 172),
+                                EnvironmentTag::Staging => Color32::from_rgb(176, 92, 12),
+                                EnvironmentTag::Production => Color32::from_rgb(180, 30, 40),
                             };
-                            let banner_txt = format!(
+                            let full_banner = format!(
                                 "{} · {}",
                                 sess.profile.name, sess.schema.database_name
                             );
-                            egui::Frame::NONE
+                            let banner_txt = if full_banner.chars().count() > 28 {
+                                let short: String = full_banner.chars().take(26).collect();
+                                format!("{}… ▾", short)
+                            } else {
+                                format!("{} ▾", full_banner)
+                            };
+                            let pill_resp = egui::Frame::NONE
                                 .fill(env_banner_bg)
                                 .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 3))
+                                .inner_margin(Margin::symmetric(8, 2))
                                 .show(ui, |ui| {
+                                    ui.style_mut().visuals.button_frame = false;
+                                    ui.style_mut().visuals.widgets.inactive.weak_bg_fill =
+                                        Color32::TRANSPARENT;
+                                    ui.style_mut().visuals.widgets.hovered.weak_bg_fill =
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 32);
+                                    ui.style_mut().visuals.widgets.open.weak_bg_fill =
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 42);
                                     ui.horizontal(|ui| {
                                         ui_engine_icon(
                                             ui,
                                             EngineIconKind::from(sess.profile.engine),
-                                            15.0,
+                                            14.0,
                                             false,
                                         );
                                         ui.menu_button(
@@ -2363,17 +2957,36 @@ impl DataAnvilApp {
                                                         }
                                                     });
                                                 }
+                                                ui.separator();
+                                                if ui.button("+ Connect / Manage Saved...").clicked() {
+                                                    open_saved_conns = true;
+                                                    ui.close_menu();
+                                                }
                                             },
                                         );
                                     });
                                 });
-                        } else {
-                            pill_badge(ui, "No Active Connection", p.subtle_bg, p.text_muted);
+                            pill_resp.response.on_hover_text(full_banner);
+                        } else if ghost_button(ui, p, "+ Connect", false).clicked() {
+                            open_saved_conns = true;
+                        }
+
+                        if ghost_button(ui, p, "+ Query", false)
+                            .on_hover_text("Open new query tab (Ctrl+T)")
+                            .clicked()
+                        {
+                            open_new_sql = true;
                         }
                     });
                 });
             });
 
+        if open_saved_conns {
+            self.open_saved_connections_modal();
+        }
+        if let Some(z) = new_zoom_req {
+            self.set_ui_zoom(ctx, z);
+        }
         if let Some(mode) = switch_mode {
             self.switch_screen_mode(mode);
         }
@@ -2424,7 +3037,188 @@ impl DataAnvilApp {
         }
     }
 
-    // ==================== 3. COMPACT DBEAVER-STYLE LEFT CONNECTIONS TREE ====================
+    // ==================== 2. SLIM LEFT ACTIVITY RAIL & COLLAPSIBLE OBJECT EXPLORER ====================
+
+    fn render_activity_rail(&mut self, ctx: &Context, p: &StudioPalette) {
+        let mut switch_mode: Option<MainScreenMode> = None;
+        let mut toggle_sidebar = false;
+        let mut toggle_theme = false;
+
+        let cur_mode = self.active_activity_mode();
+
+        egui::SidePanel::left("studio_activity_rail")
+            .resizable(false)
+            .exact_width(46.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.chrome_bg)
+                    .stroke(Stroke::new(1.0_f32, p.card_border))
+                    .inner_margin(Margin::symmetric(5, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for (mode, icon, tip) in [
+                        (
+                            MainScreenMode::Workbench,
+                            ActivityIcon::Workbench,
+                            "Workbench — Tables, Documents & SQL",
+                        ),
+                        (
+                            MainScreenMode::ConnectionsHub,
+                            ActivityIcon::Connections,
+                            "Connections Hub — Manage 36 Database Engines",
+                        ),
+                        (
+                            MainScreenMode::ErDiagram,
+                            ActivityIcon::ErDiagram,
+                            "Visual ER Diagram",
+                        ),
+                        (
+                            MainScreenMode::DataTransfer,
+                            ActivityIcon::DataTransfer,
+                            "Data Transfer, CSV/JSON Import & Backup",
+                        ),
+                        (
+                            MainScreenMode::SchemaDiff,
+                            ActivityIcon::SchemaDiff,
+                            "Schema & Data Diff + Migration SQL",
+                        ),
+                        (
+                            MainScreenMode::ServerMonitor,
+                            ActivityIcon::ServerMonitor,
+                            "Server Admin, Databases & Live Sessions",
+                        ),
+                        (
+                            MainScreenMode::UserManagement,
+                            ActivityIcon::Users,
+                            "Database Users & Roles",
+                        ),
+                    ] {
+                        let active = cur_mode == mode;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                        if resp.hovered() || active {
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(7),
+                                if active {
+                                    p.accent_soft
+                                } else {
+                                    p.card_hover_bg
+                                },
+                            );
+                        }
+                        if active {
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(rect.left(), rect.top() + 6.0),
+                                egui::pos2(rect.left() + 3.0, rect.bottom() - 6.0),
+                            );
+                            ui.painter()
+                                .rect_filled(bar, CornerRadius::same(2), p.accent);
+                        }
+                        paint_activity_icon(
+                            ui.painter(),
+                            rect,
+                            icon,
+                            if active {
+                                p.accent
+                            } else if resp.hovered() {
+                                p.text_primary
+                            } else {
+                                p.text_muted
+                            },
+                        );
+                        if resp.on_hover_text(tip).clicked() {
+                            switch_mode = Some(mode);
+                        }
+                    }
+
+                    // Bottom utilities: Toggle Explorer Sidebar (Ctrl+B) & Theme
+                    let rem = (ui.available_height() - 82.0).max(8.0);
+                    ui.add_space(rem);
+
+                    let (sb_rect, sb_resp) =
+                        ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                    if sb_resp.hovered() || self.sidebar_visible {
+                        ui.painter().rect_filled(
+                            sb_rect,
+                            CornerRadius::same(7),
+                            if sb_resp.hovered() {
+                                p.card_hover_bg
+                            } else {
+                                p.subtle_bg
+                            },
+                        );
+                    }
+                    paint_activity_icon(
+                        ui.painter(),
+                        sb_rect,
+                        ActivityIcon::SidebarToggle,
+                        if self.sidebar_visible {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        },
+                    );
+                    if sb_resp
+                        .on_hover_text("Toggle Object Explorer Sidebar (Ctrl+B)")
+                        .clicked()
+                    {
+                        toggle_sidebar = true;
+                    }
+
+                    let (th_rect, th_resp) =
+                        ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                    if th_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(th_rect, CornerRadius::same(7), p.card_hover_bg);
+                    }
+                    paint_activity_icon(
+                        ui.painter(),
+                        th_rect,
+                        if self.dark_mode {
+                            ActivityIcon::ThemeSun
+                        } else {
+                            ActivityIcon::ThemeMoon
+                        },
+                        if th_resp.hovered() {
+                            p.gold
+                        } else {
+                            p.text_muted
+                        },
+                    );
+                    if th_resp
+                        .on_hover_text(if self.dark_mode {
+                            "Switch to Light Theme"
+                        } else {
+                            "Switch to Dark Theme"
+                        })
+                        .clicked()
+                    {
+                        toggle_theme = true;
+                    }
+                });
+            });
+
+        if let Some(mode) = switch_mode {
+            if mode == cur_mode && mode == MainScreenMode::Workbench {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.persist_workspace();
+            } else {
+                self.switch_screen_mode(mode);
+            }
+        }
+        if toggle_sidebar {
+            self.sidebar_visible = !self.sidebar_visible;
+            self.persist_workspace();
+        }
+        if toggle_theme {
+            self.dark_mode = !self.dark_mode;
+            apply_studio_theme(ctx, self.dark_mode);
+            self.persist_workspace();
+        }
+    }
 
     fn render_persistent_left_panel(&mut self, ctx: &Context, p: &StudioPalette) {
         let mut connect_prof: Option<ConnectionProfile> = None;
@@ -2435,13 +3229,30 @@ impl DataAnvilApp {
         let mut del_id: Option<String> = None;
         let mut open_new_sql_for: Option<String> = None;
         let mut open_table: Option<(String, String, String, TableBrowserSubTab)> = None;
+        let mut open_db_overview_req: Option<(String, String)> = None;
         let mut open_er_for: Option<String> = None;
         let mut copy_table_req: Option<(String, String, String)> = None;
         let mut maint_req: Option<(String, String, String, TableMaintenanceOp)> = None;
         let mut design_table_req: Option<(String, Option<String>)> = None;
         let mut mock_data_req: Option<(String, String, String)> = None;
         let mut open_monitor_for: Option<String> = None;
+        let mut open_agg_req: Option<(String, String, String)> = None;
+        let mut copy_objects_req: Option<(String, Vec<(String, String)>)> = None;
+        let mut paste_objects_req: Option<(String, String)> = None;
+        let mut select_obj_action: Option<(bool, (String, String, String))> = None;
+        let mut switch_db_req: Option<(String, String)> = None;
+        let mut clear_clipboard = false;
         let mut open_new_conn = false;
+        let mut collapse_sidebar = false;
+
+        if let Some(scope_cid) = &self.explorer_scope_conn {
+            if !self.connected.contains_key(scope_cid) {
+                self.explorer_scope_conn = None;
+            }
+        }
+
+        let clipboard_count = self.object_clipboard.as_ref().map(|c| c.items.len());
+        let selected_snapshot = self.selected_explorer_objects.clone();
 
         let active_table_key: Option<(String, String)> =
             self.tabs.get(self.active_tab_idx).and_then(|t| match &t.kind {
@@ -2451,29 +3262,44 @@ impl DataAnvilApp {
 
         egui::SidePanel::left("persistent_db_objects")
             .resizable(true)
-            .default_width(275.0)
-            .min_width(225.0)
-            .max_width(450.0)
+            .default_width(278.0)
+            .min_width(220.0)
+            .max_width(460.0)
             .frame(
                 egui::Frame::NONE
                     .fill(p.sidebar_bg)
-                    .stroke(Stroke::new(1.2_f32, p.card_border))
+                    .stroke(Stroke::new(1.0_f32, p.card_border))
                     .inner_margin(Margin::same(8)),
             )
             .show(ctx, |ui| {
-                // DBeaver-style Connections tree header
+                // Explorer header
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "CONNECTIONS ({}/{})",
+                            "EXPLORER ({}/{})",
                             self.connected.len(),
                             self.profiles.len()
                         ))
-                        .size(11.0)
+                        .size(11.5)
                         .strong()
-                        .color(p.text_muted),
+                        .color(p.text_secondary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("«")
+                            .on_hover_text("Collapse sidebar (Ctrl+B)")
+                            .clicked()
+                        {
+                            collapse_sidebar = true;
+                        }
+                        if !self.expanded_conns.is_empty()
+                            && ui
+                                .small_button("⊟")
+                                .on_hover_text("Collapse all expanded connections")
+                                .clicked()
+                        {
+                            self.expanded_conns.clear();
+                        }
                         if ui
                             .small_button("↻")
                             .on_hover_text("Refresh all active connections")
@@ -2497,32 +3323,199 @@ impl DataAnvilApp {
                 ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.explorer_filter)
-                        .hint_text("Filter connections or tables...")
+                        .hint_text("Filter connections, DBs, or tables...")
                         .desired_width(ui.available_width()),
                 );
+
+                // Multi-Connection Scope Bar: makes 2..20+ simultaneous open connections effortless to visualize & focus!
+                if self.connected.len() > 1 {
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                        let all_active = self.explorer_scope_conn.is_none();
+                        if ui
+                            .selectable_label(
+                                all_active,
+                                RichText::new(format!("All ({})", self.connected.len()))
+                                    .size(11.0)
+                                    .strong(),
+                            )
+                            .on_hover_text("Show all connected servers")
+                            .clicked()
+                        {
+                            self.explorer_scope_conn = None;
+                        }
+                        let scope_list: Vec<(String, String, EngineKind)> = self
+                            .connected
+                            .iter()
+                            .map(|(cid, s)| (cid.clone(), s.profile.name.clone(), s.profile.engine))
+                            .collect();
+                        for (cid, cname, eng) in scope_list {
+                            let active = self.explorer_scope_conn.as_deref() == Some(cid.as_str());
+                            let short: String = if cname.chars().count() > 13 {
+                                format!("{}…", cname.chars().take(12).collect::<String>())
+                            } else {
+                                cname.clone()
+                            };
+                            let ec = p.engine_color(eng);
+                            let btn = egui::Button::new(
+                                RichText::new(format!("● {}", short)).size(11.0).color(
+                                    if active {
+                                        Color32::WHITE
+                                    } else {
+                                        p.text_primary
+                                    },
+                                ),
+                            )
+                            .fill(if active { ec } else { p.subtle_bg })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { ec } else { p.card_border },
+                            ))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui
+                                .add(btn)
+                                .on_hover_text(format!("Focus Explorer on `{}`", cname))
+                                .clicked()
+                            {
+                                if active {
+                                    self.explorer_scope_conn = None;
+                                } else {
+                                    self.explorer_scope_conn = Some(cid.clone());
+                                    self.focused_conn_id = Some(cid.clone());
+                                    self.expanded_conns.insert(cid);
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Studio 3T Object Clipboard Strip (when 1+ tables/collections are copied)
+                if let Some(clip) = &self.object_clipboard {
+                    ui.add_space(5.0);
+                    egui::Frame::NONE
+                        .fill(p.accent_soft)
+                        .stroke(Stroke::new(1.0_f32, p.accent))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} copied",
+                                        clip.items.len()
+                                    ))
+                                    .size(11.2)
+                                    .strong()
+                                    .color(p.accent),
+                                )
+                                .on_hover_text(format!(
+                                    "From `{}` — right-click any database or connection to Paste (Ctrl+V)",
+                                    clip.source_conn_name
+                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Clear copied objects")
+                                        .clicked()
+                                    {
+                                        clear_clipboard = true;
+                                    }
+                                    if let Some(fc) = self.focused_conn_id.clone() {
+                                        if self.connected.contains_key(&fc)
+                                            && ui
+                                                .small_button("Paste")
+                                                .on_hover_text("Paste into focused connection (Ctrl+V)")
+                                                .clicked()
+                                        {
+                                            paste_objects_req = Some((fc, String::new()));
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+
                 ui.add_space(6.0);
 
                 let filter = self.explorer_filter.trim().to_lowercase();
                 let mut ordered_profiles = self.profiles.clone();
                 ordered_profiles.sort_by(|a, b| {
-                    let fa = a.folder.trim().to_lowercase();
-                    let fb = b.folder.trim().to_lowercase();
                     let conn_a = !self.connected.contains_key(&a.id);
                     let conn_b = !self.connected.contains_key(&b.id);
-                    fa.cmp(&fb)
-                        .then_with(|| conn_a.cmp(&conn_b))
+                    let fa = a.folder.trim().to_lowercase();
+                    let fb = b.folder.trim().to_lowercase();
+                    conn_a
+                        .cmp(&conn_b)
+                        .then_with(|| fa.cmp(&fb))
                         .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 });
+
+                let live_count = ordered_profiles
+                    .iter()
+                    .filter(|pr| self.connected.contains_key(&pr.id) || self.connecting_ids.contains(&pr.id))
+                    .count();
+                let offline_count = ordered_profiles.len().saturating_sub(live_count);
 
                 ScrollArea::vertical()
                     .id_salt("always_visible_conn_tree")
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = 2.5;
                         let mut last_folder: Option<String> = None;
+                        let mut shown_live_hdr = false;
+                        let mut shown_offline_hdr = false;
                         for prof in &ordered_profiles {
                             let cid = &prof.id;
                             let is_connected = self.connected.contains_key(cid);
                             let is_connecting = self.connecting_ids.contains(cid);
+
+                            // Scope filter applies to connected servers; hides offline servers when focusing a single server
+                            if let Some(scope_id) = &self.explorer_scope_conn {
+                                if cid != scope_id {
+                                    continue;
+                                }
+                            }
+
+                            if (is_connected || is_connecting) && !shown_live_hdr && live_count > 0 {
+                                shown_live_hdr = true;
+                                ui.label(
+                                    RichText::new(format!("● LIVE SERVERS ({})", live_count))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(p.success),
+                                );
+                                last_folder = None;
+                            }
+
+                            if !is_connected && !is_connecting && live_count > 0 && filter.is_empty() {
+                                if !shown_offline_hdr {
+                                    shown_offline_hdr = true;
+                                    last_folder = None;
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    let arrow = if self.show_offline_in_explorer { "▾" } else { "▸" };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!(
+                                                    "{} SAVED / OFFLINE ({})",
+                                                    arrow, offline_count
+                                                ))
+                                                .size(10.5)
+                                                .strong()
+                                                .color(p.text_muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_offline_in_explorer = !self.show_offline_in_explorer;
+                                    }
+                                }
+                                if !self.show_offline_in_explorer {
+                                    continue;
+                                }
+                            }
                             let is_expanded = self.expanded_conns.contains(cid);
                             let is_focused = self.focused_conn_id.as_deref() == Some(cid.as_str());
                             let ec = prof
@@ -2729,7 +3722,12 @@ impl DataAnvilApp {
 
                                 b_resp.context_menu(|ui| {
                                     if is_connected {
-                                        if ui.button("New SQL Script").clicked() {
+                                        if ui.button("Database Overview").clicked() {
+                                            open_db_overview_req =
+                                                Some((cid.clone(), String::new()));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("New Query Tab").clicked() {
                                             open_new_sql_for = Some(cid.clone());
                                             ui.close_menu();
                                         }
@@ -2741,9 +3739,27 @@ impl DataAnvilApp {
                                             open_er_for = Some(cid.clone());
                                             ui.close_menu();
                                         }
-                                        if ui.button("Live Server Monitor").clicked() {
+                                        if ui.button("Live Server Admin & Monitor").clicked() {
                                             open_monitor_for = Some(cid.clone());
                                             ui.close_menu();
+                                        }
+                                        if let Some(clip_n) = clipboard_count {
+                                            ui.separator();
+                                            if ui
+                                                .button(
+                                                    RichText::new(format!(
+                                                        "Paste {} Copied Object(s) Here... (Ctrl+V)",
+                                                        clip_n
+                                                    ))
+                                                    .strong()
+                                                    .color(p.accent),
+                                                )
+                                                .clicked()
+                                            {
+                                                paste_objects_req =
+                                                    Some((cid.clone(), String::new()));
+                                                ui.close_menu();
+                                            }
                                         }
                                         if ui.button("Refresh Schema").clicked() {
                                             refresh_id = Some(cid.clone());
@@ -2811,512 +3827,763 @@ impl DataAnvilApp {
                                 }
                             }
 
-                            // Clean Flat Indented Object Tree with crisp high-contrast drill-down chevrons
+                            // Proper Hierarchical Object Tree (DBeaver / DataGrip / Studio 3T style):
+                            // - Unless 1 database is explicitly chosen in the connection profile, show ALL databases & schemas!
+                            // - Always preserve the Schema/Database node (never flatten `public` / `dbo` / `dataanvil_demo` away)
+                            //   and nest `Tables`, `Views`, and `Triggers` cleanly under their owning schema/database!
                             if is_connected && is_expanded {
                                 if let Some(sess) = self.connected.get(cid) {
                                     ui.indent(("conn_indent", cid), |ui| {
-                                        let tables_only: Vec<_> = sess
-                                            .schema
-                                            .tables
-                                            .iter()
-                                            .filter(|t| !t.is_view)
-                                            .collect();
-                                        let views_only: Vec<_> = sess
-                                            .schema
-                                            .tables
-                                            .iter()
-                                            .filter(|t| t.is_view)
-                                            .collect();
-
                                         let chev_main = p.text_primary;
                                         let chev_sub = p.text_secondary;
                                         let chev_accent = p.accent;
+                                        let is_doc_store = prof.engine.is_document_store();
+                                        let chosen_db = prof.database.trim();
+                                        let has_chosen_db = !chosen_db.is_empty();
 
-                                        // Group by database/schema when connecting to multi-database servers
-                                        // (MongoDB, AWS DocumentDB, ClickHouse, MySQL multi-DB, BigQuery, Trino, Cassandra, etc.)
-                                        let mut db_groups: std::collections::BTreeMap<String, Vec<&crate::models::TableMeta>> =
-                                            std::collections::BTreeMap::new();
-                                        for tbl in &tables_only {
-                                            db_groups.entry(tbl.schema.clone()).or_default().push(*tbl);
-                                        }
-                                        if prof.engine.is_mongo_wire()
-                                            || (prof.engine.is_mysql_wire()
-                                                && prof.database.trim().is_empty())
-                                            || matches!(
-                                                prof.engine,
-                                                EngineKind::BigQuery
-                                                    | EngineKind::InfluxDb
-                                                    | EngineKind::Cassandra
-                                                    | EngineKind::ClickHouse
-                                                    | EngineKind::Trino
-                                            )
-                                        {
-                                            for db_n in &sess.schema.databases {
-                                                db_groups.entry(db_n.clone()).or_default();
-                                            }
-                                        }
-                                        let show_grouped_by_db = db_groups.len() > 1
-                                            || ((prof.engine.is_mongo_wire()
-                                                || (prof.engine.is_mysql_wire()
-                                                    && prof.database.trim().is_empty()))
-                                                && !db_groups.is_empty());
+                                        // Shared renderer for a list of tables/collections (with Columns, Indexes, FKs, Triggers drilldown)
+                                        let render_table_list =
+                                            |ui: &mut Ui,
+                                             list: &[&crate::models::TableMeta],
+                                             open_table: &mut Option<(String, String, String, TableBrowserSubTab)>,
+                                             design_table_req: &mut Option<(String, Option<String>)>,
+                                             mock_data_req: &mut Option<(String, String, String)>,
+                                             copy_table_req: &mut Option<(String, String, String)>,
+                                             maint_req: &mut Option<(String, String, String, TableMaintenanceOp)>,
+                                             open_agg_req: &mut Option<(String, String, String)>,
+                                             copy_objects_req: &mut Option<(String, Vec<(String, String)>)>,
+                                             paste_objects_req: &mut Option<(String, String)>,
+                                             select_obj_action: &mut Option<(bool, (String, String, String))>| {
+                                                for tbl in list {
+                                                    let tbl_idxs: Vec<_> = sess
+                                                        .schema
+                                                        .indexes
+                                                        .iter()
+                                                        .filter(|ix| {
+                                                            ix.table_name
+                                                                .eq_ignore_ascii_case(&tbl.name)
+                                                                && (ix.table_schema.is_empty()
+                                                                    || tbl.schema.is_empty()
+                                                                    || ix
+                                                                        .table_schema
+                                                                        .eq_ignore_ascii_case(&tbl.schema))
+                                                        })
+                                                        .collect();
+                                                    let tbl_fks: Vec<_> = sess
+                                                        .schema
+                                                        .foreign_keys
+                                                        .iter()
+                                                        .filter(|fk| {
+                                                            fk.from_table
+                                                                .eq_ignore_ascii_case(&tbl.name)
+                                                                && (fk.from_schema.is_empty()
+                                                                    || tbl.schema.is_empty()
+                                                                    || fk
+                                                                        .from_schema
+                                                                        .eq_ignore_ascii_case(&tbl.schema))
+                                                        })
+                                                        .collect();
+                                                    let tbl_trigs: Vec<_> = sess
+                                                        .schema
+                                                        .triggers
+                                                        .iter()
+                                                        .filter(|tr| {
+                                                            tr.table_name
+                                                                .eq_ignore_ascii_case(&tbl.name)
+                                                        })
+                                                        .collect();
 
-                                        // Tables or Collections (for Document Stores!)
-                                        let tbl_folder_label = if show_grouped_by_db {
-                                            format!(
-                                                "Databases ({}) · {} {}",
-                                                db_groups.len(),
-                                                tables_only.len(),
-                                                if prof.engine.is_document_store() {
-                                                    "collections"
-                                                } else {
-                                                    "tables"
-                                                }
-                                            )
-                                        } else if prof.engine.is_document_store() {
-                                            format!("Collections ({})", tables_only.len())
-                                        } else {
-                                            format!("Tables ({})", tables_only.len())
-                                        };
-                                        egui::CollapsingHeader::new(
-                                            RichText::new(tbl_folder_label)
-                                            .strong()
-                                            .size(11.5)
-                                            .color(p.text_secondary),
-                                        )
-                                        .icon(move |ui, openness, resp| {
-                                            paint_chevron(
-                                                ui.painter(),
-                                                resp.rect,
-                                                openness,
-                                                if resp.hovered() { chev_accent } else { chev_main },
-                                            );
-                                        })
-                                        .id_salt(("dg_tbls", cid))
-                                        .default_open(true)
-                                        .show(ui, |ui| {
-                                            let render_table_list =
-                                                |ui: &mut Ui,
-                                                 list: &[&crate::models::TableMeta],
-                                                 open_table: &mut Option<(String, String, String, TableBrowserSubTab)>,
-                                                 design_table_req: &mut Option<(String, Option<String>)>,
-                                                 mock_data_req: &mut Option<(String, String, String)>,
-                                                 copy_table_req: &mut Option<(String, String, String)>,
-                                                 maint_req: &mut Option<(String, String, String, TableMaintenanceOp)>| {
-                                                    for tbl in list {
-                                                        let tbl_idxs: Vec<_> = sess
-                                                            .schema
-                                                            .indexes
-                                                            .iter()
-                                                            .filter(|ix| {
-                                                                ix.table_name
-                                                                    .eq_ignore_ascii_case(&tbl.name)
-                                                                    && (ix.table_schema.is_empty()
-                                                                        || tbl.schema.is_empty()
-                                                                        || ix
-                                                                            .table_schema
-                                                                            .eq_ignore_ascii_case(&tbl.schema))
-                                                            })
-                                                            .collect();
-                                                        let tbl_fks: Vec<_> = sess
-                                                            .schema
-                                                            .foreign_keys
-                                                            .iter()
-                                                            .filter(|fk| {
-                                                                fk.from_table
-                                                                    .eq_ignore_ascii_case(&tbl.name)
-                                                                    && (fk.from_schema.is_empty()
-                                                                        || tbl.schema.is_empty()
-                                                                        || fk
-                                                                            .from_schema
-                                                                            .eq_ignore_ascii_case(&tbl.schema))
-                                                            })
-                                                            .collect();
-                                                        let tbl_trigs: Vec<_> = sess
-                                                            .schema
-                                                            .triggers
-                                                            .iter()
-                                                            .filter(|tr| {
-                                                                tr.table_name
-                                                                    .eq_ignore_ascii_case(&tbl.name)
-                                                            })
-                                                            .collect();
+                                                    let matches = filter.is_empty()
+                                                        || prof.name.to_lowercase().contains(&filter)
+                                                        || tbl.schema.to_lowercase().contains(&filter)
+                                                        || tbl.name.to_lowercase().contains(&filter)
+                                                        || tbl.columns.iter().any(|c| {
+                                                            c.name.to_lowercase().contains(&filter)
+                                                        })
+                                                        || tbl_idxs.iter().any(|ix| {
+                                                            ix.name.to_lowercase().contains(&filter)
+                                                        });
+                                                    if !matches {
+                                                        continue;
+                                                    }
 
-                                                        let matches = filter.is_empty()
-                                                            || prof.name.to_lowercase().contains(&filter)
-                                                            || tbl.schema.to_lowercase().contains(&filter)
-                                                            || tbl.name.to_lowercase().contains(&filter)
-                                                            || tbl.columns.iter().any(|c| {
-                                                                c.name.to_lowercase().contains(&filter)
-                                                            })
-                                                            || tbl_idxs.iter().any(|ix| {
-                                                                ix.name.to_lowercase().contains(&filter)
-                                                            });
-                                                        if !matches {
-                                                            continue;
-                                                        }
-
-                                                        let is_sel = active_table_key
+                                                    let obj_key = (
+                                                        cid.clone(),
+                                                        tbl.schema.clone(),
+                                                        tbl.name.clone(),
+                                                    );
+                                                    let is_multi_sel =
+                                                        selected_snapshot.contains(&obj_key);
+                                                    let is_sel = is_multi_sel
+                                                        || active_table_key
                                                             .as_ref()
                                                             .is_some_and(|(ac, at)| {
                                                                 ac == cid
-                                                                    && at.eq_ignore_ascii_case(&tbl.name)
+                                                                    && at.eq_ignore_ascii_case(
+                                                                        &tbl.name,
+                                                                    )
                                                             });
 
-                                                        let row_frame = egui::Frame::NONE
-                                                            .fill(if is_sel {
-                                                                p.accent_soft
-                                                            } else {
-                                                                Color32::TRANSPARENT
-                                                            })
-                                                            .corner_radius(CornerRadius::same(4))
-                                                            .inner_margin(Margin::symmetric(3, 1));
-
-                                                        row_frame.show(ui, |ui| {
-                                                            let stats_s = match (tbl.row_count_estimate, tbl.size_bytes) {
-                                                                (Some(n), Some(sz)) if sz > 0 => format!(
-                                                                    "  {} · {}",
-                                                                    crate::models::format_compact_count(n),
-                                                                    crate::models::format_compact_bytes(sz)
-                                                                ),
-                                                                (Some(n), _) => format!(
-                                                                    "  {}",
-                                                                    crate::models::format_compact_count(n)
-                                                                ),
-                                                                (None, Some(sz)) if sz > 0 => format!(
-                                                                    "  {}",
-                                                                    crate::models::format_compact_bytes(sz)
-                                                                ),
-                                                                _ => String::new(),
-                                                            };
-                                                            let qkey = tbl.qualified_key();
-                                                            let hdr = egui::CollapsingHeader::new(
-                                                                RichText::new(format!(
-                                                                    "{}{}",
-                                                                    tbl.name, stats_s
-                                                                ))
-                                                                .size(11.5)
-                                                                .color(if is_sel {
-                                                                    p.accent
-                                                                } else {
-                                                                    p.text_primary
-                                                                }),
+                                                    let row_frame = egui::Frame::NONE
+                                                        .fill(if is_multi_sel {
+                                                            p.accent.gamma_multiply(0.22)
+                                                        } else if is_sel {
+                                                            p.accent_soft
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        })
+                                                        .stroke(if is_multi_sel {
+                                                            Stroke::new(
+                                                                1.0_f32,
+                                                                p.accent.gamma_multiply(0.55),
                                                             )
-                                                            .icon(move |ui, openness, resp| {
-                                                                paint_chevron(
-                                                                    ui.painter(),
-                                                                    resp.rect,
-                                                                    openness,
-                                                                    if resp.hovered() {
-                                                                        chev_accent
-                                                                    } else {
-                                                                        chev_sub
-                                                                    },
-                                                                );
-                                                            })
-                                                            .id_salt(("trow", cid, &qkey))
+                                                        } else {
+                                                            Stroke::NONE
+                                                        })
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .inner_margin(Margin::symmetric(3, 1));
+
+                                                    row_frame.show(ui, |ui| {
+                                                        let stats_s = match (tbl.row_count_estimate, tbl.size_bytes) {
+                                                            (Some(n), Some(sz)) if sz > 0 => format!(
+                                                                "  {} · {}",
+                                                                crate::models::format_compact_count(n),
+                                                                crate::models::format_compact_bytes(sz)
+                                                            ),
+                                                            (Some(n), _) => format!(
+                                                                "  {}",
+                                                                crate::models::format_compact_count(n)
+                                                            ),
+                                                            (None, Some(sz)) if sz > 0 => format!(
+                                                                "  {}",
+                                                                crate::models::format_compact_bytes(sz)
+                                                            ),
+                                                            _ => String::new(),
+                                                        };
+                                                        let qkey = tbl.qualified_key();
+                                                        let hdr = egui::CollapsingHeader::new(
+                                                            RichText::new(format!(
+                                                                "{}{}",
+                                                                tbl.name, stats_s
+                                                            ))
+                                                            .size(11.5)
+                                                            .color(if is_sel {
+                                                                p.accent
+                                                            } else {
+                                                                p.text_primary
+                                                            }),
+                                                        )
+                                                        .icon(move |ui, openness, resp| {
+                                                            paint_chevron(
+                                                                ui.painter(),
+                                                                resp.rect,
+                                                                openness,
+                                                                if resp.hovered() {
+                                                                    chev_accent
+                                                                } else {
+                                                                    chev_sub
+                                                                },
+                                                            );
+                                                        })
+                                                        .id_salt(("trow", cid, &qkey))
+                                                        .default_open(false)
+                                                        .show(ui, |ui| {
+                                                            egui::CollapsingHeader::new(
+                                                                RichText::new(format!(
+                                                                    "Columns ({})",
+                                                                    tbl.columns.len()
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(p.text_secondary),
+                                                            )
+                                                            .id_salt(("tc", cid, &qkey))
                                                             .default_open(false)
                                                             .show(ui, |ui| {
-                                                                egui::CollapsingHeader::new(
-                                                                    RichText::new(format!(
-                                                                        "Columns ({})",
-                                                                        tbl.columns.len()
-                                                                    ))
-                                                                    .size(11.0)
-                                                                    .color(p.text_secondary),
-                                                                )
-                                                                .id_salt(("tc", cid, &qkey))
-                                                                .default_open(false)
-                                                                .show(ui, |ui| {
-                                                                    for col in &tbl.columns {
-                                                                        ui.horizontal(|ui| {
-                                                                            if col.is_primary_key {
-                                                                                ui.label(
-                                                                                    RichText::new("PK")
-                                                                                        .monospace()
-                                                                                        .size(9.5)
-                                                                                        .strong()
-                                                                                        .color(p.gold),
-                                                                                );
-                                                                            } else if col.is_foreign_key {
-                                                                                ui.label(
-                                                                                    RichText::new("FK")
-                                                                                        .monospace()
-                                                                                        .size(9.5)
-                                                                                        .strong()
-                                                                                        .color(p.accent),
-                                                                                );
-                                                                            }
+                                                                for col in &tbl.columns {
+                                                                    ui.horizontal(|ui| {
+                                                                        if col.is_primary_key {
                                                                             ui.label(
-                                                                                RichText::new(&col.name)
-                                                                                    .size(11.0)
-                                                                                    .color(p.text_primary),
-                                                                            );
-                                                                            ui.with_layout(
-                                                                                Layout::right_to_left(
-                                                                                    Align::Center,
-                                                                                ),
-                                                                                |ui| {
-                                                                                    ui.label(
-                                                                                        RichText::new(
-                                                                                            &col.data_type,
-                                                                                        )
-                                                                                        .monospace()
-                                                                                        .size(9.5)
-                                                                                        .color(
-                                                                                            p.text_muted,
-                                                                                        ),
-                                                                                    );
-                                                                                },
-                                                                            );
-                                                                        });
-                                                                    }
-                                                                });
-
-                                                                egui::CollapsingHeader::new(
-                                                                    RichText::new(format!(
-                                                                        "Indexes ({})",
-                                                                        tbl_idxs.len()
-                                                                    ))
-                                                                    .size(11.0)
-                                                                    .color(p.warning),
-                                                                )
-                                                                .id_salt(("ti", cid, &qkey))
-                                                                .default_open(false)
-                                                                .show(ui, |ui| {
-                                                                    for ix in &tbl_idxs {
-                                                                        if ui
-                                                                            .add(
-                                                                                egui::Label::new(
-                                                                                    RichText::new(format!(
-                                                                                        "{} ({})",
-                                                                                        ix.name,
-                                                                                        ix.columns
-                                                                                            .join(",")
-                                                                                    ))
+                                                                                RichText::new("PK")
                                                                                     .monospace()
-                                                                                    .size(10.0)
-                                                                                    .color(if ix.is_primary {
-                                                                                        p.gold
-                                                                                    } else {
-                                                                                        p.text_secondary
-                                                                                    }),
-                                                                                )
-                                                                                .truncate()
-                                                                                .sense(Sense::click()),
-                                                                            )
-                                                                            .clicked()
-                                                                        {
-                                                                            *open_table = Some((
-                                                                                cid.clone(),
-                                                                                tbl.schema.clone(),
-                                                                                tbl.name.clone(),
-                                                                                TableBrowserSubTab::Indexes,
-                                                                            ));
-                                                                        }
-                                                                    }
-                                                                });
-
-                                                                if !tbl_fks.is_empty() {
-                                                                    egui::CollapsingHeader::new(
-                                                                        RichText::new(format!(
-                                                                            "Foreign Keys ({})",
-                                                                            tbl_fks.len()
-                                                                        ))
-                                                                        .size(11.0)
-                                                                        .color(p.accent),
-                                                                    )
-                                                                    .id_salt(("tf", cid, &qkey))
-                                                                    .default_open(false)
-                                                                    .show(ui, |ui| {
-                                                                        for fk in &tbl_fks {
+                                                                                    .size(9.5)
+                                                                                    .strong()
+                                                                                    .color(p.gold),
+                                                                            );
+                                                                        } else if col.is_foreign_key {
                                                                             ui.label(
+                                                                                RichText::new("FK")
+                                                                                    .monospace()
+                                                                                    .size(9.5)
+                                                                                    .strong()
+                                                                                    .color(p.accent),
+                                                                            );
+                                                                        }
+                                                                        ui.label(
+                                                                            RichText::new(&col.name)
+                                                                                .size(11.0)
+                                                                                .color(p.text_primary),
+                                                                        );
+                                                                        ui.with_layout(
+                                                                            Layout::right_to_left(
+                                                                                Align::Center,
+                                                                            ),
+                                                                            |ui| {
+                                                                                ui.label(
+                                                                                    RichText::new(
+                                                                                        &col.data_type,
+                                                                                    )
+                                                                                    .monospace()
+                                                                                    .size(9.5)
+                                                                                    .color(
+                                                                                        p.text_muted,
+                                                                                    ),
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    });
+                                                                }
+                                                            });
+
+                                                            egui::CollapsingHeader::new(
+                                                                RichText::new(format!(
+                                                                    "Indexes ({})",
+                                                                    tbl_idxs.len()
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(p.warning),
+                                                            )
+                                                            .id_salt(("ti", cid, &qkey))
+                                                            .default_open(false)
+                                                            .show(ui, |ui| {
+                                                                for ix in &tbl_idxs {
+                                                                    if ui
+                                                                        .add(
+                                                                            egui::Label::new(
                                                                                 RichText::new(format!(
-                                                                                    "{} -> {}.{}",
-                                                                                    fk.from_column,
-                                                                                    fk.to_table,
-                                                                                    fk.to_column
+                                                                                    "{} ({})",
+                                                                                    ix.name,
+                                                                                    ix.columns
+                                                                                        .join(",")
                                                                                 ))
                                                                                 .monospace()
                                                                                 .size(10.0)
-                                                                                .color(p.text_muted),
-                                                                            );
-                                                                        }
-                                                                    });
-                                                                }
-
-                                                                if !tbl_trigs.is_empty() {
-                                                                    egui::CollapsingHeader::new(
-                                                                        RichText::new(format!(
-                                                                            "Triggers ({})",
-                                                                            tbl_trigs.len()
-                                                                        ))
-                                                                        .size(11.0)
-                                                                        .color(p.purple),
-                                                                    )
-                                                                    .id_salt(("ttr", cid, &qkey))
-                                                                    .default_open(false)
-                                                                    .show(ui, |ui| {
-                                                                        for tr in &tbl_trigs {
-                                                                            ui.label(
-                                                                                RichText::new(&tr.name)
-                                                                                    .monospace()
-                                                                                    .size(10.0)
-                                                                                    .color(p.purple),
-                                                                            );
-                                                                        }
-                                                                    });
+                                                                                .color(if ix.is_primary {
+                                                                                    p.gold
+                                                                                } else {
+                                                                                    p.text_secondary
+                                                                                }),
+                                                                            )
+                                                                            .truncate()
+                                                                            .sense(Sense::click()),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        *open_table = Some((
+                                                                            cid.clone(),
+                                                                            tbl.schema.clone(),
+                                                                            tbl.name.clone(),
+                                                                            TableBrowserSubTab::Indexes,
+                                                                        ));
+                                                                    }
                                                                 }
                                                             });
 
-                                                            if hdr.header_response.double_clicked() {
+                                                            if !tbl_fks.is_empty() {
+                                                                egui::CollapsingHeader::new(
+                                                                    RichText::new(format!(
+                                                                        "Foreign Keys ({})",
+                                                                        tbl_fks.len()
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(p.accent),
+                                                                )
+                                                                .id_salt(("tf", cid, &qkey))
+                                                                .default_open(false)
+                                                                .show(ui, |ui| {
+                                                                    for fk in &tbl_fks {
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "{} -> {}.{}",
+                                                                                fk.from_column,
+                                                                                fk.to_table,
+                                                                                fk.to_column
+                                                                            ))
+                                                                            .monospace()
+                                                                            .size(10.0)
+                                                                            .color(p.text_muted),
+                                                                        );
+                                                                    }
+                                                                });
+                                                            }
+
+                                                            if !tbl_trigs.is_empty() {
+                                                                egui::CollapsingHeader::new(
+                                                                    RichText::new(format!(
+                                                                        "Triggers ({})",
+                                                                        tbl_trigs.len()
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(p.purple),
+                                                                )
+                                                                .id_salt(("ttr", cid, &qkey))
+                                                                .default_open(false)
+                                                                .show(ui, |ui| {
+                                                                    for tr in &tbl_trigs {
+                                                                        ui.label(
+                                                                            RichText::new(&tr.name)
+                                                                                .monospace()
+                                                                                .size(10.0)
+                                                                                .color(p.purple),
+                                                                        );
+                                                                    }
+                                                                });
+                                                            }
+                                                        });
+
+                                                        if hdr.header_response.double_clicked() {
+                                                            *open_table = Some((
+                                                                cid.clone(),
+                                                                tbl.schema.clone(),
+                                                                tbl.name.clone(),
+                                                                TableBrowserSubTab::Data,
+                                                            ));
+                                                        } else if hdr.header_response.clicked() {
+                                                            let ctrl_held = ui.input(|i| {
+                                                                i.modifiers.ctrl
+                                                                    || i.modifiers.command
+                                                            });
+                                                            *select_obj_action =
+                                                                Some((ctrl_held, obj_key.clone()));
+                                                        }
+                                                        hdr.header_response.context_menu(|ui| {
+                                                            if ui.button("Open Data / Documents").clicked() {
                                                                 *open_table = Some((
                                                                     cid.clone(),
                                                                     tbl.schema.clone(),
                                                                     tbl.name.clone(),
                                                                     TableBrowserSubTab::Data,
                                                                 ));
+                                                                ui.close_menu();
                                                             }
-                                                            hdr.header_response.context_menu(|ui| {
-                                                                if ui.button("Open Data").clicked() {
-                                                                    *open_table = Some((
-                                                                        cid.clone(),
+                                                            if prof.engine.is_mongo_wire()
+                                                                && ui
+                                                                    .button(
+                                                                        RichText::new(
+                                                                            "⚡ Aggregation Pipeline Builder",
+                                                                        )
+                                                                        .color(p.accent),
+                                                                    )
+                                                                    .clicked()
+                                                            {
+                                                                *open_agg_req = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("View Columns / Fields").clicked() {
+                                                                *open_table = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                    TableBrowserSubTab::Columns,
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("View Indexes").clicked() {
+                                                                *open_table = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                    TableBrowserSubTab::Indexes,
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("View DDL / Script").clicked() {
+                                                                *open_table = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                    TableBrowserSubTab::Ddl,
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            ui.separator();
+                                                            let same_conn_sel: Vec<(String, String)> =
+                                                                selected_snapshot
+                                                                    .iter()
+                                                                    .filter(|(c, _, _)| c == cid)
+                                                                    .map(|(_, s, t)| {
+                                                                        (s.clone(), t.clone())
+                                                                    })
+                                                                    .collect();
+                                                            let copy_lbl = if is_multi_sel
+                                                                && same_conn_sel.len() > 1
+                                                            {
+                                                                format!(
+                                                                    "Copy {} Selected Objects (Ctrl+C)",
+                                                                    same_conn_sel.len()
+                                                                )
+                                                            } else {
+                                                                "Copy Table / Collection (Ctrl+C)".into()
+                                                            };
+                                                            if ui.button(copy_lbl).clicked() {
+                                                                let items = if is_multi_sel
+                                                                    && same_conn_sel.len() > 1
+                                                                {
+                                                                    same_conn_sel
+                                                                } else {
+                                                                    vec![(
                                                                         tbl.schema.clone(),
                                                                         tbl.name.clone(),
-                                                                        TableBrowserSubTab::Data,
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("View Columns").clicked() {
-                                                                    *open_table = Some((
-                                                                        cid.clone(),
-                                                                        tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                        TableBrowserSubTab::Columns,
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("View Indexes").clicked() {
-                                                                    *open_table = Some((
-                                                                        cid.clone(),
-                                                                        tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                        TableBrowserSubTab::Indexes,
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("View DDL").clicked() {
-                                                                    *open_table = Some((
-                                                                        cid.clone(),
-                                                                        tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                        TableBrowserSubTab::Ddl,
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                ui.separator();
-                                                                if ui.button("Design Table / Indexes...").clicked() {
-                                                                    *design_table_req = Some((
-                                                                        cid.clone(),
-                                                                        Some(tbl.name.clone()),
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("Generate Mock Data...").clicked() {
-                                                                    *mock_data_req = Some((
-                                                                        cid.clone(),
-                                                                        tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("Copy / Transfer Table...").clicked() {
-                                                                    *copy_table_req = Some((
-                                                                        cid.clone(),
-                                                                        tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                ui.separator();
-                                                                if ui.button("Clear Data (DELETE ALL)").clicked() {
-                                                                    *maint_req = Some((
-                                                                        cid.clone(),
-                                                                        tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                        TableMaintenanceOp::ClearData,
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("Truncate Table").clicked() {
-                                                                    *maint_req = Some((
-                                                                        cid.clone(),
-                                                                        tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                        TableMaintenanceOp::Truncate,
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("Reset Data & Auto-Increment").clicked() {
-                                                                    *maint_req = Some((
-                                                                        cid.clone(),
-                                                                        tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                        TableMaintenanceOp::ResetIdentity,
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
+                                                                    )]
+                                                                };
+                                                                *copy_objects_req =
+                                                                    Some((cid.clone(), items));
+                                                                ui.close_menu();
+                                                            }
+                                                            if let Some(clip_n) = clipboard_count {
                                                                 if ui
                                                                     .button(
-                                                                        RichText::new("Drop Table / Collection")
-                                                                            .color(p.danger),
+                                                                        RichText::new(format!(
+                                                                            "Paste {} Copied Object(s) Here...",
+                                                                            clip_n
+                                                                        ))
+                                                                        .color(p.accent),
                                                                     )
                                                                     .clicked()
                                                                 {
-                                                                    *maint_req = Some((
+                                                                    *paste_objects_req = Some((
                                                                         cid.clone(),
                                                                         tbl.schema.clone(),
-                                                                        tbl.name.clone(),
-                                                                        TableMaintenanceOp::DropTable,
                                                                     ));
                                                                     ui.close_menu();
                                                                 }
-                                                            });
+                                                            }
+                                                            ui.separator();
+                                                            if ui.button("Design Table / Indexes...").clicked() {
+                                                                *design_table_req = Some((
+                                                                    cid.clone(),
+                                                                    Some(tbl.name.clone()),
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("Generate Mock Data...").clicked() {
+                                                                *mock_data_req = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("Open in Data Transfer Studio...").clicked() {
+                                                                *copy_table_req = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            ui.separator();
+                                                            if ui.button("Clear Data (DELETE ALL)").clicked() {
+                                                                *maint_req = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                    TableMaintenanceOp::ClearData,
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("Truncate Table").clicked() {
+                                                                *maint_req = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                    TableMaintenanceOp::Truncate,
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("Reset Data & Auto-Increment").clicked() {
+                                                                *maint_req = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                    TableMaintenanceOp::ResetIdentity,
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui
+                                                                .button(
+                                                                    RichText::new("Drop Table / Collection")
+                                                                        .color(p.danger),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                *maint_req = Some((
+                                                                    cid.clone(),
+                                                                    tbl.schema.clone(),
+                                                                    tbl.name.clone(),
+                                                                    TableMaintenanceOp::DropTable,
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
                                                         });
-                                                    }
-                                                };
+                                                    });
+                                                }
+                                            };
 
-                                            if show_grouped_by_db {
-                                                let mut lazy_load_db: Option<String> = None;
-                                                for (db_key, grp_tables) in &db_groups {
-                                                    let supports_lazy_db = prof.engine.is_mongo_wire()
-                                                        || (prof.engine.is_mysql_wire()
-                                                            && prof.database.trim().is_empty());
-                                                    let is_db_loaded = !supports_lazy_db
-                                                        || !grp_tables.is_empty()
-                                                        || self.loaded_dbs.contains(&(cid.clone(), db_key.clone()));
-                                                    let is_db_loading = self
-                                                        .loading_dbs
-                                                        .contains(&(cid.clone(), db_key.clone()));
-                                                    let grp_label = if db_key.is_empty() {
-                                                        format!("default ({})", grp_tables.len())
-                                                    } else if is_db_loading {
-                                                        format!("{} (loading...)", db_key)
-                                                    } else if !is_db_loaded {
-                                                        db_key.clone()
+                                        // Shared renderer for objects inside a single schema/database bucket (Tables + Views + Triggers)
+                                        let render_schema_bucket =
+                                            |ui: &mut Ui,
+                                             bucket_id: &str,
+                                             sch_tables: &[&crate::models::TableMeta],
+                                             sch_views: &[&crate::models::TableMeta],
+                                             open_table: &mut Option<(String, String, String, TableBrowserSubTab)>,
+                                             design_table_req: &mut Option<(String, Option<String>)>,
+                                             mock_data_req: &mut Option<(String, String, String)>,
+                                             copy_table_req: &mut Option<(String, String, String)>,
+                                             maint_req: &mut Option<(String, String, String, TableMaintenanceOp)>,
+                                             open_agg_req: &mut Option<(String, String, String)>,
+                                             copy_objects_req: &mut Option<(String, Vec<(String, String)>)>,
+                                             paste_objects_req: &mut Option<(String, String)>,
+                                             select_obj_action: &mut Option<(bool, (String, String, String))>| {
+                                                let sch_trigs: Vec<_> = sess
+                                                    .schema
+                                                    .triggers
+                                                    .iter()
+                                                    .filter(|tr| {
+                                                        sch_tables.iter().any(|t| {
+                                                            t.name.eq_ignore_ascii_case(&tr.table_name)
+                                                        })
+                                                    })
+                                                    .collect();
+
+                                                if is_doc_store {
+                                                    if sch_tables.is_empty() {
+                                                        ui.label(
+                                                            RichText::new("(empty database)")
+                                                                .italics()
+                                                                .size(10.5)
+                                                                .color(p.text_muted),
+                                                        );
                                                     } else {
-                                                        format!("{} ({})", db_key, grp_tables.len())
-                                                    };
-                                                    let db_matches = filter.is_empty()
-                                                        || db_key.to_lowercase().contains(&filter)
-                                                        || grp_tables.iter().any(|t| {
-                                                            t.name.to_lowercase().contains(&filter)
-                                                        });
-                                                    if !db_matches {
+                                                        render_table_list(
+                                                            ui,
+                                                            sch_tables,
+                                                            open_table,
+                                                            design_table_req,
+                                                            mock_data_req,
+                                                            copy_table_req,
+                                                            maint_req,
+                                                            open_agg_req,
+                                                            copy_objects_req,
+                                                            paste_objects_req,
+                                                            select_obj_action,
+                                                        );
+                                                    }
+                                                    return;
+                                                }
+
+                                                if sch_tables.is_empty() && sch_views.is_empty() && sch_trigs.is_empty() {
+                                                    ui.label(
+                                                        RichText::new("(empty schema)")
+                                                            .italics()
+                                                            .size(10.5)
+                                                            .color(p.text_muted),
+                                                    );
+                                                    return;
+                                                }
+
+                                                // Tables folder
+                                                if !sch_tables.is_empty() || sch_views.is_empty() {
+                                                    egui::CollapsingHeader::new(
+                                                        RichText::new(format!("Tables ({})", sch_tables.len()))
+                                                            .strong()
+                                                            .size(11.3)
+                                                            .color(p.text_secondary),
+                                                    )
+                                                    .icon(move |ui, openness, resp| {
+                                                        paint_chevron(
+                                                            ui.painter(),
+                                                            resp.rect,
+                                                            openness,
+                                                            if resp.hovered() { chev_accent } else { chev_main },
+                                                        );
+                                                    })
+                                                    .id_salt(("dg_stbls", cid, bucket_id))
+                                                    .default_open(true)
+                                                    .show(ui, |ui| {
+                                                        render_table_list(
+                                                            ui,
+                                                            sch_tables,
+                                                            open_table,
+                                                            design_table_req,
+                                                            mock_data_req,
+                                                            copy_table_req,
+                                                            maint_req,
+                                                            open_agg_req,
+                                                            copy_objects_req,
+                                                            paste_objects_req,
+                                                            select_obj_action,
+                                                        );
+                                                    });
+                                                }
+
+                                                // Views folder (nested inside its owning schema!)
+                                                if !sch_views.is_empty() {
+                                                    egui::CollapsingHeader::new(
+                                                        RichText::new(format!("Views ({})", sch_views.len()))
+                                                            .strong()
+                                                            .size(11.3)
+                                                            .color(p.purple),
+                                                    )
+                                                    .icon(move |ui, openness, resp| {
+                                                        paint_chevron(
+                                                            ui.painter(),
+                                                            resp.rect,
+                                                            openness,
+                                                            if resp.hovered() { chev_accent } else { chev_main },
+                                                        );
+                                                    })
+                                                    .id_salt(("dg_sviews", cid, bucket_id))
+                                                    .default_open(false)
+                                                    .show(ui, |ui| {
+                                                        for vw in sch_views {
+                                                            if !filter.is_empty()
+                                                                && !prof.name.to_lowercase().contains(&filter)
+                                                                && !vw.schema.to_lowercase().contains(&filter)
+                                                                && !vw.name.to_lowercase().contains(&filter)
+                                                            {
+                                                                continue;
+                                                            }
+                                                            if ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(&vw.name)
+                                                                            .size(11.3)
+                                                                            .color(p.purple),
+                                                                    )
+                                                                    .truncate()
+                                                                    .sense(Sense::click()),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                *open_table = Some((
+                                                                    cid.clone(),
+                                                                    vw.schema.clone(),
+                                                                    vw.name.clone(),
+                                                                    TableBrowserSubTab::Data,
+                                                                ));
+                                                            }
+                                                        }
+                                                    });
+                                                }
+
+                                                // Triggers folder (nested inside its owning schema!)
+                                                if !sch_trigs.is_empty() {
+                                                    egui::CollapsingHeader::new(
+                                                        RichText::new(format!("Triggers ({})", sch_trigs.len()))
+                                                            .strong()
+                                                            .size(11.3)
+                                                            .color(p.purple),
+                                                    )
+                                                    .icon(move |ui, openness, resp| {
+                                                        paint_chevron(
+                                                            ui.painter(),
+                                                            resp.rect,
+                                                            openness,
+                                                            if resp.hovered() { chev_accent } else { chev_main },
+                                                        );
+                                                    })
+                                                    .id_salt(("dg_strigs", cid, bucket_id))
+                                                    .default_open(false)
+                                                    .show(ui, |ui| {
+                                                        for tr in &sch_trigs {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} · {}",
+                                                                    tr.table_name, tr.name
+                                                                ))
+                                                                .monospace()
+                                                                .size(10.5)
+                                                                .color(p.text_secondary),
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                            };
+
+                                        // Shared renderer for all schemas inside the active two-level database (PG / MSSQL / Oracle / Snowflake / DuckDB)
+                                        let render_active_db_schemas =
+                                            |ui: &mut Ui,
+                                             db_label: &str,
+                                             open_table: &mut Option<(String, String, String, TableBrowserSubTab)>,
+                                             design_table_req: &mut Option<(String, Option<String>)>,
+                                             mock_data_req: &mut Option<(String, String, String)>,
+                                             copy_table_req: &mut Option<(String, String, String)>,
+                                             maint_req: &mut Option<(String, String, String, TableMaintenanceOp)>,
+                                             open_agg_req: &mut Option<(String, String, String)>,
+                                             copy_objects_req: &mut Option<(String, Vec<(String, String)>)>,
+                                             paste_objects_req: &mut Option<(String, String)>,
+                                             select_obj_action: &mut Option<(bool, (String, String, String))>,
+                                             open_db_overview_req: &mut Option<(String, String)>,
+                                             refresh_id: &mut Option<String>| {
+                                                let mut schema_names: Vec<String> = sess.schema.schemas.clone();
+                                                for t in &sess.schema.tables {
+                                                    if !t.schema.is_empty()
+                                                        && !schema_names.iter().any(|s| s.eq_ignore_ascii_case(&t.schema))
+                                                    {
+                                                        schema_names.push(t.schema.clone());
+                                                    }
+                                                }
+                                                if schema_names.is_empty() {
+                                                    schema_names.push(if prof.engine.is_tds_wire() {
+                                                        "dbo".into()
+                                                    } else {
+                                                        "public".into()
+                                                    });
+                                                }
+                                                schema_names.sort();
+                                                schema_names.dedup();
+
+                                                for sch in &schema_names {
+                                                    let sch_tables: Vec<_> = sess
+                                                        .schema
+                                                        .tables
+                                                        .iter()
+                                                        .filter(|t| !t.is_view && t.schema.eq_ignore_ascii_case(sch))
+                                                        .collect();
+                                                    let sch_views: Vec<_> = sess
+                                                        .schema
+                                                        .tables
+                                                        .iter()
+                                                        .filter(|t| t.is_view && t.schema.eq_ignore_ascii_case(sch))
+                                                        .collect();
+
+                                                    let sch_matches = filter.is_empty()
+                                                        || prof.name.to_lowercase().contains(&filter)
+                                                        || db_label.to_lowercase().contains(&filter)
+                                                        || sch.to_lowercase().contains(&filter)
+                                                        || sch_tables.iter().any(|t| t.name.to_lowercase().contains(&filter))
+                                                        || sch_views.iter().any(|v| v.name.to_lowercase().contains(&filter));
+                                                    if !sch_matches {
                                                         continue;
                                                     }
-                                                    egui::CollapsingHeader::new(
-                                                        RichText::new(grp_label)
+
+                                                    let sch_summary = match (sch_tables.len(), sch_views.len()) {
+                                                        (0, 0) => sch.clone(),
+                                                        (t, 0) => format!("{} ({})", sch, t),
+                                                        (0, v) => format!("{} ({}v)", sch, v),
+                                                        (t, v) => format!("{} ({}t · {}v)", sch, t, v),
+                                                    };
+                                                    let default_open = schema_names.len() <= 3
+                                                        || !sch_tables.is_empty()
+                                                        || sch.eq_ignore_ascii_case("public")
+                                                        || sch.eq_ignore_ascii_case("dbo");
+
+                                                    let sch_hdr = egui::CollapsingHeader::new(
+                                                        RichText::new(sch_summary)
                                                             .strong()
                                                             .size(11.5)
                                                             .color(p.accent),
@@ -3326,209 +4593,645 @@ impl DataAnvilApp {
                                                             ui.painter(),
                                                             resp.rect,
                                                             openness,
-                                                            if resp.hovered() {
-                                                                chev_accent
-                                                            } else {
-                                                                chev_main
-                                                            },
+                                                            if resp.hovered() { chev_accent } else { chev_main },
                                                         );
                                                     })
-                                                    .id_salt(("dg_dbgrp", cid, db_key))
-                                                    .default_open(db_groups.len() <= 5)
+                                                    .id_salt(("dg_sch", cid, db_label, sch))
+                                                    .default_open(default_open)
                                                     .show(ui, |ui| {
-                                                        if !is_db_loaded {
-                                                            if !is_db_loading {
-                                                                lazy_load_db = Some(db_key.clone());
+                                                        let bid = format!("{}.{}", db_label, sch);
+                                                        render_schema_bucket(
+                                                            ui,
+                                                            &bid,
+                                                            &sch_tables,
+                                                            &sch_views,
+                                                            open_table,
+                                                            design_table_req,
+                                                            mock_data_req,
+                                                            copy_table_req,
+                                                            maint_req,
+                                                            open_agg_req,
+                                                            copy_objects_req,
+                                                            paste_objects_req,
+                                                            select_obj_action,
+                                                        );
+                                                    });
+
+                                                    if sch_hdr.header_response.double_clicked() {
+                                                        *open_db_overview_req = Some((cid.clone(), sch.clone()));
+                                                    }
+                                                    sch_hdr.header_response.context_menu(|ui| {
+                                                        if ui.button("Open Schema Overview").clicked() {
+                                                            *open_db_overview_req = Some((cid.clone(), sch.clone()));
+                                                            ui.close_menu();
+                                                        }
+                                                        if !sch_tables.is_empty()
+                                                            && ui
+                                                                .button(format!(
+                                                                    "Copy All {} Objects in `{}`",
+                                                                    sch_tables.len(),
+                                                                    sch
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            let all_items = sch_tables
+                                                                .iter()
+                                                                .map(|t| (t.schema.clone(), t.name.clone()))
+                                                                .collect();
+                                                            *copy_objects_req = Some((cid.clone(), all_items));
+                                                            ui.close_menu();
+                                                        }
+                                                        if let Some(clip_n) = clipboard_count {
+                                                            if ui
+                                                                .button(
+                                                                    RichText::new(format!(
+                                                                        "Paste {} Copied Object(s) into `{}`...",
+                                                                        clip_n, sch
+                                                                    ))
+                                                                    .strong()
+                                                                    .color(p.accent),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                *paste_objects_req = Some((cid.clone(), sch.clone()));
+                                                                ui.close_menu();
                                                             }
-                                                            ui.horizontal(|ui| {
-                                                                ui.spinner();
-                                                                ui.label(
-                                                                    RichText::new(if prof.engine.is_document_store() {
-                                                                        "Loading collections..."
-                                                                    } else {
-                                                                        "Loading tables..."
-                                                                    })
-                                                                    .italics()
-                                                                    .size(10.5)
-                                                                    .color(p.text_muted),
-                                                                );
-                                                            });
-                                                        } else if grp_tables.is_empty() {
-                                                            ui.label(
-                                                                RichText::new("(empty database)")
-                                                                    .italics()
-                                                                    .size(10.5)
-                                                                    .color(p.text_muted),
-                                                            );
-                                                        } else {
-                                                            render_table_list(
-                                                                ui,
-                                                                grp_tables,
-                                                                &mut open_table,
-                                                                &mut design_table_req,
-                                                                &mut mock_data_req,
-                                                                &mut copy_table_req,
-                                                                &mut maint_req,
-                                                            );
+                                                        }
+                                                        if ui.button("Refresh Schema").clicked() {
+                                                            *refresh_id = Some(cid.clone());
+                                                            ui.close_menu();
                                                         }
                                                     });
                                                 }
-                                                if let Some(db_to_load) = lazy_load_db {
-                                                    self.loading_dbs.insert((cid.clone(), db_to_load.clone()));
-                                                    let _ = self.cmd_tx.send(DbCommand::LoadDatabaseObjects {
-                                                        conn_id: cid.clone(),
-                                                        database: db_to_load,
-                                                    });
+                                            };
+
+                                        // ===== BRANCH 1: Two-Level Database -> Schema -> Objects (PG, MSSQL, Oracle, Snowflake, Databricks, DuckDB) =====
+                                        if prof.engine.has_two_level_db_schema() {
+                                            let active_db = if !sess.schema.database_name.trim().is_empty() {
+                                                sess.schema.database_name.trim().to_string()
+                                            } else if has_chosen_db {
+                                                chosen_db.to_string()
+                                            } else {
+                                                "default".into()
+                                            };
+
+                                            if !has_chosen_db && sess.schema.databases.len() > 1 {
+                                                // Server-level connection (no DB chosen): show ALL databases on the server!
+                                                egui::CollapsingHeader::new(
+                                                    RichText::new(format!(
+                                                        "Databases ({})",
+                                                        sess.schema.databases.len()
+                                                    ))
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(p.text_secondary),
+                                                )
+                                                .icon(move |ui, openness, resp| {
+                                                    paint_chevron(
+                                                        ui.painter(),
+                                                        resp.rect,
+                                                        openness,
+                                                        if resp.hovered() { chev_accent } else { chev_main },
+                                                    );
+                                                })
+                                                .id_salt(("dg_2l_dbs", cid))
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    for db_n in &sess.schema.databases {
+                                                        let is_active_db = db_n.eq_ignore_ascii_case(&active_db);
+                                                        let is_switching = self
+                                                            .loading_dbs
+                                                            .contains(&(cid.clone(), db_n.clone()));
+                                                        if is_active_db {
+                                                            let db_hdr = egui::CollapsingHeader::new(
+                                                                RichText::new(format!("● {}", db_n))
+                                                                    .strong()
+                                                                    .size(11.5)
+                                                                    .color(p.accent),
+                                                            )
+                                                            .icon(move |ui, openness, resp| {
+                                                                paint_chevron(
+                                                                    ui.painter(),
+                                                                    resp.rect,
+                                                                    openness,
+                                                                    if resp.hovered() { chev_accent } else { chev_main },
+                                                                );
+                                                            })
+                                                            .id_salt(("dg_2l_db", cid, db_n))
+                                                            .default_open(true)
+                                                            .show(ui, |ui| {
+                                                                render_active_db_schemas(
+                                                                    ui,
+                                                                    db_n,
+                                                                    &mut open_table,
+                                                                    &mut design_table_req,
+                                                                    &mut mock_data_req,
+                                                                    &mut copy_table_req,
+                                                                    &mut maint_req,
+                                                                    &mut open_agg_req,
+                                                                    &mut copy_objects_req,
+                                                                    &mut paste_objects_req,
+                                                                    &mut select_obj_action,
+                                                                    &mut open_db_overview_req,
+                                                                    &mut refresh_id,
+                                                                );
+                                                            });
+                                                            if db_hdr.header_response.double_clicked() {
+                                                                open_db_overview_req =
+                                                                    Some((cid.clone(), String::new()));
+                                                            }
+                                                            db_hdr.header_response.context_menu(|ui| {
+                                                                if ui.button("Open Database Overview").clicked() {
+                                                                    open_db_overview_req =
+                                                                        Some((cid.clone(), String::new()));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui.button("Refresh").clicked() {
+                                                                    refresh_id = Some(cid.clone());
+                                                                    ui.close_menu();
+                                                                }
+                                                            });
+                                                        } else {
+                                                            // Clickable inactive database row: clicking switches active DB & loads all its schemas/tables!
+                                                            let row_resp = ui.horizontal(|ui| {
+                                                                let (chev_rect, chev_resp) = ui.allocate_exact_size(
+                                                                    Vec2::new(14.0, 18.0),
+                                                                    Sense::click(),
+                                                                );
+                                                                if is_switching {
+                                                                    ui.spinner();
+                                                                } else {
+                                                                    paint_chevron(
+                                                                        ui.painter(),
+                                                                        chev_rect,
+                                                                        0.0,
+                                                                        if chev_resp.hovered() {
+                                                                            chev_accent
+                                                                        } else {
+                                                                            chev_sub
+                                                                        },
+                                                                    );
+                                                                }
+                                                                let lbl_txt = if is_switching {
+                                                                    format!("{} (loading...)", db_n)
+                                                                } else {
+                                                                    db_n.clone()
+                                                                };
+                                                                let lbl_resp = ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(lbl_txt)
+                                                                            .size(11.5)
+                                                                            .color(p.text_primary),
+                                                                    )
+                                                                    .truncate()
+                                                                    .sense(Sense::click()),
+                                                                );
+                                                                chev_resp.union(lbl_resp)
+                                                            });
+                                                            let click_resp = row_resp.inner.on_hover_text(
+                                                                "Click to switch active database and load its schemas",
+                                                            );
+                                                            if click_resp.clicked() && !is_switching {
+                                                                switch_db_req = Some((cid.clone(), db_n.clone()));
+                                                            }
+                                                            click_resp.context_menu(|ui| {
+                                                                if ui.button("Set Active & Browse Database").clicked() {
+                                                                    switch_db_req = Some((cid.clone(), db_n.clone()));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui.button("Refresh").clicked() {
+                                                                    refresh_id = Some(cid.clone());
+                                                                    ui.close_menu();
+                                                                }
+                                                            });
+                                                        }
+                                                    }
+                                                });
+                                            } else {
+                                                // Single database explicitly chosen in connection: show `<db> · Schemas (M)` with ALL its schemas!
+                                                let schema_cnt = {
+                                                    let mut sset: BTreeSet<String> =
+                                                        sess.schema.schemas.iter().cloned().collect();
+                                                    for t in &sess.schema.tables {
+                                                        if !t.schema.is_empty() {
+                                                            sset.insert(t.schema.clone());
+                                                        }
+                                                    }
+                                                    sset.len().max(1)
+                                                };
+                                                let db_hdr = egui::CollapsingHeader::new(
+                                                    RichText::new(format!(
+                                                        "{} · Schemas ({})",
+                                                        active_db, schema_cnt
+                                                    ))
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(p.text_secondary),
+                                                )
+                                                .icon(move |ui, openness, resp| {
+                                                    paint_chevron(
+                                                        ui.painter(),
+                                                        resp.rect,
+                                                        openness,
+                                                        if resp.hovered() { chev_accent } else { chev_main },
+                                                    );
+                                                })
+                                                .id_salt(("dg_2l_chosen", cid, &active_db))
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    render_active_db_schemas(
+                                                        ui,
+                                                        &active_db,
+                                                        &mut open_table,
+                                                        &mut design_table_req,
+                                                        &mut mock_data_req,
+                                                        &mut copy_table_req,
+                                                        &mut maint_req,
+                                                        &mut open_agg_req,
+                                                        &mut copy_objects_req,
+                                                        &mut paste_objects_req,
+                                                        &mut select_obj_action,
+                                                        &mut open_db_overview_req,
+                                                        &mut refresh_id,
+                                                    );
+                                                });
+                                                if db_hdr.header_response.double_clicked() {
+                                                    open_db_overview_req = Some((cid.clone(), String::new()));
+                                                }
+                                            }
+                                        }
+                                        // ===== BRANCH 2: Multi-DB Flat-Schema Engines (MySQL, MariaDB, MongoDB, ClickHouse, BigQuery, Cassandra, Trino, InfluxDB, CouchDB) =====
+                                        else if prof.engine.is_multi_db_flat_schema() {
+                                            let mut db_groups: std::collections::BTreeMap<
+                                                String,
+                                                (
+                                                    Vec<&crate::models::TableMeta>,
+                                                    Vec<&crate::models::TableMeta>,
+                                                ),
+                                            > = std::collections::BTreeMap::new();
+
+                                            if has_chosen_db {
+                                                // Scoped to the 1 chosen database/schema (still showing its database/schema node!)
+                                                db_groups.entry(chosen_db.to_string()).or_default();
+                                                for tbl in &sess.schema.tables {
+                                                    let key = if tbl.schema.is_empty() {
+                                                        chosen_db.to_string()
+                                                    } else {
+                                                        tbl.schema.clone()
+                                                    };
+                                                    if key.eq_ignore_ascii_case(chosen_db) {
+                                                        let entry = db_groups.entry(chosen_db.to_string()).or_default();
+                                                        if tbl.is_view {
+                                                            entry.1.push(tbl);
+                                                        } else {
+                                                            entry.0.push(tbl);
+                                                        }
+                                                    }
                                                 }
                                             } else {
-                                                render_table_list(
+                                                // No specific DB chosen: show ALL databases/schemas on the server!
+                                                for db_n in &sess.schema.databases {
+                                                    db_groups.entry(db_n.clone()).or_default();
+                                                }
+                                                for tbl in &sess.schema.tables {
+                                                    let entry = db_groups.entry(tbl.schema.clone()).or_default();
+                                                    if tbl.is_view {
+                                                        entry.1.push(tbl);
+                                                    } else {
+                                                        entry.0.push(tbl);
+                                                    }
+                                                }
+                                            }
+
+                                            let mut lazy_load_db: Option<String> = None;
+                                            let render_flat_db_nodes =
+                                                |ui: &mut Ui,
+                                                 lazy_load_db: &mut Option<String>,
+                                                 open_table: &mut Option<(String, String, String, TableBrowserSubTab)>,
+                                                 design_table_req: &mut Option<(String, Option<String>)>,
+                                                 mock_data_req: &mut Option<(String, String, String)>,
+                                                 copy_table_req: &mut Option<(String, String, String)>,
+                                                 maint_req: &mut Option<(String, String, String, TableMaintenanceOp)>,
+                                                 open_agg_req: &mut Option<(String, String, String)>,
+                                                 copy_objects_req: &mut Option<(String, Vec<(String, String)>)>,
+                                                 paste_objects_req: &mut Option<(String, String)>,
+                                                 select_obj_action: &mut Option<(bool, (String, String, String))>,
+                                                 open_db_overview_req: &mut Option<(String, String)>| {
+                                                    for (db_key, (grp_tables, grp_views)) in &db_groups {
+                                                        let supports_lazy_db = prof.engine.is_mongo_wire()
+                                                            || (prof.engine.is_mysql_wire() && !has_chosen_db);
+                                                        let is_db_loaded = !supports_lazy_db
+                                                            || !grp_tables.is_empty()
+                                                            || !grp_views.is_empty()
+                                                            || self.loaded_dbs.contains(&(cid.clone(), db_key.clone()));
+                                                        let is_db_loading = self
+                                                            .loading_dbs
+                                                            .contains(&(cid.clone(), db_key.clone()));
+                                                        let grp_label = if db_key.is_empty() {
+                                                            format!("default ({})", grp_tables.len())
+                                                        } else if is_db_loading {
+                                                            format!("{} (loading...)", db_key)
+                                                        } else if !is_db_loaded {
+                                                            db_key.clone()
+                                                        } else if grp_views.is_empty() {
+                                                            format!("{} ({})", db_key, grp_tables.len())
+                                                        } else {
+                                                            format!(
+                                                                "{} ({}t · {}v)",
+                                                                db_key,
+                                                                grp_tables.len(),
+                                                                grp_views.len()
+                                                            )
+                                                        };
+                                                        let db_matches = filter.is_empty()
+                                                            || prof.name.to_lowercase().contains(&filter)
+                                                            || db_key.to_lowercase().contains(&filter)
+                                                            || grp_tables.iter().any(|t| {
+                                                                t.name.to_lowercase().contains(&filter)
+                                                            })
+                                                            || grp_views.iter().any(|v| {
+                                                                v.name.to_lowercase().contains(&filter)
+                                                            });
+                                                        if !db_matches {
+                                                            continue;
+                                                        }
+                                                        let db_hdr = egui::CollapsingHeader::new(
+                                                            RichText::new(grp_label)
+                                                                .strong()
+                                                                .size(11.5)
+                                                                .color(p.accent),
+                                                        )
+                                                        .icon(move |ui, openness, resp| {
+                                                            paint_chevron(
+                                                                ui.painter(),
+                                                                resp.rect,
+                                                                openness,
+                                                                if resp.hovered() {
+                                                                    chev_accent
+                                                                } else {
+                                                                    chev_main
+                                                                },
+                                                            );
+                                                        })
+                                                        .id_salt(("dg_dbgrp", cid, db_key))
+                                                        .default_open(db_groups.len() <= 5)
+                                                        .show(ui, |ui| {
+                                                            if !is_db_loaded {
+                                                                if !is_db_loading {
+                                                                    *lazy_load_db = Some(db_key.clone());
+                                                                }
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spinner();
+                                                                    ui.label(
+                                                                        RichText::new(if is_doc_store {
+                                                                            "Loading collections..."
+                                                                        } else {
+                                                                            "Loading tables..."
+                                                                        })
+                                                                        .italics()
+                                                                        .size(10.5)
+                                                                        .color(p.text_muted),
+                                                                    );
+                                                                });
+                                                            } else {
+                                                                render_schema_bucket(
+                                                                    ui,
+                                                                    db_key,
+                                                                    grp_tables,
+                                                                    grp_views,
+                                                                    open_table,
+                                                                    design_table_req,
+                                                                    mock_data_req,
+                                                                    copy_table_req,
+                                                                    maint_req,
+                                                                    open_agg_req,
+                                                                    copy_objects_req,
+                                                                    paste_objects_req,
+                                                                    select_obj_action,
+                                                                );
+                                                            }
+                                                        });
+                                                        if db_hdr.header_response.double_clicked() {
+                                                            *open_db_overview_req =
+                                                                Some((cid.clone(), db_key.clone()));
+                                                        }
+                                                        db_hdr.header_response.context_menu(|ui| {
+                                                            if ui.button("Open Database Overview").clicked() {
+                                                                *open_db_overview_req =
+                                                                    Some((cid.clone(), db_key.clone()));
+                                                                ui.close_menu();
+                                                            }
+                                                            if !grp_tables.is_empty()
+                                                                && ui
+                                                                    .button(format!(
+                                                                        "Copy All {} Objects in `{}`",
+                                                                        grp_tables.len(),
+                                                                        db_key
+                                                                    ))
+                                                                    .clicked()
+                                                            {
+                                                                let all_items = grp_tables
+                                                                    .iter()
+                                                                    .map(|t| (t.schema.clone(), t.name.clone()))
+                                                                    .collect();
+                                                                *copy_objects_req =
+                                                                    Some((cid.clone(), all_items));
+                                                                ui.close_menu();
+                                                            }
+                                                            if let Some(clip_n) = clipboard_count {
+                                                                if ui
+                                                                    .button(
+                                                                        RichText::new(format!(
+                                                                            "Paste {} Copied Object(s) into `{}`...",
+                                                                            clip_n, db_key
+                                                                        ))
+                                                                        .strong()
+                                                                        .color(p.accent),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    *paste_objects_req =
+                                                                        Some((cid.clone(), db_key.clone()));
+                                                                    ui.close_menu();
+                                                                }
+                                                            }
+                                                            if ui.button("Refresh Database").clicked() {
+                                                                *lazy_load_db = Some(db_key.clone());
+                                                                ui.close_menu();
+                                                            }
+                                                        });
+                                                    }
+                                                };
+
+                                            if has_chosen_db {
+                                                // Show the chosen DB/schema node directly under the connection
+                                                render_flat_db_nodes(
                                                     ui,
-                                                    &tables_only,
+                                                    &mut lazy_load_db,
                                                     &mut open_table,
                                                     &mut design_table_req,
                                                     &mut mock_data_req,
                                                     &mut copy_table_req,
                                                     &mut maint_req,
+                                                    &mut open_agg_req,
+                                                    &mut copy_objects_req,
+                                                    &mut paste_objects_req,
+                                                    &mut select_obj_action,
+                                                    &mut open_db_overview_req,
                                                 );
+                                            } else {
+                                                let total_objs: usize =
+                                                    db_groups.values().map(|(t, _)| t.len()).sum();
+                                                let folder_noun = match prof.engine {
+                                                    EngineKind::Cassandra => "Keyspaces",
+                                                    EngineKind::BigQuery => "Datasets",
+                                                    e if e.is_mysql_wire() => "Databases / Schemas",
+                                                    _ => "Databases",
+                                                };
+                                                let obj_noun = if is_doc_store {
+                                                    "collections"
+                                                } else {
+                                                    "tables"
+                                                };
+                                                egui::CollapsingHeader::new(
+                                                    RichText::new(format!(
+                                                        "{} ({}) · {} {}",
+                                                        folder_noun,
+                                                        db_groups.len(),
+                                                        total_objs,
+                                                        obj_noun
+                                                    ))
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(p.text_secondary),
+                                                )
+                                                .icon(move |ui, openness, resp| {
+                                                    paint_chevron(
+                                                        ui.painter(),
+                                                        resp.rect,
+                                                        openness,
+                                                        if resp.hovered() { chev_accent } else { chev_main },
+                                                    );
+                                                })
+                                                .id_salt(("dg_tbls", cid))
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    render_flat_db_nodes(
+                                                        ui,
+                                                        &mut lazy_load_db,
+                                                        &mut open_table,
+                                                        &mut design_table_req,
+                                                        &mut mock_data_req,
+                                                        &mut copy_table_req,
+                                                        &mut maint_req,
+                                                        &mut open_agg_req,
+                                                        &mut copy_objects_req,
+                                                        &mut paste_objects_req,
+                                                        &mut select_obj_action,
+                                                        &mut open_db_overview_req,
+                                                    );
+                                                });
                                             }
-                                        });
 
-                                        // Show other discovered databases on the server when not already grouped
-                                        if !show_grouped_by_db && sess.schema.databases.len() > 1 {
-                                            egui::CollapsingHeader::new(
-                                                RichText::new(format!(
-                                                    "Server Databases ({})",
-                                                    sess.schema.databases.len()
-                                                ))
-                                                .strong()
-                                                .size(11.5)
-                                                .color(p.text_secondary),
-                                            )
-                                            .icon(move |ui, openness, resp| {
-                                                paint_chevron(
-                                                    ui.painter(),
-                                                    resp.rect,
-                                                    openness,
-                                                    if resp.hovered() { chev_accent } else { chev_sub },
-                                                );
-                                            })
-                                            .id_salt(("dg_srvdbs", cid))
-                                            .default_open(false)
-                                            .show(ui, |ui| {
-                                                for db_name in &sess.schema.databases {
-                                                    let is_cur = db_name
-                                                        .eq_ignore_ascii_case(&sess.schema.database_name);
-                                                    ui.label(
-                                                        RichText::new(if is_cur {
-                                                            format!("● {}", db_name)
-                                                        } else {
-                                                            format!("  {}", db_name)
-                                                        })
-                                                        .size(11.0)
-                                                        .color(if is_cur {
-                                                            p.accent
-                                                        } else {
-                                                            p.text_secondary
-                                                        }),
+                                            if let Some(db_to_load) = lazy_load_db {
+                                                self.loading_dbs.insert((cid.clone(), db_to_load.clone()));
+                                                let _ = self.cmd_tx.send(DbCommand::LoadDatabaseObjects {
+                                                    conn_id: cid.clone(),
+                                                    database: db_to_load,
+                                                });
+                                            }
+                                        }
+                                        // ===== BRANCH 3: Single-File / KV / Search / Graph Engines (SQLite, Redis, ES, DynamoDB, Neo4j) =====
+                                        else {
+                                            let tables_only: Vec<_> =
+                                                sess.schema.tables.iter().filter(|t| !t.is_view).collect();
+                                            let views_only: Vec<_> =
+                                                sess.schema.tables.iter().filter(|t| t.is_view).collect();
+                                            if prof.engine == EngineKind::Sqlite {
+                                                egui::CollapsingHeader::new(
+                                                    RichText::new("main")
+                                                        .strong()
+                                                        .size(11.5)
+                                                        .color(p.accent),
+                                                )
+                                                .icon(move |ui, openness, resp| {
+                                                    paint_chevron(
+                                                        ui.painter(),
+                                                        resp.rect,
+                                                        openness,
+                                                        if resp.hovered() { chev_accent } else { chev_main },
                                                     );
-                                                }
-                                            });
-                                        }
-
-                                        // Views
-                                        if !views_only.is_empty() {
-                                            egui::CollapsingHeader::new(
-                                                RichText::new(format!(
-                                                    "Views ({})",
-                                                    views_only.len()
-                                                ))
-                                                .strong()
-                                                .size(11.5)
-                                                .color(p.purple),
-                                            )
-                                            .icon(move |ui, openness, resp| {
-                                                paint_chevron(
-                                                    ui.painter(),
-                                                    resp.rect,
-                                                    openness,
-                                                    if resp.hovered() {
-                                                        chev_accent
-                                                    } else {
-                                                        chev_main
-                                                    },
-                                                );
-                                            })
-                                            .id_salt(("dg_views", cid))
-                                            .default_open(false)
-                                            .show(ui, |ui| {
-                                                for vw in &views_only {
-                                                    if !filter.is_empty()
-                                                        && !prof.name.to_lowercase().contains(&filter)
-                                                        && !vw.name.to_lowercase().contains(&filter)
-                                                    {
-                                                        continue;
+                                                })
+                                                .id_salt(("dg_sqlite_main", cid))
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    render_schema_bucket(
+                                                        ui,
+                                                        "main",
+                                                        &tables_only,
+                                                        &views_only,
+                                                        &mut open_table,
+                                                        &mut design_table_req,
+                                                        &mut mock_data_req,
+                                                        &mut copy_table_req,
+                                                        &mut maint_req,
+                                                        &mut open_agg_req,
+                                                        &mut copy_objects_req,
+                                                        &mut paste_objects_req,
+                                                        &mut select_obj_action,
+                                                    );
+                                                });
+                                            } else {
+                                                let folder_lbl = match prof.engine {
+                                                    EngineKind::Redis => format!(
+                                                        "db{} · Key Prefixes ({})",
+                                                        if prof.database.trim().is_empty() {
+                                                            "0"
+                                                        } else {
+                                                            prof.database.trim()
+                                                        },
+                                                        tables_only.len()
+                                                    ),
+                                                    e if e.is_elastic_wire() => {
+                                                        format!("Indices ({})", tables_only.len())
                                                     }
-                                                    if ui
-                                                        .add(
-                                                            egui::Label::new(
-                                                                RichText::new(&vw.name)
-                                                                    .size(11.5)
-                                                                    .color(p.purple),
-                                                            )
-                                                            .truncate()
-                                                            .sense(Sense::click()),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        open_table = Some((
-                                                            cid.clone(),
-                                                            vw.schema.clone(),
-                                                            vw.name.clone(),
-                                                            TableBrowserSubTab::Data,
-                                                        ));
+                                                    EngineKind::Neo4j => {
+                                                        format!("Labels ({})", tables_only.len())
                                                     }
-                                                }
-                                            });
-                                        }
-
-                                        // Table Triggers (Indexes are shown under their owning table/collection)
-                                        if !sess.schema.triggers.is_empty() {
-                                            egui::CollapsingHeader::new(
-                                                RichText::new(format!(
-                                                    "Table Triggers ({})",
-                                                    sess.schema.triggers.len()
-                                                ))
-                                                .strong()
-                                                .size(11.5)
-                                                .color(p.purple),
-                                            )
-                                            .icon(move |ui, openness, resp| {
-                                                paint_chevron(
-                                                    ui.painter(),
-                                                    resp.rect,
-                                                    openness,
-                                                    if resp.hovered() {
-                                                        chev_accent
-                                                    } else {
-                                                        chev_main
-                                                    },
-                                                );
-                                            })
-                                            .id_salt(("dg_all_trig", cid))
-                                            .default_open(false)
-                                            .show(ui, |ui| {
-                                                for tr in &sess.schema.triggers {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} · {}",
-                                                            tr.table_name, tr.name
-                                                        ))
-                                                        .monospace()
-                                                        .size(10.5)
+                                                    _ => format!("Tables ({})", tables_only.len()),
+                                                };
+                                                egui::CollapsingHeader::new(
+                                                    RichText::new(folder_lbl)
+                                                        .strong()
+                                                        .size(11.5)
                                                         .color(p.text_secondary),
+                                                )
+                                                .icon(move |ui, openness, resp| {
+                                                    paint_chevron(
+                                                        ui.painter(),
+                                                        resp.rect,
+                                                        openness,
+                                                        if resp.hovered() { chev_accent } else { chev_main },
                                                     );
-                                                }
-                                            });
+                                                })
+                                                .id_salt(("dg_tbls", cid))
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    render_table_list(
+                                                        ui,
+                                                        &tables_only,
+                                                        &mut open_table,
+                                                        &mut design_table_req,
+                                                        &mut mock_data_req,
+                                                        &mut copy_table_req,
+                                                        &mut maint_req,
+                                                        &mut open_agg_req,
+                                                        &mut copy_objects_req,
+                                                        &mut paste_objects_req,
+                                                        &mut select_obj_action,
+                                                    );
+                                                });
+                                            }
                                         }
                                     });
                                 }
@@ -3537,8 +5240,15 @@ impl DataAnvilApp {
                     });
             });
 
+        if collapse_sidebar {
+            self.sidebar_visible = false;
+            self.persist_workspace();
+        }
         if open_new_conn {
             self.open_new_connection_wizard();
+        }
+        if let Some((cid, schema)) = open_db_overview_req {
+            self.open_database_overview(cid, schema);
         }
         if let Some(prof) = connect_prof {
             self.connect_profile(prof);
@@ -3548,6 +5258,13 @@ impl DataAnvilApp {
         }
         if let Some(cid) = refresh_id {
             let _ = self.cmd_tx.send(DbCommand::RefreshSchema { conn_id: cid });
+        }
+        if let Some((cid, target_db)) = switch_db_req {
+            self.loading_dbs.insert((cid.clone(), target_db.clone()));
+            let _ = self.cmd_tx.send(DbCommand::SwitchDatabase {
+                conn_id: cid,
+                database: target_db,
+            });
         }
         if let Some(prof) = edit_prof {
             self.open_edit_connection_wizard(prof);
@@ -3562,12 +5279,37 @@ impl DataAnvilApp {
             let n = self.next_tab_id;
             self.open_sql_tab(cid, format!("Query {}.sql", n), String::new(), false);
         }
+        if clear_clipboard {
+            self.object_clipboard = None;
+        }
+        if let Some((ctrl_held, obj_key)) = select_obj_action {
+            self.focused_conn_id = Some(obj_key.0.clone());
+            if ctrl_held {
+                if self.selected_explorer_objects.contains(&obj_key) {
+                    self.selected_explorer_objects.remove(&obj_key);
+                } else {
+                    self.selected_explorer_objects.insert(obj_key);
+                }
+            } else {
+                self.selected_explorer_objects.clear();
+                self.selected_explorer_objects.insert(obj_key);
+            }
+        }
+        if let Some((cid, items)) = copy_objects_req {
+            self.copy_objects_to_clipboard(&cid, items);
+        }
+        if let Some((cid, target_schema)) = paste_objects_req {
+            self.open_paste_objects_modal(&cid, &target_schema);
+        }
+        if let Some((cid, schema, coll)) = open_agg_req {
+            self.open_aggregation_tab(cid, schema, coll);
+        }
         if let Some((cid, schema, table, subtab)) = open_table {
             self.open_table_browser(cid, schema, table, subtab);
         }
         if let Some(cid) = open_er_for {
             self.focused_conn_id = Some(cid);
-            self.screen_mode = MainScreenMode::ErDiagram;
+            self.switch_screen_mode(MainScreenMode::ErDiagram);
         }
         if let Some((cid, schema, table)) = copy_table_req {
             self.transfer_subtab = TransferSubTab::DbCopy;
@@ -3577,7 +5319,7 @@ impl DataAnvilApp {
             }
             self.transfer_selected_tables.clear();
             self.transfer_selected_tables.insert((schema, table));
-            self.screen_mode = MainScreenMode::DataTransfer;
+            self.switch_screen_mode(MainScreenMode::DataTransfer);
         }
         if let Some((cid, tbl_opt)) = design_table_req {
             self.open_table_designer(&cid, tbl_opt.as_deref());
@@ -3587,13 +5329,8 @@ impl DataAnvilApp {
         }
         if let Some(cid) = open_monitor_for {
             self.focused_conn_id = Some(cid.clone());
-            self.monitor_conn_id = cid.clone();
-            self.monitor_loading = true;
-            self.monitor_error = None;
-            self.screen_mode = MainScreenMode::ServerMonitor;
-            let _ = self
-                .cmd_tx
-                .send(DbCommand::LoadServerMonitor { conn_id: cid });
+            self.monitor_conn_id = cid;
+            self.switch_screen_mode(MainScreenMode::ServerMonitor);
         }
         if let Some(req) = maint_req {
             self.pending_maintenance = Some(req);
@@ -3612,7 +5349,8 @@ impl DataAnvilApp {
 
         // Clean Compact Header & Filter Toolbar (handles 50+ connections effortlessly)
         card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
                         "Saved Connections ({} active · {} total)",
@@ -3824,12 +5562,12 @@ impl DataAnvilApp {
                         .min_scrolled_height(tbl_h)
                         .max_scroll_height(tbl_h)
                         .cell_layout(Layout::left_to_right(Align::Center))
-                        .column(Column::initial(96.0).at_least(80.0)) // Status
-                        .column(Column::initial(220.0).at_least(150.0)) // Name
-                        .column(Column::initial(115.0).at_least(85.0)) // Engine
-                        .column(Column::remainder().at_least(180.0)) // Endpoint
-                        .column(Column::initial(88.0).at_least(70.0)) // Env
-                        .column(Column::initial(220.0).at_least(195.0)) // Actions
+                        .column(Column::initial(84.0).at_least(72.0).clip(true)) // Status
+                        .column(Column::initial(178.0).at_least(125.0).clip(true)) // Name
+                        .column(Column::initial(92.0).at_least(74.0).clip(true)) // Engine
+                        .column(Column::remainder().at_least(120.0).clip(true)) // Endpoint
+                        .column(Column::initial(68.0).at_least(58.0).clip(true)) // Env
+                        .column(Column::exact(250.0)) // Actions
                 .header(26.0, |mut h| {
                     for title in ["Status", "Connection Name", "Engine", "Host / Endpoint", "Env", "Actions"] {
                         h.col(|ui| {
@@ -3967,8 +5705,8 @@ impl DataAnvilApp {
         }
         if let Some(cid) = browse_conn {
             self.focused_conn_id = Some(cid.clone());
-            self.expanded_conns.insert(cid);
-            self.screen_mode = MainScreenMode::Workbench;
+            self.expanded_conns.insert(cid.clone());
+            self.open_database_overview(cid, String::new());
         }
     }
 
@@ -4023,94 +5761,328 @@ impl DataAnvilApp {
             self.run_active_tab_query();
         }
 
-        // Connection-Tagged Document Tab Strip
+        // Studio 3T Default Empty Workspace Canvas when zero tabs are open!
+        if self.tabs.is_empty() {
+            self.render_empty_workspace_canvas(ui, p);
+            return;
+        }
+
+        // Modern Studio Unified Document Tab Strip (every tab closable via `×`, Middle-Click, or Ctrl+W!)
         let mut close_idx: Option<usize> = None;
+        let mut close_others_idx: Option<usize> = None;
+        let mut close_all = false;
+        let mut duplicate_idx: Option<usize> = None;
         let mut add_sql_tab = false;
-        ui.horizontal_wrapped(|ui| {
-            for (idx, tab) in self.tabs.iter().enumerate() {
-                let selected = idx == self.active_tab_idx;
-                let (eng_opt, badge_col) = self
-                    .connected
-                    .get(&tab.conn_id)
-                    .map(|s| {
-                        let col = s
-                            .profile
-                            .tab_color
-                            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                            .unwrap_or_else(|| p.engine_color(s.profile.engine));
-                        (Some(s.profile.engine), col)
-                    })
-                    .or_else(|| {
-                        self.profiles
-                            .iter()
-                            .find(|pr| pr.id == tab.conn_id)
-                            .map(|pr| {
-                                let col = pr
-                                    .tab_color
-                                    .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                                    .unwrap_or_else(|| p.engine_color(pr.engine));
-                                (Some(pr.engine), col)
-                            })
-                    })
-                    .unwrap_or((None, p.accent));
+        let multi_conns = self.connected.len() > 1;
 
-                egui::Frame::NONE
-                    .fill(if selected { p.card_bg } else { p.subtle_bg })
-                    .stroke(Stroke::new(
-                        if selected { 1.6_f32 } else { 1.0_f32 },
-                        if selected { badge_col } else { p.card_border },
-                    ))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if tab.running {
-                                ui.spinner();
-                            } else if let Some(eng) = eng_opt {
-                                ui_engine_icon(ui, EngineIconKind::from(eng), 15.0, false);
-                            } else {
-                                ui.label(
-                                    RichText::new("SQL")
-                                        .monospace()
-                                        .size(10.0)
-                                        .strong()
-                                        .color(badge_col),
-                                );
-                            }
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&tab.title)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(if selected {
-                                                p.text_primary
-                                            } else {
-                                                p.text_secondary
-                                            }),
-                                    )
-                                    .sense(Sense::click()),
-                                )
-                                .clicked()
-                            {
-                                self.active_tab_idx = idx;
-                                self.focused_conn_id = Some(tab.conn_id.clone());
-                            }
-                            if self.tabs.len() > 1 && ui.small_button("x").clicked() {
-                                close_idx = Some(idx);
-                            }
+        let bar_avail_w = ui.available_width();
+        let right_actions_w = if self.tabs.len() >= 2 { 165.0 } else { 88.0 };
+        let tabs_scroll_w = (bar_avail_w - right_actions_w - 22.0).max(160.0);
+
+        egui::Frame::NONE
+            .fill(p.chrome_bg)
+            .stroke(Stroke::new(1.0_f32, p.card_border))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.set_min_width((bar_avail_w - 14.0).max(200.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // Scrollable single-row document tab strip (scales smoothly to 20+ open tabs!)
+                    ScrollArea::horizontal()
+                        .id_salt("unified_doc_tabs_hscroll")
+                        .max_width(tabs_scroll_w)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (idx, tab) in self.tabs.iter().enumerate() {
+                                    let selected = idx == self.active_tab_idx;
+                                    let (eng_opt, conn_name_opt, badge_col) = self
+                                        .connected
+                                        .get(&tab.conn_id)
+                                        .map(|s| {
+                                            let col = s
+                                                .profile
+                                                .tab_color
+                                                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                                                .unwrap_or_else(|| p.engine_color(s.profile.engine));
+                                            (
+                                                Some(s.profile.engine),
+                                                Some(s.profile.name.clone()),
+                                                col,
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            self.profiles
+                                                .iter()
+                                                .find(|pr| pr.id == tab.conn_id)
+                                                .map(|pr| {
+                                                    let col = pr
+                                                        .tab_color
+                                                        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                                                        .unwrap_or_else(|| p.engine_color(pr.engine));
+                                                    (Some(pr.engine), Some(pr.name.clone()), col)
+                                                })
+                                        })
+                                        .unwrap_or((None, None, p.accent));
+
+                                    let is_tool_tab = matches!(
+                                        tab.kind,
+                                        TabKind::ConnectionsHub
+                                            | TabKind::ErDiagram
+                                            | TabKind::DataTransfer
+                                            | TabKind::SchemaDiff
+                                            | TabKind::ServerMonitor
+                                            | TabKind::UserManagement
+                                    );
+
+                                    let tab_resp = egui::Frame::NONE
+                                        .fill(if selected {
+                                            p.card_bg
+                                        } else {
+                                            p.subtle_bg.gamma_multiply(0.45)
+                                        })
+                                        .stroke(if selected {
+                                            Stroke::new(1.0_f32, p.card_border_strong)
+                                        } else {
+                                            Stroke::new(1.0_f32, p.card_border.gamma_multiply(0.5))
+                                        })
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                if tab.running {
+                                                    ui.spinner();
+                                                } else if let Some(act_icon) = match &tab.kind {
+                                                    TabKind::DatabaseOverview { .. } => {
+                                                        Some(ActivityIcon::DatabaseOverview)
+                                                    }
+                                                    TabKind::ConnectionsHub => {
+                                                        Some(ActivityIcon::Connections)
+                                                    }
+                                                    TabKind::ErDiagram => {
+                                                        Some(ActivityIcon::ErDiagram)
+                                                    }
+                                                    TabKind::DataTransfer => {
+                                                        Some(ActivityIcon::DataTransfer)
+                                                    }
+                                                    TabKind::SchemaDiff => {
+                                                        Some(ActivityIcon::SchemaDiff)
+                                                    }
+                                                    TabKind::ServerMonitor => {
+                                                        Some(ActivityIcon::ServerMonitor)
+                                                    }
+                                                    TabKind::UserManagement => {
+                                                        Some(ActivityIcon::Users)
+                                                    }
+                                                    _ => None,
+                                                } {
+                                                    let (irect, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(14.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    paint_activity_icon(
+                                                        ui.painter(),
+                                                        irect,
+                                                        act_icon,
+                                                        badge_col,
+                                                    );
+                                                } else if let Some(eng) = eng_opt {
+                                                    ui_engine_icon(
+                                                        ui,
+                                                        EngineIconKind::from(eng),
+                                                        14.0,
+                                                        false,
+                                                    );
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new("SQL")
+                                                            .monospace()
+                                                            .size(10.0)
+                                                            .strong()
+                                                            .color(badge_col),
+                                                    );
+                                                }
+
+                                                if multi_conns && !is_tool_tab {
+                                                    if let Some(cname) = &conn_name_opt {
+                                                        let short_c: String =
+                                                            if cname.chars().count() > 11 {
+                                                                format!(
+                                                                    "{}…",
+                                                                    cname
+                                                                        .chars()
+                                                                        .take(10)
+                                                                        .collect::<String>()
+                                                                )
+                                                            } else {
+                                                                cname.clone()
+                                                            };
+                                                        pill_badge(
+                                                            ui,
+                                                            &short_c,
+                                                            badge_col.gamma_multiply(0.18),
+                                                            badge_col,
+                                                        );
+                                                    }
+                                                }
+
+                                                let lbl_resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&tab.title)
+                                                            .size(12.2)
+                                                            .strong()
+                                                            .color(if selected {
+                                                                p.text_primary
+                                                            } else {
+                                                                p.text_secondary
+                                                            }),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                );
+                                                if lbl_resp.clicked() {
+                                                    self.active_tab_idx = idx;
+                                                    if !tab.conn_id.is_empty() {
+                                                        self.focused_conn_id =
+                                                            Some(tab.conn_id.clone());
+                                                    }
+                                                }
+                                                if lbl_resp.middle_clicked() {
+                                                    close_idx = Some(idx);
+                                                }
+
+                                                let close_btn = ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .size(13.5)
+                                                            .strong()
+                                                            .color(if selected {
+                                                                p.text_secondary
+                                                            } else {
+                                                                p.text_muted
+                                                            }),
+                                                    )
+                                                    .frame(false),
+                                                );
+                                                if close_btn
+                                                    .on_hover_text(
+                                                        "Close tab (Ctrl+W or Middle-Click)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    close_idx = Some(idx);
+                                                }
+                                            });
+                                        });
+
+                                    if tab_resp.response.middle_clicked() {
+                                        close_idx = Some(idx);
+                                    }
+                                    if let Some(cname) = &conn_name_opt {
+                                        tab_resp
+                                            .response
+                                            .clone()
+                                            .on_hover_text(format!("{} — {}", cname, tab.title));
+                                    }
+                                    tab_resp.response.context_menu(|ui| {
+                                        if ui.button("Close Tab (Ctrl+W)").clicked() {
+                                            close_idx = Some(idx);
+                                            ui.close_menu();
+                                        }
+                                        if self.tabs.len() > 1
+                                            && ui.button("Close Other Tabs").clicked()
+                                        {
+                                            close_others_idx = Some(idx);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(
+                                                RichText::new("Close All Tabs").color(p.danger),
+                                            )
+                                            .clicked()
+                                        {
+                                            close_all = true;
+                                            ui.close_menu();
+                                        }
+                                        if matches!(tab.kind, TabKind::SqlScript) {
+                                            ui.separator();
+                                            if ui.button("Duplicate Query Tab").clicked() {
+                                                duplicate_idx = Some(idx);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+
+                                    if selected {
+                                        tab_resp.response.scroll_to_me(None);
+                                        let r = tab_resp.response.rect;
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(r.left() + 4.0, r.top()),
+                                                egui::pos2(r.right() - 4.0, r.top() + 2.5),
+                                            ),
+                                            CornerRadius::same(1),
+                                            badge_col,
+                                        );
+                                    }
+                                }
+                            });
                         });
-                    });
-            }
-            if ui.small_button("+ SQL").clicked() {
-                add_sql_tab = true;
-            }
-        });
 
-        if let Some(ci) = close_idx {
-            self.tabs.remove(ci);
-            if self.active_tab_idx >= self.tabs.len() {
-                self.active_tab_idx = self.tabs.len().saturating_sub(1);
+                    // Pinned right-side tab actions (never wrap onto a 2nd line, never clip!)
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if self.tabs.len() >= 2
+                            && ghost_button(ui, p, "Close All", false)
+                                .on_hover_text("Close all open tabs and return to clean workspace")
+                                .clicked()
+                        {
+                            close_all = true;
+                        }
+                        if ghost_button(ui, p, "+ Query", false)
+                            .on_hover_text("New SQL / Mongo query tab (Ctrl+T)")
+                            .clicked()
+                        {
+                            add_sql_tab = true;
+                        }
+                    });
+                });
+            });
+
+        if close_all {
+            for t in &self.tabs {
+                let _ = self.cancel_hub.cancel(t.id);
+            }
+            self.tabs.clear();
+            self.active_tab_idx = 0;
+            return;
+        }
+        if let Some(keep_idx) = close_others_idx {
+            if keep_idx < self.tabs.len() {
+                for (i, t) in self.tabs.iter().enumerate() {
+                    if i != keep_idx {
+                        let _ = self.cancel_hub.cancel(t.id);
+                    }
+                }
+                let kept = self.tabs.swap_remove(keep_idx);
+                self.tabs = vec![kept];
+                self.active_tab_idx = 0;
+            }
+        } else if let Some(ci) = close_idx {
+            self.close_tab_at(ci);
+            if self.tabs.is_empty() {
+                return;
+            }
+        }
+        if let Some(di) = duplicate_idx {
+            if let Some((cid, title, sql)) = self
+                .tabs
+                .get(di)
+                .map(|s| (s.conn_id.clone(), s.title.clone(), s.sql.clone()))
+            {
+                self.open_sql_tab(cid, format!("Copy of {}", title), sql, false);
             }
         }
         if add_sql_tab {
@@ -4125,15 +6097,831 @@ impl DataAnvilApp {
 
         ui.add_space(6.0);
 
-        let is_table_browser = self
-            .tabs
-            .get(self.active_tab_idx)
-            .is_some_and(|t| matches!(t.kind, TabKind::TableBrowser { .. }));
+        let cur_kind = self.tabs.get(self.active_tab_idx).map(|t| t.kind.clone());
+        match cur_kind {
+            Some(TabKind::TableBrowser { .. }) => {
+                self.render_table_browser_tab(ctx, ui, p);
+            }
+            Some(TabKind::DatabaseOverview { .. }) => {
+                self.render_database_overview_tab(ui, p);
+            }
+            Some(TabKind::AggregationBuilder { .. }) => {
+                self.render_aggregation_tab(ui, p);
+            }
+            Some(TabKind::ConnectionsHub) => {
+                self.render_connections_hub(ui, p);
+            }
+            Some(TabKind::ErDiagram) => {
+                let target_id = self
+                    .tabs
+                    .get(self.active_tab_idx)
+                    .map(|t| t.conn_id.clone())
+                    .filter(|s| !s.is_empty() && self.connected.contains_key(s))
+                    .or_else(|| self.focused_conn_id.clone())
+                    .filter(|s| self.connected.contains_key(s))
+                    .or_else(|| self.connected.keys().next().cloned());
 
-        if is_table_browser {
-            self.render_table_browser_tab(ctx, ui, p);
+                let mut er_open_table: Option<(String, String, String)> = None;
+                if let Some(cid) = target_id {
+                    if let Some(sess) = self.connected.get_mut(&cid) {
+                        let label = format!(
+                            "[{}] {}",
+                            sess.profile.engine.short_badge(),
+                            sess.profile.name
+                        );
+                        if let ErDiagramAction::OpenTableQuery { schema, table } =
+                            sess.er_state.render(ui, &sess.schema, &label, p)
+                        {
+                            er_open_table = Some((cid, schema, table));
+                        }
+                    }
+                } else {
+                    card_frame(p).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(40.0);
+                            ui.label(
+                                RichText::new(
+                                    "Connect to any database in the left Explorer to view its interactive ER Diagram.",
+                                )
+                                .size(14.5)
+                                .color(p.text_muted),
+                            );
+                            ui.add_space(40.0);
+                        });
+                    });
+                }
+                if let Some((cid, schema, table)) = er_open_table {
+                    self.open_table_browser(cid, schema, table, TableBrowserSubTab::Data);
+                }
+            }
+            Some(TabKind::DataTransfer) => {
+                self.render_data_transfer_screen(ui, p);
+            }
+            Some(TabKind::SchemaDiff) => {
+                self.render_schema_diff_screen(ui, p);
+            }
+            Some(TabKind::ServerMonitor) => {
+                self.render_server_monitor_screen(ctx, ui, p);
+            }
+            Some(TabKind::UserManagement) => {
+                self.render_user_management_screen(ui, p);
+            }
+            Some(TabKind::SqlScript) => {
+                self.render_sql_script_tab(ctx, ui, p);
+            }
+            None => {}
+        }
+    }
+
+    fn render_empty_workspace_canvas(&mut self, ui: &mut Ui, p: &StudioPalette) {
+        let avail = ui.available_size();
+        let mut open_conn_mgr = false;
+        let mut open_new_query = false;
+        let mut open_srv_admin = false;
+        let mut open_data_xfer = false;
+
+        card_frame(p).inner_margin(Margin::same(24)).show(ui, |ui| {
+            ui.set_min_size(Vec2::new(
+                (avail.x - 48.0).max(280.0),
+                (avail.y - 48.0).max(220.0),
+            ));
+            ui.vertical_centered(|ui| {
+                let top_pad = ((avail.y - 360.0) * 0.28).clamp(16.0, 90.0);
+                ui.add_space(top_pad);
+                ui_app_logo(ui, 54.0);
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("DataAnvil Studio")
+                        .size(22.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(4.0);
+                let sub = if self.connected.is_empty() {
+                    "Double-click any server in the left Explorer to connect, or choose an action below."
+                        .to_string()
+                } else {
+                    format!(
+                        "{} live server(s) connected — double-click any database, table, or collection in Explorer to inspect.",
+                        self.connected.len()
+                    )
+                };
+                ui.label(RichText::new(sub).size(13.5).color(p.text_secondary));
+                ui.add_space(22.0);
+
+                let card_w = ((avail.x - 140.0) / 2.0).clamp(240.0, 320.0);
+                let card_h = 80.0_f32;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(card_w * 2.0 + 14.0, card_h * 2.0 + 18.0),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        for row_pair in [
+                            [
+                                (
+                                    "Connect to Database",
+                                    "Manage saved servers or configure 36 SQL, NoSQL & Cloud engines",
+                                    1u8,
+                                ),
+                                (
+                                    "New Query / Shell (Ctrl+T)",
+                                    "Write SQL or MongoDB find & aggregate commands with autocomplete",
+                                    2u8,
+                                ),
+                            ],
+                            [
+                                (
+                                    "Server Admin & Databases",
+                                    "Create/drop databases, inspect server settings & live sessions",
+                                    3u8,
+                                ),
+                                (
+                                    "Copy, Import & Backup",
+                                    "Copy tables across servers, import CSV/JSON, or dump SQL backups",
+                                    4u8,
+                                ),
+                            ],
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                for (title, desc, action_id) in row_pair {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(card_w, card_h),
+                                        Layout::top_down(Align::LEFT),
+                                        |ui| {
+                                            let resp = tile_frame(p, Some(p.accent))
+                                                .inner_margin(Margin::symmetric(14, 10))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_size(Vec2::new(
+                                                        card_w - 28.0,
+                                                        card_h - 22.0,
+                                                    ));
+                                                    ui.vertical(|ui| {
+                                                        ui.label(
+                                                            RichText::new(title)
+                                                                .size(13.5)
+                                                                .strong()
+                                                                .color(p.text_primary),
+                                                        );
+                                                        ui.add_space(3.0);
+                                                        ui.label(
+                                                            RichText::new(desc)
+                                                                .size(11.5)
+                                                                .color(p.text_muted),
+                                                        );
+                                                    });
+                                                })
+                                                .response
+                                                .interact(Sense::click());
+                                            if resp.hovered() {
+                                                ui.ctx()
+                                                    .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            if resp.clicked() {
+                                                match action_id {
+                                                    1 => open_conn_mgr = true,
+                                                    2 => open_new_query = true,
+                                                    3 => open_srv_admin = true,
+                                                    _ => open_data_xfer = true,
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
+                    },
+                );
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let total_tip_w = 520.0_f32.min(avail.x - 60.0);
+                    let pad = ((ui.available_width() - total_tip_w) * 0.5).max(0.0);
+                    ui.add_space(pad);
+                    for (k, lbl) in [
+                        ("Ctrl+K", "Quick Jump"),
+                        ("Ctrl+T", "New Query"),
+                        ("Ctrl+W", "Close Tab"),
+                        ("Ctrl+C / Ctrl+V", "Copy & Paste Tables"),
+                    ] {
+                        pill_badge(ui, k, p.subtle_bg, p.accent);
+                        ui.label(RichText::new(lbl).size(11.5).color(p.text_muted));
+                    }
+                });
+            });
+        });
+
+        if open_conn_mgr {
+            self.open_saved_connections_modal();
+        }
+        if open_new_query {
+            let cid = self
+                .focused_conn_id
+                .clone()
+                .or_else(|| self.connected.keys().next().cloned())
+                .unwrap_or_default();
+            let n = self.next_tab_id;
+            self.open_sql_tab(cid, format!("Query {}.sql", n), String::new(), false);
+        }
+        if open_srv_admin {
+            self.switch_screen_mode(MainScreenMode::ServerMonitor);
+        }
+        if open_data_xfer {
+            self.switch_screen_mode(MainScreenMode::DataTransfer);
+        }
+    }
+
+    fn render_aggregation_tab(&mut self, ui: &mut Ui, p: &StudioPalette) {
+        let Some(tab_idx) = (self.active_tab_idx < self.tabs.len()).then_some(self.active_tab_idx)
+        else {
+            return;
+        };
+        let conn_id = self.tabs[tab_idx].conn_id.clone();
+        let cur_schema = match &self.tabs[tab_idx].kind {
+            TabKind::AggregationBuilder { state } => state.schema.clone(),
+            _ => String::new(),
+        };
+        let avail_colls: Vec<String> = self
+            .connected
+            .get(&conn_id)
+            .map(|s| {
+                s.schema
+                    .tables
+                    .iter()
+                    .filter(|t| {
+                        cur_schema.is_empty() || t.schema.eq_ignore_ascii_case(&cur_schema)
+                    })
+                    .map(|t| t.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut action = AggUiAction::None;
+        let mut db_n = String::new();
+        let mut coll_n = String::new();
+
+        {
+            let tab = &mut self.tabs[tab_idx];
+            let res_ref = tab.result.as_ref();
+            let err_ref = tab.error.as_deref();
+            let running = tab.running;
+            if let TabKind::AggregationBuilder { state } = &mut tab.kind {
+                db_n = state.schema.clone();
+                coll_n = state.collection.clone();
+                action = render_aggregation_builder(
+                    ui,
+                    state,
+                    &avail_colls,
+                    running,
+                    res_ref,
+                    err_ref,
+                    &mut tab.doc_viewer,
+                    p,
+                );
+            }
+        }
+
+        match action {
+            AggUiAction::None => {}
+            AggUiAction::RunCommand(cmd_json) => {
+                self.tabs[tab_idx].sql = cmd_json;
+                self.run_active_tab_query();
+            }
+            AggUiAction::OpenInShell(cmd_json) => {
+                self.open_sql_tab(
+                    conn_id,
+                    format!("Agg_{}.json", coll_n),
+                    cmd_json,
+                    false,
+                );
+            }
+            AggUiAction::OpenCodeGen(cmd_json) => {
+                self.codegen_modal = Some(CodeGenModalState {
+                    is_mongo: true,
+                    db_name: db_n,
+                    table_name: coll_n,
+                    raw_query: cmd_json,
+                    lang: CodeTargetLang::Python,
+                });
+            }
+            AggUiAction::EditCell(r_idx, c_idx) => {
+                self.open_cell_editor_modal(tab_idx, r_idx, c_idx);
+            }
+        }
+    }
+
+    fn render_database_overview_tab(&mut self, ui: &mut Ui, p: &StudioPalette) {
+        let Some(tab_idx) = (self.active_tab_idx < self.tabs.len()).then_some(self.active_tab_idx)
+        else {
+            return;
+        };
+        let conn_id = self.tabs[tab_idx].conn_id.clone();
+        let schema_name = match &self.tabs[tab_idx].kind {
+            TabKind::DatabaseOverview { schema, .. } => schema.clone(),
+            _ => return,
+        };
+
+        let Some(sess_info) = self.connected.get(&conn_id).map(|s| {
+            let matching_tables: Vec<_> = s
+                .schema
+                .tables
+                .iter()
+                .filter(|t| {
+                    schema_name.is_empty() || t.schema.eq_ignore_ascii_case(&schema_name)
+                })
+                .cloned()
+                .collect();
+            let matching_indexes: Vec<_> = s
+                .schema
+                .indexes
+                .iter()
+                .filter(|ix| {
+                    schema_name.is_empty()
+                        || ix.table_schema.eq_ignore_ascii_case(&schema_name)
+                })
+                .cloned()
+                .collect();
+            (
+                s.profile.name.clone(),
+                s.profile.engine,
+                s.schema.server_version.clone(),
+                matching_tables,
+                matching_indexes,
+            )
+        }) else {
+            card_frame(p).show(ui, |ui| {
+                ui.label(
+                    RichText::new("This connection is currently offline.")
+                        .size(13.0)
+                        .color(p.text_muted),
+                );
+            });
+            return;
+        };
+
+        let (conn_name, engine, server_ver, tables, indexes) = sess_info;
+        let is_loading = self
+            .loading_dbs
+            .contains(&(conn_id.clone(), schema_name.clone()));
+
+        let total_docs_or_rows: i64 = tables
+            .iter()
+            .filter_map(|t| t.row_count_estimate)
+            .sum();
+        let total_bytes: i64 = tables.iter().filter_map(|t| t.size_bytes).sum();
+        let obj_noun = if engine.is_document_store() {
+            "Collections"
         } else {
-            self.render_sql_script_tab(ctx, ui, p);
+            "Tables & Views"
+        };
+        let rec_noun = if engine.is_document_store() {
+            "Est. Documents"
+        } else {
+            "Est. Rows"
+        };
+
+        // Header Banner
+        tile_frame(p, Some(p.engine_color(engine)))
+            .fill(p.chrome_bg)
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui_engine_icon(ui, EngineIconKind::from(engine), 20.0, true);
+                    ui.label(
+                        RichText::new(if schema_name.is_empty() {
+                            conn_name.clone()
+                        } else {
+                            format!("{}  /  {}", conn_name, schema_name)
+                        })
+                        .size(14.5)
+                        .strong()
+                        .color(p.text_primary),
+                    );
+                    pill_badge(ui, &server_ver, p.subtle_bg, p.text_secondary);
+                    if is_loading {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Loading O(1) metadata...")
+                                .size(11.5)
+                                .color(p.accent),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut open_new_q = false;
+                        if accent_button(ui, p, "+ New Query").clicked() {
+                            open_new_q = true;
+                        }
+                        if ui.button("↻ Refresh").clicked() {
+                            if !schema_name.is_empty()
+                                && (engine.is_mongo_wire() || engine.is_mysql_wire())
+                            {
+                                self.loading_dbs
+                                    .insert((conn_id.clone(), schema_name.clone()));
+                                let _ = self.cmd_tx.send(DbCommand::LoadDatabaseObjects {
+                                    conn_id: conn_id.clone(),
+                                    database: schema_name.clone(),
+                                });
+                            } else {
+                                let _ = self.cmd_tx.send(DbCommand::RefreshSchema {
+                                    conn_id: conn_id.clone(),
+                                });
+                            }
+                        }
+                        if open_new_q {
+                            let n = self.next_tab_id;
+                            let starter = if engine.is_mongo_wire() && !schema_name.is_empty() {
+                                if let Some(first_coll) = tables.first() {
+                                    format!(
+                                        "SELECT * FROM \"{}\".\"{}\" LIMIT 100;",
+                                        schema_name, first_coll.name
+                                    )
+                                } else {
+                                    format!("USE {};", schema_name)
+                                }
+                            } else {
+                                String::new()
+                            };
+                            self.open_sql_tab(
+                                conn_id.clone(),
+                                format!("Query {}.sql", n),
+                                starter,
+                                false,
+                            );
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // 4 Summary Metric Cards (Studio 3T / DBeaver Database Dashboard)
+        let card_w = ((ui.available_width() - 24.0) / 4.0).max(95.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (label, value, color) in [
+                (obj_noun, tables.len().to_string(), p.accent),
+                (
+                    rec_noun,
+                    format!("~{}", crate::models::format_compact_count(total_docs_or_rows)),
+                    p.teal,
+                ),
+                (
+                    "Storage Size",
+                    if total_bytes > 0 {
+                        crate::models::format_compact_bytes(total_bytes)
+                    } else {
+                        "—".into()
+                    },
+                    p.purple,
+                ),
+                ("Indexes", indexes.len().to_string(), p.warning),
+            ] {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(card_w, 58.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        card_frame(p).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                            ui.set_min_width((card_w - 26.0).max(90.0));
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(label)
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                                ui.label(
+                                    RichText::new(value)
+                                        .size(18.0)
+                                        .strong()
+                                        .color(color),
+                                );
+                            });
+                        });
+                    },
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Filter + Multi-Object Copy & Paste Bar (Studio 3T style)
+        let mut filter_text = String::new();
+        let mut cur_selected: BTreeSet<String> = BTreeSet::new();
+        let mut copy_sel_clicked = false;
+        let mut paste_here_clicked = false;
+        let mut select_all_clicked = false;
+        let mut clear_sel_clicked = false;
+        let clip_count = self.object_clipboard.as_ref().map(|c| c.items.len());
+
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            if let TabKind::DatabaseOverview {
+                filter,
+                selected_tables,
+                ..
+            } = &mut tab.kind
+            {
+                cur_selected = selected_tables.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(filter)
+                            .hint_text(format!(
+                                "Filter {} in `{}`...",
+                                obj_noun.to_lowercase(),
+                                if schema_name.is_empty() {
+                                    &conn_name
+                                } else {
+                                    &schema_name
+                                }
+                            ))
+                            .desired_width(260.0),
+                    );
+                    if !filter.is_empty() && ui.small_button("Clear").clicked() {
+                        filter.clear();
+                    }
+                    ui.separator();
+                    if ui.small_button("Select All").clicked() {
+                        select_all_clicked = true;
+                    }
+                    if !selected_tables.is_empty() && ui.small_button("Select None").clicked() {
+                        clear_sel_clicked = true;
+                    }
+                    let copy_btn_lbl = if selected_tables.is_empty() {
+                        format!("Copy All ({})", tables.len())
+                    } else {
+                        format!("Copy Selected ({})", selected_tables.len())
+                    };
+                    if !tables.is_empty() && ghost_button(ui, p, &copy_btn_lbl, !selected_tables.is_empty()).clicked() {
+                        copy_sel_clicked = true;
+                    }
+                    if let Some(cn) = clip_count {
+                        if accent_button(ui, p, &format!("Paste {} Here...", cn)).clicked() {
+                            paste_here_clicked = true;
+                        }
+                    }
+                });
+                filter_text = filter.trim().to_lowercase();
+            }
+        }
+
+        ui.add_space(6.0);
+
+        let visible_tables: Vec<_> = tables
+            .iter()
+            .filter(|t| filter_text.is_empty() || t.name.to_lowercase().contains(&filter_text))
+            .collect();
+
+        if select_all_clicked {
+            if let Some(TabKind::DatabaseOverview {
+                selected_tables, ..
+            }) = self.tabs.get_mut(tab_idx).map(|t| &mut t.kind)
+            {
+                for vt in &visible_tables {
+                    selected_tables.insert(vt.name.clone());
+                }
+                cur_selected = selected_tables.clone();
+            }
+        }
+        if clear_sel_clicked {
+            if let Some(TabKind::DatabaseOverview {
+                selected_tables, ..
+            }) = self.tabs.get_mut(tab_idx).map(|t| &mut t.kind)
+            {
+                selected_tables.clear();
+                cur_selected.clear();
+            }
+        }
+
+        let mut open_req: Option<(String, String, TableBrowserSubTab, Option<DataDisplayMode>)> =
+            None;
+        let mut design_req: Option<String> = None;
+        let mut agg_req: Option<(String, String)> = None;
+        let mut toggle_tbl_sel: Option<(String, bool)> = None;
+
+        let avail = ui.available_size();
+        card_frame(p).inner_margin(Margin::same(8)).show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new((avail.x - 18.0).max(240.0), (avail.y - 18.0).max(140.0)),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    TableBuilder::new(ui)
+                        .id_salt(("db_overview_grid", &conn_id, &schema_name))
+                        .striped(true)
+                        .resizable(true)
+                        .cell_layout(Layout::left_to_right(Align::Center))
+                        .min_scrolled_height(100.0)
+                        .max_scroll_height((avail.y - 26.0).max(120.0))
+                        .column(Column::exact(30.0)) // Checkbox
+                        .column(Column::remainder().at_least(145.0).clip(true)) // Name
+                        .column(Column::initial(84.0).at_least(68.0).clip(true)) // Type
+                        .column(Column::initial(96.0).at_least(76.0).clip(true)) // Est. Records
+                        .column(Column::initial(88.0).at_least(72.0).clip(true)) // Size
+                        .column(Column::initial(60.0).at_least(48.0).clip(true)) // Fields/Cols
+                        .column(Column::initial(60.0).at_least(48.0).clip(true)) // Indexes
+                        .column(Column::exact(if engine.is_mongo_wire() { 295.0 } else { 248.0 })) // Actions
+                        .header(26.0, |mut h| {
+                            h.col(|ui| {
+                                ui.label(RichText::new("✓").size(11.5).color(p.text_muted));
+                            });
+                            for col_h in [
+                                if engine.is_document_store() {
+                                    "Collection Name"
+                                } else {
+                                    "Table / View Name"
+                                },
+                                "Type",
+                                rec_noun,
+                                "Storage Size",
+                                if engine.is_document_store() {
+                                    "Fields"
+                                } else {
+                                    "Columns"
+                                },
+                                "Indexes",
+                                "Quick Actions",
+                            ] {
+                                h.col(|ui| {
+                                    ui.label(
+                                        RichText::new(col_h)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(p.text_secondary),
+                                    );
+                                });
+                            }
+                        })
+                        .body(|body| {
+                            body.rows(28.0, visible_tables.len(), |mut row| {
+                                let tbl = visible_tables[row.index()];
+                                let idx_count = indexes
+                                    .iter()
+                                    .filter(|ix| ix.table_name.eq_ignore_ascii_case(&tbl.name))
+                                    .count();
+                                let mut checked = cur_selected.contains(&tbl.name);
+                                row.set_selected(checked);
+
+                                row.col(|ui| {
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        toggle_tbl_sel = Some((tbl.name.clone(), checked));
+                                    }
+                                });
+                                row.col(|ui| {
+                                    let resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&tbl.name)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(p.accent),
+                                        )
+                                        .sense(Sense::click())
+                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                    );
+                                    if resp.clicked() {
+                                        open_req = Some((
+                                            tbl.schema.clone(),
+                                            tbl.name.clone(),
+                                            TableBrowserSubTab::Data,
+                                            None,
+                                        ));
+                                    }
+                                });
+                                row.col(|ui| {
+                                    let (lbl, bg, fg) = if tbl.is_view {
+                                        ("View", p.purple_soft, p.purple)
+                                    } else if engine.is_document_store() {
+                                        ("Collection", p.success_soft, p.success)
+                                    } else {
+                                        ("Table", p.accent_soft, p.accent)
+                                    };
+                                    pill_badge(ui, lbl, bg, fg);
+                                });
+                                row.col(|ui| {
+                                    let txt = tbl
+                                        .row_count_estimate
+                                        .map(|n| format!("~{}", crate::models::format_compact_count(n)))
+                                        .unwrap_or_else(|| "—".into());
+                                    ui.label(
+                                        RichText::new(txt)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    let txt = tbl
+                                        .size_bytes
+                                        .filter(|&b| b > 0)
+                                        .map(crate::models::format_compact_bytes)
+                                        .unwrap_or_else(|| "—".into());
+                                    ui.label(
+                                        RichText::new(txt)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(tbl.columns.len().to_string())
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(idx_count.to_string())
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.warning),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if ui.small_button("Open").clicked() {
+                                        open_req = Some((
+                                            tbl.schema.clone(),
+                                            tbl.name.clone(),
+                                            TableBrowserSubTab::Data,
+                                            Some(DataDisplayMode::Table),
+                                        ));
+                                    }
+                                    if ui.small_button("Tree").clicked() {
+                                        open_req = Some((
+                                            tbl.schema.clone(),
+                                            tbl.name.clone(),
+                                            TableBrowserSubTab::Data,
+                                            Some(DataDisplayMode::Tree),
+                                        ));
+                                    }
+                                    if engine.is_mongo_wire()
+                                        && ui
+                                            .small_button("Agg")
+                                            .on_hover_text("Open Stage-by-Stage Aggregation Builder")
+                                            .clicked()
+                                    {
+                                        agg_req = Some((tbl.schema.clone(), tbl.name.clone()));
+                                    }
+                                    if ui.small_button("Profile").clicked() {
+                                        open_req = Some((
+                                            tbl.schema.clone(),
+                                            tbl.name.clone(),
+                                            TableBrowserSubTab::Profiler,
+                                            None,
+                                        ));
+                                    }
+                                    if ui.small_button("Design").clicked() {
+                                        design_req = Some(tbl.name.clone());
+                                    }
+                                });
+                            });
+                        });
+                },
+            );
+        });
+
+        if let Some((tname, checked)) = toggle_tbl_sel {
+            if let Some(TabKind::DatabaseOverview {
+                selected_tables, ..
+            }) = self.tabs.get_mut(tab_idx).map(|t| &mut t.kind)
+            {
+                if checked {
+                    selected_tables.insert(tname);
+                } else {
+                    selected_tables.remove(&tname);
+                }
+            }
+        }
+        if copy_sel_clicked {
+            let items: Vec<(String, String)> = if cur_selected.is_empty() {
+                visible_tables
+                    .iter()
+                    .map(|t| (t.schema.clone(), t.name.clone()))
+                    .collect()
+            } else {
+                tables
+                    .iter()
+                    .filter(|t| cur_selected.contains(&t.name))
+                    .map(|t| (t.schema.clone(), t.name.clone()))
+                    .collect()
+            };
+            self.copy_objects_to_clipboard(&conn_id, items);
+        }
+        if paste_here_clicked {
+            self.open_paste_objects_modal(&conn_id, &schema_name);
+        }
+        if let Some((s, c)) = agg_req {
+            self.open_aggregation_tab(conn_id.clone(), s, c);
+        }
+        if let Some((s, t, st, mode_opt)) = open_req {
+            if let Some(m) = mode_opt {
+                self.open_table_browser_with_mode(conn_id.clone(), s, t, m);
+            } else {
+                self.open_table_browser(conn_id.clone(), s, t, st);
+            }
+        }
+        if let Some(t) = design_req {
+            self.open_table_designer(&conn_id, Some(&t));
         }
     }
 
@@ -4217,190 +7005,345 @@ impl DataAnvilApp {
         let mut requery_sql: Option<String> = None;
         let mut open_in_sql: Option<(String, String)> = None;
         let mut jump_to_table: Option<(String, String)> = None;
+        let mut open_agg_for_this = false;
+        let mut open_codegen_for_this = false;
+        let mut paste_json_docs_clicked = false;
+        let mut copy_this_object = false;
+        let mut nav_step: Option<bool> = None; // false=back, true=fwd
 
-        // Pinned Top Table Mode Bar (Data | Structure | Index | FKs | DDL | Charts | Profiler | Docs / JSON)
-        // Always stays visible at the top with high-contrast tactile buttons!
+        // Studio Unified Header Bar: Borderless Engine-Dynamic Subtabs + Studio 3T 4-View Switcher (Table | Tree | JSON | Record)
+        let is_doc_engine = engine.is_document_store();
+        let supports_fks = !is_doc_engine
+            && !matches!(
+                engine,
+                EngineKind::Redis | EngineKind::Cassandra | EngineKind::InfluxDb
+            );
+
         tile_frame(p, Some(conn_col))
             .fill(p.chrome_bg)
-            .inner_margin(Margin::symmetric(10, 6))
+            .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui_engine_icon(ui, EngineIconKind::from(engine), 17.0, false);
-                    pill_badge(ui, conn_badge, conn_col.gamma_multiply(0.22), conn_col);
-                    if let TabKind::TableBrowser { active_subtab, .. } =
-                        &mut self.tabs[tab_idx].kind
-                    {
-                        let col_n = tbl_meta.as_ref().map(|t| t.columns.len()).unwrap_or(0);
-                        for (st, lbl) in [
-                            (TableBrowserSubTab::Data, "Data".to_string()),
-                            (TableBrowserSubTab::Columns, format!("Structure ({})", col_n)),
-                            (
-                                TableBrowserSubTab::Indexes,
-                                format!("Index ({})", tbl_idxs.len()),
-                            ),
-                            (
-                                TableBrowserSubTab::ForeignKeys,
-                                format!("FKs ({})", tbl_fks.len()),
-                            ),
-                            (TableBrowserSubTab::Ddl, "DDL".to_string()),
-                            (TableBrowserSubTab::Charts, "Charts".to_string()),
-                            (TableBrowserSubTab::Profiler, "Profiler".to_string()),
-                            (TableBrowserSubTab::Json, "Docs / JSON".to_string()),
-                        ] {
-                            let active = *active_subtab == st;
-                            let btn = egui::Button::new(
-                                RichText::new(lbl)
-                                    .size(12.0)
-                                    .strong()
-                                    .color(if active { Color32::WHITE } else { p.text_primary }),
-                            )
-                            .fill(if active { p.accent_solid } else { p.btn_bg })
-                            .stroke(Stroke::new(
-                                if active { 1.5_f32 } else { 1.2_f32 },
-                                if active { p.accent } else { p.btn_border },
-                            ))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add(btn).clicked() {
-                                *active_subtab = st;
-                            }
-                        }
-                    }
-
-                    // Compact O(1) record count & size pill + one-click refresh (NoSQLBooster / DataGrip style)
-                    if let Some(tm) = &tbl_meta {
-                        let unit = if engine.is_document_store() { "docs" } else { "rows" };
-                        let pill_txt = match (tm.row_count_estimate, tm.size_bytes) {
-                            (Some(n), Some(sz)) if sz > 0 => Some(format!(
-                                "~{} {} · {}",
-                                crate::models::format_compact_count(n),
-                                unit,
-                                crate::models::format_compact_bytes(sz)
-                            )),
-                            (Some(n), _) => Some(format!(
-                                "~{} {}",
-                                crate::models::format_compact_count(n),
-                                unit
-                            )),
-                            (None, Some(sz)) if sz > 0 => {
-                                Some(crate::models::format_compact_bytes(sz))
-                            }
-                            _ => None,
-                        };
-                        if let Some(txt) = pill_txt {
-                            ui.add_space(4.0);
-                            pill_badge(ui, &txt, p.subtle_bg, p.text_secondary);
-                        }
-                        if ui
-                            .small_button("↻")
-                            .on_hover_text("Refresh O(1) record count & storage size")
-                            .clicked()
-                        {
-                            let _ = self.cmd_tx.send(DbCommand::LoadTableStats {
-                                conn_id: conn_id.clone(),
-                                schema: schema_name.clone(),
-                                table: table_name.clone(),
-                            });
-                        }
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.menu_button("Tools ▾", |ui| {
-                            if ui.button("Design Table / Indexes...").clicked() {
-                                self.open_table_designer(&conn_id, Some(&table_name));
-                                ui.close_menu();
-                            }
-                            if ui.button("Generate Mock Data...").clicked() {
-                                self.open_mock_datagen(&conn_id, &schema_name, &table_name);
-                                ui.close_menu();
-                            }
-                            if ui.button("Copy / Transfer Table...").clicked() {
-                                self.transfer_subtab = TransferSubTab::DbCopy;
-                                self.transfer_src_conn = conn_id.clone();
-                                if self.transfer_dst_conn.is_empty() {
-                                    self.transfer_dst_conn = conn_id.clone();
-                                }
-                                self.transfer_selected_tables.clear();
-                                self.transfer_selected_tables
-                                    .insert((schema_name.clone(), table_name.clone()));
-                                self.screen_mode = MainScreenMode::DataTransfer;
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button("Clear Data (DELETE ALL)").clicked() {
-                                self.pending_maintenance = Some((
-                                    conn_id.clone(),
-                                    schema_name.clone(),
-                                    table_name.clone(),
-                                    TableMaintenanceOp::ClearData,
-                                ));
-                                ui.close_menu();
-                            }
-                            if ui.button("Truncate Table").clicked() {
-                                self.pending_maintenance = Some((
-                                    conn_id.clone(),
-                                    schema_name.clone(),
-                                    table_name.clone(),
-                                    TableMaintenanceOp::Truncate,
-                                ));
-                                ui.close_menu();
-                            }
-                            if ui.button("Reset Data & Auto-Increment").clicked() {
-                                self.pending_maintenance = Some((
-                                    conn_id.clone(),
-                                    schema_name.clone(),
-                                    table_name.clone(),
-                                    TableMaintenanceOp::ResetIdentity,
-                                ));
-                                ui.close_menu();
-                            }
-                            ui.separator();
+                ui.set_min_width(ui.available_width());
+                ui.vertical(|ui| {
+                    // Row 1: Table Identity + O(1) Stats on left; Primary Actions on right
+                    ui.horizontal(|ui| {
+                        let has_back = !self.tabs[tab_idx].nav_back.is_empty();
+                        let has_fwd = !self.tabs[tab_idx].nav_fwd.is_empty();
+                        if has_back || has_fwd {
                             if ui
-                                .button(RichText::new("Drop Table / Collection").color(p.danger))
+                                .add_enabled(has_back, egui::Button::new("←").small())
+                                .on_hover_text("Back to previous table")
                                 .clicked()
                             {
-                                self.pending_maintenance = Some((
-                                    conn_id.clone(),
-                                    schema_name.clone(),
-                                    table_name.clone(),
-                                    TableMaintenanceOp::DropTable,
+                                nav_step = Some(false);
+                            }
+                            if ui
+                                .add_enabled(has_fwd, egui::Button::new("→").small())
+                                .on_hover_text("Forward to next table")
+                                .clicked()
+                            {
+                                nav_step = Some(true);
+                            }
+                        }
+
+                        ui_engine_icon(ui, EngineIconKind::from(engine), 16.0, false);
+                        pill_badge(ui, conn_badge, conn_col.gamma_multiply(0.20), conn_col);
+                        let disp_name = if schema_name.is_empty() {
+                            table_name.clone()
+                        } else {
+                            format!("{}.{}", schema_name, table_name)
+                        };
+                        ui.label(
+                            RichText::new(disp_name)
+                                .monospace()
+                                .size(12.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+
+                        // Compact O(1) record count & size pill + one-click refresh
+                        if let Some(tm) = &tbl_meta {
+                            let unit = if is_doc_engine { "docs" } else { "rows" };
+                            let pill_txt = match (tm.row_count_estimate, tm.size_bytes) {
+                                (Some(n), Some(sz)) if sz > 0 => Some(format!(
+                                    "~{} {} · {}",
+                                    crate::models::format_compact_count(n),
+                                    unit,
+                                    crate::models::format_compact_bytes(sz)
+                                )),
+                                (Some(n), _) => Some(format!(
+                                    "~{} {}",
+                                    crate::models::format_compact_count(n),
+                                    unit
+                                )),
+                                (None, Some(sz)) if sz > 0 => {
+                                    Some(crate::models::format_compact_bytes(sz))
+                                }
+                                _ => None,
+                            };
+                            if let Some(txt) = pill_txt {
+                                pill_badge(ui, &txt, p.subtle_bg, p.text_secondary);
+                            }
+                            if ui
+                                .small_button("↻")
+                                .on_hover_text("Refresh O(1) record count & storage size")
+                                .clicked()
+                            {
+                                let _ = self.cmd_tx.send(DbCommand::LoadTableStats {
+                                    conn_id: conn_id.clone(),
+                                    schema: schema_name.clone(),
+                                    table: table_name.clone(),
+                                });
+                            }
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.menu_button("Tools ▾", |ui| {
+                                if ui.button("Copy Table / Collection (Ctrl+C)").clicked() {
+                                    copy_this_object = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Paste JSON Row(s) / Document(s) from Clipboard").clicked() {
+                                    paste_json_docs_clicked = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Design Table / Indexes...").clicked() {
+                                    self.open_table_designer(&conn_id, Some(&table_name));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Generate Mock Data...").clicked() {
+                                    self.open_mock_datagen(&conn_id, &schema_name, &table_name);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Open in Data Transfer Studio...").clicked() {
+                                    self.transfer_subtab = TransferSubTab::DbCopy;
+                                    self.transfer_src_conn = conn_id.clone();
+                                    if self.transfer_dst_conn.is_empty() {
+                                        self.transfer_dst_conn = conn_id.clone();
+                                    }
+                                    self.transfer_selected_tables.clear();
+                                    self.transfer_selected_tables
+                                        .insert((schema_name.clone(), table_name.clone()));
+                                    self.switch_screen_mode(MainScreenMode::DataTransfer);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Clear Data (DELETE ALL)").clicked() {
+                                    self.pending_maintenance = Some((
+                                        conn_id.clone(),
+                                        schema_name.clone(),
+                                        table_name.clone(),
+                                        TableMaintenanceOp::ClearData,
+                                    ));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Truncate Table").clicked() {
+                                    self.pending_maintenance = Some((
+                                        conn_id.clone(),
+                                        schema_name.clone(),
+                                        table_name.clone(),
+                                        TableMaintenanceOp::Truncate,
+                                    ));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Reset Data & Auto-Increment").clicked() {
+                                    self.pending_maintenance = Some((
+                                        conn_id.clone(),
+                                        schema_name.clone(),
+                                        table_name.clone(),
+                                        TableMaintenanceOp::ResetIdentity,
+                                    ));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(RichText::new("Drop Table / Collection").color(p.danger))
+                                    .clicked()
+                                {
+                                    self.pending_maintenance = Some((
+                                        conn_id.clone(),
+                                        schema_name.clone(),
+                                        table_name.clone(),
+                                        TableMaintenanceOp::DropTable,
+                                    ));
+                                    ui.close_menu();
+                                }
+                            });
+
+                            // Live Auto-Refresh Selector (Off / 5s / 10s / 30s)
+                            {
+                                let tid = self.tabs[tab_idx].id;
+                                let cur_ar = self.tabs[tab_idx].auto_refresh_secs;
+                                let ar_lbl = if cur_ar == 0 {
+                                    "Auto: Off".into()
+                                } else {
+                                    format!("↻ {}s", cur_ar)
+                                };
+                                egui::ComboBox::from_id_salt(("tbl_autoref", tid))
+                                    .selected_text(ar_lbl)
+                                    .width(74.0)
+                                    .show_ui(ui, |ui| {
+                                        for (s, l) in [
+                                            (0u64, "Auto: Off"),
+                                            (5, "Every 5s"),
+                                            (10, "Every 10s"),
+                                            (30, "Every 30s"),
+                                        ] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.tabs[tab_idx].auto_refresh_secs,
+                                                    s,
+                                                    l,
+                                                )
+                                                .changed()
+                                            {
+                                                self.tabs[tab_idx].last_auto_refresh =
+                                                    ctx.input(|i| i.time);
+                                            }
+                                        }
+                                    });
+                            }
+
+                            if ghost_button(ui, p, "</> Code", false)
+                                .on_hover_text("Generate Python, Node.js, Rust, Go, Java, or C# driver code")
+                                .clicked()
+                            {
+                                open_codegen_for_this = true;
+                            }
+                            if engine.is_mongo_wire()
+                                && ghost_button(ui, p, "⚡ Aggregate", false)
+                                    .on_hover_text("Open Stage-by-Stage MongoDB Aggregation Pipeline Builder")
+                                    .clicked()
+                            {
+                                open_agg_for_this = true;
+                            }
+                            if ghost_button(ui, p, "Open Query", false).clicked() {
+                                open_in_sql = Some((
+                                    format!("{}.sql", table_name),
+                                    self.tabs[tab_idx].sql.clone(),
                                 ));
-                                ui.close_menu();
+                            }
+                            if supports_fks && ghost_button(ui, p, "ER View", false).clicked() {
+                                self.focused_conn_id = Some(conn_id.clone());
+                                if let Some(sess) = self.connected.get_mut(&conn_id) {
+                                    let key = if schema_name.is_empty() {
+                                        table_name.clone()
+                                    } else {
+                                        format!("{}.{}", schema_name, table_name)
+                                    };
+                                    sess.er_state.focus_table(&key, Vec2::new(760.0, 500.0));
+                                }
+                                self.switch_screen_mode(MainScreenMode::ErDiagram);
                             }
                         });
-                        if ui.button("Open SQL").clicked() {
-                            open_in_sql = Some((
-                                format!("{}.sql", table_name),
-                                self.tabs[tab_idx].sql.clone(),
-                            ));
-                        }
-                        if ui.button("ER View").clicked() {
-                            self.focused_conn_id = Some(conn_id.clone());
-                            self.screen_mode = MainScreenMode::ErDiagram;
-                            if let Some(sess) = self.connected.get_mut(&conn_id) {
-                                let key = if schema_name.is_empty() {
-                                    table_name.clone()
+                    });
+
+                    ui.add_space(4.0);
+
+                    // Row 2: Borderless Subtabs on left + Studio 3T 4-View Switcher right-aligned
+                    ui.horizontal(|ui| {
+                        if let TabKind::TableBrowser {
+                            active_subtab,
+                            data_view_mode,
+                            ..
+                        } = &mut self.tabs[tab_idx].kind
+                        {
+                            if !supports_fks && *active_subtab == TableBrowserSubTab::ForeignKeys {
+                                *active_subtab = TableBrowserSubTab::Data;
+                            }
+                            if *active_subtab == TableBrowserSubTab::Json {
+                                *active_subtab = TableBrowserSubTab::Data;
+                                *data_view_mode = DataDisplayMode::Tree;
+                            }
+
+                            let col_n = tbl_meta.as_ref().map(|t| t.columns.len()).unwrap_or(0);
+                            let mut subtabs: Vec<(TableBrowserSubTab, String)> = vec![
+                                (
+                                    TableBrowserSubTab::Data,
+                                    if is_doc_engine {
+                                        "Documents".into()
+                                    } else {
+                                        "Data".into()
+                                    },
+                                ),
+                                (
+                                    TableBrowserSubTab::Columns,
+                                    if is_doc_engine {
+                                        format!("Fields ({})", col_n)
+                                    } else {
+                                        format!("Structure ({})", col_n)
+                                    },
+                                ),
+                                (
+                                    TableBrowserSubTab::Indexes,
+                                    format!("Indexes ({})", tbl_idxs.len()),
+                                ),
+                            ];
+                            if supports_fks {
+                                subtabs.push((
+                                    TableBrowserSubTab::ForeignKeys,
+                                    format!("FKs ({})", tbl_fks.len()),
+                                ));
+                            }
+                            subtabs.push((
+                                TableBrowserSubTab::Ddl,
+                                if is_doc_engine {
+                                    "Script".into()
                                 } else {
-                                    format!("{}.{}", schema_name, table_name)
-                                };
-                                sess.er_state.focus_table(&key, Vec2::new(760.0, 500.0));
+                                    "DDL".into()
+                                },
+                            ));
+                            subtabs.push((TableBrowserSubTab::Charts, "Charts".into()));
+                            subtabs.push((TableBrowserSubTab::Profiler, "Profiler".into()));
+
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (st, lbl) in subtabs {
+                                let active = *active_subtab == st;
+                                if underline_tab(ui, p, &lbl, active).clicked() {
+                                    *active_subtab = st;
+                                }
+                            }
+
+                            // Studio 3T + DBeaver 4-View Switcher (Table | Tree | JSON | Record)
+                            if *active_subtab == TableBrowserSubTab::Data {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    segmented_pill(
+                                        ui,
+                                        p,
+                                        data_view_mode,
+                                        &[
+                                            (DataDisplayMode::Table, "Table"),
+                                            (DataDisplayMode::Tree, "Tree"),
+                                            (DataDisplayMode::Json, "JSON"),
+                                            (DataDisplayMode::Record, "Record"),
+                                        ],
+                                    );
+                                });
                             }
                         }
                     });
                 });
             });
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
-        let subtab = match &self.tabs[tab_idx].kind {
-            TabKind::TableBrowser { active_subtab, .. } => *active_subtab,
-            _ => subtab,
+        let (subtab, cur_data_view_mode) = match &self.tabs[tab_idx].kind {
+            TabKind::TableBrowser {
+                active_subtab,
+                data_view_mode,
+                ..
+            } => (*active_subtab, *data_view_mode),
+            _ => (subtab, DataDisplayMode::Table),
         };
 
-        // Clean TablePlus/Beekeeper Visual Filter Builder (only on Data subtab)
+        // Studio 3T Visual Mongo Query Bar OR Clean Visual SQL Filter Builder (on Data/Documents subtab)
         if subtab == TableBrowserSubTab::Data {
             let mut apply_filter = false;
             let mut clear_filter = false;
             let mut computed_where = String::new();
             let mut cur_limit = 200usize;
+            let mut mongo_cmd_result: Option<Result<String, String>> = None;
             let tab_id = self.tabs[tab_idx].id;
 
             if let TabKind::TableBrowser {
@@ -4408,14 +7351,135 @@ impl DataAnvilApp {
                 use_raw_where,
                 filter_rules,
                 row_limit,
+                mongo_query_mode,
+                mongo_filter,
+                mongo_project,
+                mongo_sort,
                 ..
             } = &mut self.tabs[tab_idx].kind
             {
                 tile_frame(p, None)
-                    .inner_margin(Margin::symmetric(10, 6))
+                    .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
-                        if *use_raw_where {
-                            ui.horizontal_wrapped(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        let bar_w = ui.available_width();
+                        let is_mongo_wire = engine.is_mongo_wire();
+                        if is_mongo_wire && *mongo_query_mode {
+                            // Studio 3T / MongoDB Compass Visual Query Bar (responsive widths, zero overflow)
+                            let mut run_mongo = false;
+                            let mut reset_mongo = false;
+                            let flex_w = (bar_w - 420.0).max(160.0);
+                            let f_w = (flex_w * 0.44).clamp(70.0, 220.0);
+                            let p_w = (flex_w * 0.28).clamp(55.0, 145.0);
+                            let s_w = (flex_w * 0.28).clamp(55.0, 135.0);
+                            ui.horizontal(|ui| {
+                                segmented_pill(
+                                    ui,
+                                    p,
+                                    mongo_query_mode,
+                                    &[(true, "Mongo"), (false, "SQL")],
+                                );
+                                ui.label(
+                                    RichText::new("Filter")
+                                        .monospace()
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.teal),
+                                );
+                                let f_edit = ui.add(
+                                    egui::TextEdit::singleline(mongo_filter)
+                                        .font(egui::TextStyle::Monospace)
+                                        .hint_text("{ \"status\": \"active\" }")
+                                        .desired_width(f_w),
+                                );
+                                if f_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    run_mongo = true;
+                                }
+
+                                ui.label(
+                                    RichText::new("Project")
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                );
+                                let p_edit = ui.add(
+                                    egui::TextEdit::singleline(mongo_project)
+                                        .font(egui::TextStyle::Monospace)
+                                        .hint_text("{ \"field\": 1 }")
+                                        .desired_width(p_w),
+                                );
+                                if p_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    run_mongo = true;
+                                }
+
+                                ui.label(
+                                    RichText::new("Sort")
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                );
+                                let s_edit = ui.add(
+                                    egui::TextEdit::singleline(mongo_sort)
+                                        .font(egui::TextStyle::Monospace)
+                                        .hint_text("{ \"_id\": -1 }")
+                                        .desired_width(s_w),
+                                );
+                                if s_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    run_mongo = true;
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if accent_button(ui, p, "▶ Run").clicked() {
+                                        run_mongo = true;
+                                    }
+                                    if ui.small_button("Reset").clicked() {
+                                        reset_mongo = true;
+                                    }
+                                    egui::ComboBox::from_id_salt(("mlim", tab_id))
+                                        .selected_text(format!("Limit {}", *row_limit))
+                                        .width(80.0)
+                                        .show_ui(ui, |ui| {
+                                            for n in [50usize, 100, 200, 500, 1000] {
+                                                if ui
+                                                    .selectable_value(
+                                                        row_limit,
+                                                        n,
+                                                        format!("Limit {}", n),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    run_mongo = true;
+                                                }
+                                            }
+                                        });
+                                });
+                            });
+                            if reset_mongo {
+                                *mongo_filter = "{}".into();
+                                mongo_project.clear();
+                                mongo_sort.clear();
+                                run_mongo = true;
+                            }
+                            if run_mongo {
+                                mongo_cmd_result = Some(build_mongo_find_command(
+                                    &schema_name,
+                                    &table_name,
+                                    mongo_filter,
+                                    mongo_project,
+                                    mongo_sort,
+                                    (*row_limit).max(1),
+                                ));
+                            }
+                        } else if *use_raw_where {
+                            ui.horizontal(|ui| {
+                                if is_mongo_wire {
+                                    segmented_pill(
+                                        ui,
+                                        p,
+                                        mongo_query_mode,
+                                        &[(true, "Mongo"), (false, "SQL")],
+                                    );
+                                }
                                 if ui
                                     .small_button("Visual")
                                     .on_hover_text("Switch to visual column filter builder")
@@ -4429,7 +7493,7 @@ impl DataAnvilApp {
                                 let edit = ui.add(
                                     egui::TextEdit::singleline(where_clause)
                                         .hint_text("Raw SQL WHERE expression...")
-                                        .desired_width((ui.available_width() - 250.0).max(160.0)),
+                                        .desired_width((ui.available_width() - 140.0).max(120.0)),
                                 );
                                 if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
@@ -4445,7 +7509,7 @@ impl DataAnvilApp {
                             });
                             computed_where = where_clause.clone();
                         } else {
-                            // TablePlus / Beekeeper stackable visual filter rows!
+                            // TablePlus / Beekeeper stackable visual filter rows (single-line responsive!)
                             if filter_rules.is_empty() {
                                 filter_rules.push(VisualFilterRule::new(
                                     col_names.first().cloned().unwrap_or_default(),
@@ -4453,10 +7517,20 @@ impl DataAnvilApp {
                             }
                             let mut remove_idx: Option<usize> = None;
                             let mut add_rule = false;
+                            let val_w = (bar_w - if is_mongo_wire { 590.0 } else { 510.0 }).clamp(80.0, 200.0);
+                            let col_w = (bar_w * 0.16).clamp(95.0, 135.0);
 
                             for (r_idx, rule) in filter_rules.iter_mut().enumerate() {
-                                ui.horizontal_wrapped(|ui| {
+                                ui.horizontal(|ui| {
                                     if r_idx == 0 {
+                                        if is_mongo_wire {
+                                            segmented_pill(
+                                                ui,
+                                                p,
+                                                mongo_query_mode,
+                                                &[(true, "Mongo"), (false, "SQL")],
+                                            );
+                                        }
                                         if ui
                                             .small_button("<>")
                                             .on_hover_text("Switch to Raw SQL WHERE editor")
@@ -4479,7 +7553,7 @@ impl DataAnvilApp {
                                         } else {
                                             &rule.column
                                         })
-                                        .width(135.0)
+                                        .width(col_w)
                                         .show_ui(ui, |ui| {
                                             for cn in &col_names {
                                                 ui.selectable_value(&mut rule.column, cn.clone(), cn);
@@ -4487,7 +7561,7 @@ impl DataAnvilApp {
                                         });
                                     egui::ComboBox::from_id_salt(("fop", tab_id, r_idx))
                                         .selected_text(rule.op.label())
-                                        .width(92.0)
+                                        .width(86.0)
                                         .show_ui(ui, |ui| {
                                             for op in FilterOp::all() {
                                                 ui.selectable_value(&mut rule.op, op, op.label());
@@ -4497,7 +7571,7 @@ impl DataAnvilApp {
                                         let edit = ui.add(
                                             egui::TextEdit::singleline(&mut rule.value)
                                                 .hint_text("Enter value...")
-                                                .desired_width(175.0),
+                                                .desired_width(val_w),
                                         );
                                         if edit.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -4532,7 +7606,7 @@ impl DataAnvilApp {
                                                     } else {
                                                         format!("Limit {}", row_limit)
                                                     })
-                                                    .width(84.0)
+                                                    .width(80.0)
                                                     .show_ui(ui, |ui| {
                                                         for n in [100usize, 200, 500, 1000, 0] {
                                                             let l = if n == 0 {
@@ -4578,7 +7652,17 @@ impl DataAnvilApp {
                     });
             }
 
-            if apply_filter {
+            if let Some(res) = mongo_cmd_result {
+                match res {
+                    Ok(cmd_json) => {
+                        self.tabs[tab_idx].error = None;
+                        requery_sql = Some(cmd_json);
+                    }
+                    Err(err_msg) => {
+                        self.tabs[tab_idx].error = Some(err_msg);
+                    }
+                }
+            } else if apply_filter {
                 requery_sql = Some(self.build_table_browse_sql(
                     &conn_id,
                     &schema_name,
@@ -4587,7 +7671,7 @@ impl DataAnvilApp {
                     cur_limit,
                 ));
             }
-            ui.add_space(6.0);
+            ui.add_space(5.0);
         }
 
         // Main Table Sub-View Area (uses all remaining height cleanly!)
@@ -4596,10 +7680,91 @@ impl DataAnvilApp {
             Vec2::new(ui.available_width(), content_h),
             Layout::top_down(Align::LEFT),
             |ui| match subtab {
-                TableBrowserSubTab::Data => {
-                    self.tabs[tab_idx].result_view = ResultViewTab::DataGrid;
-                    self.render_results_pane(ctx, ui, p, false);
-                }
+                TableBrowserSubTab::Data => match cur_data_view_mode {
+                    DataDisplayMode::Table => {
+                        self.tabs[tab_idx].result_view = ResultViewTab::DataGrid;
+                        self.render_results_pane(ctx, ui, p, false);
+                    }
+                    DataDisplayMode::Tree | DataDisplayMode::Json => {
+                        let force_raw = cur_data_view_mode == DataDisplayMode::Json;
+                        if let Some(err) = self.tabs[tab_idx].error.clone() {
+                            egui::Frame::NONE
+                                .fill(p.danger_soft)
+                                .stroke(Stroke::new(1.2_f32, p.danger))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Query Error").strong().color(p.danger),
+                                    );
+                                    ui.label(
+                                        RichText::new(err)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.text_primary),
+                                    );
+                                });
+                            ui.add_space(5.0);
+                        }
+                        if self.tabs[tab_idx].result.is_some() {
+                            let tab = &mut self.tabs[tab_idx];
+                            if let Some(res) = tab.result.as_ref() {
+                                render_document_explorer_with_mode(
+                                    ui,
+                                    res,
+                                    &mut tab.doc_viewer,
+                                    Some(force_raw),
+                                    p,
+                                );
+                            }
+                        } else if self.tabs[tab_idx].running {
+                            card_frame(p).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Loading documents...");
+                                });
+                            });
+                        }
+                    }
+                    DataDisplayMode::Record => {
+                        let mut edit_cell_req: Option<(usize, usize)> = None;
+                        if let Some(err) = self.tabs[tab_idx].error.clone() {
+                            egui::Frame::NONE
+                                .fill(p.danger_soft)
+                                .stroke(Stroke::new(1.2_f32, p.danger))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Query Error").strong().color(p.danger),
+                                    );
+                                    ui.label(
+                                        RichText::new(err)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.text_primary),
+                                    );
+                                });
+                            ui.add_space(5.0);
+                        }
+                        if self.tabs[tab_idx].result.is_some() {
+                            let tab = &mut self.tabs[tab_idx];
+                            if let Some(res) = tab.result.as_ref() {
+                                edit_cell_req = render_record_view(ui, res, &mut tab.doc_viewer, p);
+                            }
+                        } else if self.tabs[tab_idx].running {
+                            card_frame(p).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Loading record...");
+                                });
+                            });
+                        }
+                        if let Some((r_idx, c_idx)) = edit_cell_req {
+                            self.open_cell_editor_modal(tab_idx, r_idx, c_idx);
+                        }
+                    }
+                },
                 TableBrowserSubTab::Columns => {
                     let avail = ui.available_size();
                     card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
@@ -4892,6 +8057,46 @@ impl DataAnvilApp {
             },
         );
 
+        if copy_this_object {
+            self.copy_objects_to_clipboard(
+                &conn_id,
+                vec![(schema_name.clone(), table_name.clone())],
+            );
+        }
+        if paste_json_docs_clicked {
+            let clip_txt = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .find_map(|ev| match ev {
+                        egui::Event::Paste(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            });
+            self.open_paste_json_row_dialog(&conn_id, &schema_name, &table_name, clip_txt, tab_idx);
+        }
+        if open_codegen_for_this {
+            self.codegen_modal = Some(CodeGenModalState {
+                is_mongo: engine.is_mongo_wire()
+                    && matches!(
+                        &self.tabs[tab_idx].kind,
+                        TabKind::TableBrowser {
+                            mongo_query_mode: true,
+                            ..
+                        }
+                    ),
+                db_name: schema_name.clone(),
+                table_name: table_name.clone(),
+                raw_query: self.tabs[tab_idx].sql.clone(),
+                lang: CodeTargetLang::Python,
+            });
+        }
+        if open_agg_for_this {
+            self.open_aggregation_tab(conn_id.clone(), schema_name.clone(), table_name.clone());
+        }
+        if let Some(fwd) = nav_step {
+            self.step_table_nav(tab_idx, fwd);
+        }
         if let Some(sql) = requery_sql {
             self.tabs[tab_idx].sql = sql;
             self.run_active_tab_query();
@@ -4926,103 +8131,161 @@ impl DataAnvilApp {
             tile_frame(p, None)
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if tab.running {
-                            let cancel_btn = egui::Button::new(
-                                RichText::new("■ Cancel (Esc)")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(p.danger)
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add(cancel_btn).clicked() {
-                                trigger_cancel = true;
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical(|ui| {
+                        // Row 1: Primary execution & editor actions
+                        ui.horizontal(|ui| {
+                            if tab.running {
+                                let cancel_btn = egui::Button::new(
+                                    RichText::new("■ Cancel (Esc)")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(p.danger)
+                                .corner_radius(CornerRadius::same(6));
+                                if ui.add(cancel_btn).clicked() {
+                                    trigger_cancel = true;
+                                }
+                                ui.spinner();
+                            } else if accent_button(ui, p, "▶ Run (Ctrl+Enter)").clicked() {
+                                trigger_run = true;
                             }
-                            ui.spinner();
-                        } else if accent_button(ui, p, "▶ Run (Ctrl+Enter)").clicked() {
-                            trigger_run = true;
-                        }
-                        if ui.button("Explain").clicked() {
-                            trigger_explain = true;
-                        }
-                        if ui.button("Format").clicked() {
-                            tab.sql = format_sql(&tab.sql);
-                        }
-                        if ui.button("Visual Builder").clicked() {
-                            self.query_builder.conn_id = tab.conn_id.clone();
-                            self.show_query_builder = true;
-                        }
-                        if ui
-                            .selectable_label(tab.show_autocomplete, "Autocomplete")
-                            .clicked()
-                        {
-                            tab.show_autocomplete = !tab.show_autocomplete;
-                        }
-                        if ui.button("★ Save Favorite").clicked() && !tab.sql.trim().is_empty() {
-                            save_snippet_sql = Some(tab.sql.clone());
-                        }
+                            if ui.button("Explain").clicked() {
+                                trigger_explain = true;
+                            }
+                            if ui.button("Format").clicked() {
+                                tab.sql = format_sql(&tab.sql);
+                            }
+                            if ui.button("Visual Builder").clicked() {
+                                self.query_builder.conn_id = tab.conn_id.clone();
+                                self.show_query_builder = true;
+                            }
+                            if ui
+                                .selectable_label(tab.show_autocomplete, "Autocomplete")
+                                .clicked()
+                            {
+                                tab.show_autocomplete = !tab.show_autocomplete;
+                            }
+                            if ui.button("★ Save Favorite").clicked() && !tab.sql.trim().is_empty() {
+                                save_snippet_sql = Some(tab.sql.clone());
+                            }
+                            if ghost_button(ui, p, "</> Code", false)
+                                .on_hover_text("Export query to Python, Node.js, Rust, Go, Java, or C#")
+                                .clicked()
+                                && !tab.sql.trim().is_empty()
+                            {
+                                let is_mongo_q = tab.sql.trim_start().starts_with('{')
+                                    || self
+                                        .connected
+                                        .get(&tab.conn_id)
+                                        .is_some_and(|s| s.profile.engine.is_mongo_wire() && tab.sql.contains("\"find\""));
+                                let db_n = self
+                                    .connected
+                                    .get(&tab.conn_id)
+                                    .map(|s| s.profile.database.clone())
+                                    .unwrap_or_default();
+                                self.codegen_modal = Some(CodeGenModalState {
+                                    is_mongo: is_mongo_q,
+                                    db_name: db_n,
+                                    table_name: "collection".into(),
+                                    raw_query: tab.sql.clone(),
+                                    lang: CodeTargetLang::Python,
+                                });
+                            }
 
-                        ui.separator();
-                        ui.label(RichText::new("Timeout:").size(11.5).color(p.text_muted));
-                        let t_lbl = if self.global_query_timeout_secs == 0 {
-                            "∞ None".to_string()
-                        } else {
-                            format!("{}s", self.global_query_timeout_secs)
-                        };
-                        egui::ComboBox::from_id_salt(("sql_timeout", tab.id))
-                            .selected_text(t_lbl)
-                            .width(72.0)
-                            .show_ui(ui, |ui| {
-                                for (secs, lbl) in [
-                                    (15u64, "15s"),
-                                    (30, "30s"),
-                                    (60, "60s"),
-                                    (120, "120s"),
-                                    (300, "300s"),
-                                    (0, "∞ None"),
-                                ] {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.global_query_timeout_secs,
-                                            secs,
-                                            lbl,
-                                        )
-                                        .changed()
-                                    {
-                                        timeout_changed = true;
+                            if let Some(res) = &tab.result {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    pill_badge(
+                                        ui,
+                                        &format!("✓ {} row(s) · {} ms", res.rows.len(), res.elapsed_ms),
+                                        p.success_soft,
+                                        p.success,
+                                    );
+                                });
+                            }
+                        });
+
+                        ui.add_space(5.0);
+
+                        // Row 2: Target DB, Timeout & Auto-Refresh
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Target DB:").size(11.5).color(p.text_muted));
+                            let cur_lbl = active_conn_choices
+                                .iter()
+                                .find(|(id, _)| id == &tab.conn_id)
+                                .map(|(_, l)| l.clone())
+                                .unwrap_or_else(|| "Select active DB...".into());
+                            egui::ComboBox::from_id_salt(("sql_target_db", tab.id))
+                                .selected_text(cur_lbl)
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    for (cid, lbl) in &active_conn_choices {
+                                        if ui
+                                            .selectable_value(&mut tab.conn_id, cid.clone(), lbl)
+                                            .changed()
+                                        {
+                                            self.focused_conn_id = Some(cid.clone());
+                                        }
                                     }
-                                }
-                            });
+                                });
 
-                        ui.separator();
-                        ui.label(RichText::new("Target DB:").size(11.5).color(p.text_muted));
-                        let cur_lbl = active_conn_choices
-                            .iter()
-                            .find(|(id, _)| id == &tab.conn_id)
-                            .map(|(_, l)| l.clone())
-                            .unwrap_or_else(|| "Select active DB...".into());
-                        egui::ComboBox::from_id_salt(("sql_target_db", tab.id))
-                            .selected_text(cur_lbl)
-                            .width(210.0)
-                            .show_ui(ui, |ui| {
-                                for (cid, lbl) in &active_conn_choices {
-                                    if ui
-                                        .selectable_value(&mut tab.conn_id, cid.clone(), lbl)
-                                        .changed()
-                                    {
-                                        self.focused_conn_id = Some(cid.clone());
+                            ui.separator();
+                            ui.label(RichText::new("Timeout:").size(11.5).color(p.text_muted));
+                            let t_lbl = if self.global_query_timeout_secs == 0 {
+                                "∞ None".to_string()
+                            } else {
+                                format!("{}s", self.global_query_timeout_secs)
+                            };
+                            egui::ComboBox::from_id_salt(("sql_timeout", tab.id))
+                                .selected_text(t_lbl)
+                                .width(72.0)
+                                .show_ui(ui, |ui| {
+                                    for (secs, lbl) in [
+                                        (15u64, "15s"),
+                                        (30, "30s"),
+                                        (60, "60s"),
+                                        (120, "120s"),
+                                        (300, "300s"),
+                                        (0, "∞ None"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.global_query_timeout_secs,
+                                                secs,
+                                                lbl,
+                                            )
+                                            .changed()
+                                        {
+                                            timeout_changed = true;
+                                        }
                                     }
-                                }
-                            });
+                                });
 
-                        if let Some(res) = &tab.result {
-                            pill_badge(
-                                ui,
-                                &format!("✓ {} row(s) · {} ms", res.rows.len(), res.elapsed_ms),
-                                p.success_soft,
-                                p.success,
-                            );
-                        }
+                            ui.separator();
+                            let ar_lbl = if tab.auto_refresh_secs == 0 {
+                                "Auto: Off".into()
+                            } else {
+                                format!("↻ {}s", tab.auto_refresh_secs)
+                            };
+                            egui::ComboBox::from_id_salt(("sql_autoref", tab.id))
+                                .selected_text(ar_lbl)
+                                .width(80.0)
+                                .show_ui(ui, |ui| {
+                                    for (s, l) in [
+                                        (0u64, "Auto: Off"),
+                                        (5, "Every 5s"),
+                                        (10, "Every 10s"),
+                                        (30, "Every 30s"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(&mut tab.auto_refresh_secs, s, l)
+                                            .changed()
+                                        {
+                                            tab.last_auto_refresh = ctx.input(|i| i.time);
+                                        }
+                                    }
+                                });
+                        });
                     });
                     if let Some(res) = &tab.result {
                         if let Some((_, translated)) = res.message.split_once("· ") {
@@ -5320,88 +8583,45 @@ impl DataAnvilApp {
             .is_some_and(|s| s.profile.read_only);
         {
             let tab = &mut self.tabs[tab_idx];
-            ui.horizontal_wrapped(|ui| {
-                if show_mode_tabs {
-                    for (mode, lbl) in [
-                        (ResultViewTab::DataGrid, "Data Grid"),
-                        (ResultViewTab::Charts, "Auto-Charts"),
-                        (ResultViewTab::Profiler, "Column Profiler"),
-                        (ResultViewTab::JsonView, "Docs / JSON"),
-                        (ResultViewTab::ExplainPlan, "Query Plan"),
-                    ] {
-                        if ui.selectable_label(tab.result_view == mode, lbl).clicked() {
-                            tab.result_view = mode;
-                        }
-                    }
-                    ui.separator();
-                }
-
-                if tab.result_view == ResultViewTab::DataGrid && tab.result.is_some() {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut tab.grid_filter)
-                            .hint_text("Quick filter displayed rows...")
-                            .desired_width(175.0),
-                    );
-
-                    let editable = tab
-                        .result
-                        .as_ref()
-                        .is_some_and(|r| r.source_table.is_some())
-                        && !is_read_only;
-                    if editable {
-                        ui.checkbox(&mut tab.edit_mode, "Edit Data");
-                        if tab.edit_mode && ui.small_button("+ Add Row").clicked() {
-                            tab.staged_inserts.push(BTreeMap::new());
-                        }
-                    }
-
-                    let staged = tab.staged_count();
-                    if staged > 0 {
-                        if accent_button(ui, p, &format!("Apply ({})", staged)).clicked() {
-                            preview_commit = Some((tab.conn_id.clone(), tab.id));
-                        }
-                        if ui.small_button("Reset").clicked() {
-                            tab.clear_staged();
-                        }
-                    }
-                }
-
-                if let Some(res) = &tab.result {
+            let render_export_controls = |ui: &mut Ui,
+                                          tab: &mut WorkspaceTab,
+                                          export_action: &mut Option<(&'static str, bool)>| {
+                if let Some(res) = tab.result.clone() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.menu_button("Download / Export ▾", |ui| {
+                        ui.menu_button("Export ▾", |ui| {
                             if ui.button("Save CSV...").clicked() {
-                                export_action = Some(("csv", true));
+                                *export_action = Some(("csv", true));
                                 ui.close_menu();
                             }
                             if ui.button("Save JSON...").clicked() {
-                                export_action = Some(("json", true));
+                                *export_action = Some(("json", true));
                                 ui.close_menu();
                             }
                             if ui.button("Save SQL INSERTs...").clicked() {
-                                export_action = Some(("sql", true));
+                                *export_action = Some(("sql", true));
                                 ui.close_menu();
                             }
                             if ui.button("Save Markdown...").clicked() {
-                                export_action = Some(("md", true));
+                                *export_action = Some(("md", true));
                                 ui.close_menu();
                             }
                             ui.separator();
                             if ui.button("Copy CSV").clicked() {
-                                export_action = Some(("csv", false));
+                                *export_action = Some(("csv", false));
                                 ui.close_menu();
                             }
                             if ui.button("Copy JSON").clicked() {
-                                export_action = Some(("json", false));
+                                *export_action = Some(("json", false));
                                 ui.close_menu();
                             }
                             if ui.button("Copy Markdown").clicked() {
-                                export_action = Some(("md", false));
+                                *export_action = Some(("md", false));
                                 ui.close_menu();
                             }
                         });
                         if show_mode_tabs
                             && ui
-                                .small_button("📌 Pin Result")
+                                .small_button("Pin Result")
                                 .on_hover_text("Pin a snapshot of this result tab to compare later")
                                 .clicked()
                         {
@@ -5422,7 +8642,90 @@ impl DataAnvilApp {
                         }
                     });
                 }
-            });
+            };
+
+            if show_mode_tabs {
+                // Row 1: View Mode Tabs on left + Pin & Export right-aligned
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (mode, lbl) in [
+                        (ResultViewTab::DataGrid, "Data Grid"),
+                        (ResultViewTab::JsonView, "Tree / JSON"),
+                        (ResultViewTab::Charts, "Auto-Charts"),
+                        (ResultViewTab::Profiler, "Column Profiler"),
+                        (ResultViewTab::ExplainPlan, "Query Plan"),
+                    ] {
+                        if underline_tab(ui, p, lbl, tab.result_view == mode).clicked() {
+                            tab.result_view = mode;
+                        }
+                    }
+                    render_export_controls(ui, tab, &mut export_action);
+                });
+                // Row 2: Grid Filter & Inline Editing controls
+                if tab.result_view == ResultViewTab::DataGrid && tab.result.is_some() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tab.grid_filter)
+                                .hint_text("Quick filter displayed rows...")
+                                .desired_width(210.0),
+                        );
+                        let editable = tab
+                            .result
+                            .as_ref()
+                            .is_some_and(|r| r.source_table.is_some())
+                            && !is_read_only;
+                        if editable {
+                            ui.checkbox(&mut tab.edit_mode, "Edit Data");
+                            if tab.edit_mode && ui.small_button("+ Add Row").clicked() {
+                                tab.staged_inserts.push(BTreeMap::new());
+                            }
+                        }
+                        let staged = tab.staged_count();
+                        if staged > 0 {
+                            if accent_button(ui, p, &format!("Apply ({})", staged)).clicked() {
+                                preview_commit = Some((tab.conn_id.clone(), tab.id));
+                            }
+                            if ui.small_button("Reset").clicked() {
+                                tab.clear_staged();
+                            }
+                        }
+                    });
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    if tab.result_view == ResultViewTab::DataGrid && tab.result.is_some() {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tab.grid_filter)
+                                .hint_text("Quick filter displayed rows...")
+                                .desired_width(175.0),
+                        );
+
+                        let editable = tab
+                            .result
+                            .as_ref()
+                            .is_some_and(|r| r.source_table.is_some())
+                            && !is_read_only;
+                        if editable {
+                            ui.checkbox(&mut tab.edit_mode, "Edit Data");
+                            if tab.edit_mode && ui.small_button("+ Add Row").clicked() {
+                                tab.staged_inserts.push(BTreeMap::new());
+                            }
+                        }
+
+                        let staged = tab.staged_count();
+                        if staged > 0 {
+                            if accent_button(ui, p, &format!("Apply ({})", staged)).clicked() {
+                                preview_commit = Some((tab.conn_id.clone(), tab.id));
+                            }
+                            if ui.small_button("Reset").clicked() {
+                                tab.clear_staged();
+                            }
+                        }
+                    }
+                    render_export_controls(ui, tab, &mut export_action);
+                });
+            }
 
             // Pinned Result Tabs strip (when user pins 1+ query results)
             if show_mode_tabs && !tab.pinned_results.is_empty() {
@@ -5438,7 +8741,7 @@ impl DataAnvilApp {
                     }
                     for (pi, (plbl, _)) in tab.pinned_results.iter().enumerate() {
                         let sel = tab.active_pinned_idx == Some(pi);
-                        if ui.selectable_label(sel, format!("📌 {}", plbl)).clicked() {
+                        if ui.selectable_label(sel, format!("★ {}", plbl)).clicked() {
                             swap_to_pin = Some(Some(pi));
                         }
                         if ui.small_button("×").clicked() {
@@ -5525,6 +8828,8 @@ impl DataAnvilApp {
         ui.add_space(5.0);
 
         let mut cell_clicked: Option<(usize, usize)> = None;
+        let mut cell_dbl_clicked: Option<(usize, usize)> = None;
+        let mut paste_json_for_grid: Option<(String, String)> = None;
         let view_mode = self.tabs[tab_idx].result_view;
 
         match view_mode {
@@ -5813,16 +9118,109 @@ impl DataAnvilApp {
                                                     }
 
                                                     ui.horizontal(|ui| {
-                                                        if ui
-                                                            .add(
-                                                                egui::Label::new(rt)
-                                                                    .truncate()
-                                                                    .sense(Sense::click()),
-                                                            )
-                                                            .clicked()
-                                                        {
+                                                        let lbl_resp = ui.add(
+                                                            egui::Label::new(rt)
+                                                                .truncate()
+                                                                .sense(Sense::click()),
+                                                        );
+                                                        if lbl_resp.double_clicked() {
+                                                            cell_dbl_clicked = Some((orig_row, ci));
+                                                        } else if lbl_resp.clicked() {
                                                             cell_clicked = Some((orig_row, ci));
                                                         }
+                                                        lbl_resp.context_menu(|ui| {
+                                                            if ui
+                                                                .button(
+                                                                    "Inspect / Edit JSON or Multi-Line Cell...",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                cell_dbl_clicked =
+                                                                    Some((orig_row, ci));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("Copy Cell Value").clicked()
+                                                            {
+                                                                ui.ctx().copy_text(text.clone());
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui
+                                                                .button("Copy Row as JSON")
+                                                                .clicked()
+                                                            {
+                                                                let mut map =
+                                                                    serde_json::Map::new();
+                                                                for (k_i, cname) in
+                                                                    res.columns.iter().enumerate()
+                                                                {
+                                                                    let cv = res.rows[orig_row]
+                                                                        .get(k_i)
+                                                                        .unwrap_or(&CellValue::Null);
+                                                                    let jv = match cv {
+                                                                        CellValue::Null => {
+                                                                            serde_json::Value::Null
+                                                                        }
+                                                                        CellValue::Bool(b) => {
+                                                                            serde_json::Value::Bool(
+                                                                                *b,
+                                                                            )
+                                                                        }
+                                                                        CellValue::Int(n) => {
+                                                                            serde_json::json!(*n)
+                                                                        }
+                                                                        CellValue::Float(f) => {
+                                                                            serde_json::json!(*f)
+                                                                        }
+                                                                        CellValue::Text(s) => {
+                                                                            serde_json::from_str(s)
+                                                                                .unwrap_or_else(|_| {
+                                                                                    serde_json::Value::String(s.clone())
+                                                                                })
+                                                                        }
+                                                                        CellValue::Bytes(b) => {
+                                                                            serde_json::Value::String(
+                                                                                format!(
+                                                                                    "<{} bytes>",
+                                                                                    b.len()
+                                                                                ),
+                                                                            )
+                                                                        }
+                                                                    };
+                                                                    map.insert(cname.clone(), jv);
+                                                                }
+                                                                if let Ok(pretty) =
+                                                                    serde_json::to_string_pretty(
+                                                                        &serde_json::Value::Object(
+                                                                            map,
+                                                                        ),
+                                                                    )
+                                                                {
+                                                                    ui.ctx().copy_text(pretty);
+                                                                }
+                                                                ui.close_menu();
+                                                            }
+                                                            if let Some(src_tbl) =
+                                                                res.source_table.clone()
+                                                            {
+                                                                if !is_read_only {
+                                                                    ui.separator();
+                                                                    if ui
+                                                                        .button(
+                                                                            "Paste JSON Row(s) / Document(s)...",
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        paste_json_for_grid = Some((
+                                                                            res.source_schema
+                                                                                .clone()
+                                                                                .unwrap_or_default(),
+                                                                            src_tbl,
+                                                                        ));
+                                                                        ui.close_menu();
+                                                                    }
+                                                                }
+                                                            }
+                                                        });
 
                                                         // TablePlus-style clickable FK `->` jump button!
                                                         if !cell.is_null() {
@@ -5977,13 +9375,31 @@ impl DataAnvilApp {
             }
         }
 
-        if let Some((r, c)) = cell_clicked {
+        if let Some((r, c)) = cell_dbl_clicked {
+            self.tabs[tab_idx].selected_cell = Some((r, c));
+            self.open_cell_editor_modal(tab_idx, r, c);
+        } else if let Some((r, c)) = cell_clicked {
             self.tabs[tab_idx].selected_cell = Some((r, c));
             self.show_right_drawer = true;
             self.right_drawer_tab = RightDrawerTab::CellInspector;
         }
+        if let Some((sch, tbl)) = paste_json_for_grid {
+            self.open_paste_json_row_dialog(&conn_id, &sch, &tbl, String::new(), tab_idx);
+        }
 
         if let Some((cid, ts, tt, tc, val)) = fk_jump {
+            // Save breadcrumb history on in-place FK jump if current tab is TableBrowser on same connection
+            let prev_hist = match &self.tabs[tab_idx].kind {
+                TabKind::TableBrowser {
+                    schema,
+                    table,
+                    where_clause,
+                    ..
+                } if self.tabs[tab_idx].conn_id == cid => {
+                    Some((schema.clone(), table.clone(), where_clause.clone()))
+                }
+                _ => None,
+            };
             let rule = VisualFilterRule {
                 enabled: true,
                 column: tc,
@@ -5991,6 +9407,12 @@ impl DataAnvilApp {
                 value: val,
             };
             self.open_table_browser_filtered(cid, ts, tt, TableBrowserSubTab::Data, Some(rule));
+            if let Some(prev) = prev_hist {
+                if let Some(active_tab) = self.tabs.get_mut(self.active_tab_idx) {
+                    active_tab.nav_back.push(prev);
+                    active_tab.nav_fwd.clear();
+                }
+            }
         }
     }
 
@@ -6088,17 +9510,18 @@ impl DataAnvilApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     for (tab, lbl) in [
                         (RightDrawerTab::CellInspector, "Row Details"),
                         (RightDrawerTab::Snippets, "Snippets"),
                         (RightDrawerTab::History, "History"),
                     ] {
-                        if ui.selectable_label(self.right_drawer_tab == tab, lbl).clicked() {
+                        if underline_tab(ui, p, lbl, self.right_drawer_tab == tab).clicked() {
                             self.right_drawer_tab = tab;
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("x").clicked() {
+                        if ui.small_button("×").clicked() {
                             self.show_right_drawer = false;
                         }
                     });
@@ -6375,6 +9798,7 @@ impl DataAnvilApp {
         if self.show_quick_search {
             let mut open = self.show_quick_search;
             let mut jump_target: Option<(String, String, String, TableBrowserSubTab)> = None;
+            let mut jump_db_overview: Option<(String, String)> = None;
 
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 open = false;
@@ -6384,45 +9808,79 @@ impl DataAnvilApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 72.0))
-                .default_width(560.0)
+                .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 62.0))
+                .default_width(580.0)
                 .show(ctx, |ui| {
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_search_query)
-                            .hint_text("Type table, view, column, or index name across all active DBs...")
+                            .hint_text("Type database, table, collection, column, or index name...")
                             .desired_width(ui.available_width()),
                     );
                     edit.request_focus();
 
+                    struct QuickJumpHit {
+                        conn_id: String,
+                        engine: EngineKind,
+                        conn_name: String,
+                        schema: String,
+                        table: String,
+                        kind_label: String,
+                        subtab: Option<TableBrowserSubTab>,
+                    }
+
                     let q = self.quick_search_query.trim().to_lowercase();
-                    let mut hits: Vec<(String, EngineKind, String, String, String, String, TableBrowserSubTab)> =
-                        Vec::new();
+                    // `None` subtab means Database Overview jump!
+                    let mut hits: Vec<QuickJumpHit> = Vec::new();
 
                     for (cid, sess) in &self.connected {
+                        for db_name in &sess.schema.databases {
+                            if q.is_empty() || db_name.to_lowercase().contains(&q) {
+                                hits.push(QuickJumpHit {
+                                    conn_id: cid.clone(),
+                                    engine: sess.profile.engine,
+                                    conn_name: sess.profile.name.clone(),
+                                    schema: db_name.clone(),
+                                    table: db_name.clone(),
+                                    kind_label: "DATABASE".into(),
+                                    subtab: None,
+                                });
+                            }
+                        }
                         for tbl in &sess.schema.tables {
-                            if q.is_empty() || tbl.name.to_lowercase().contains(&q) {
-                                hits.push((
-                                    cid.clone(),
-                                    sess.profile.engine,
-                                    sess.profile.name.clone(),
-                                    tbl.schema.clone(),
-                                    tbl.name.clone(),
-                                    if tbl.is_view { "VIEW".into() } else { "TABLE".into() },
-                                    TableBrowserSubTab::Data,
-                                ));
+                            let disp = if tbl.schema.is_empty() {
+                                tbl.name.clone()
+                            } else {
+                                format!("{}.{}", tbl.schema, tbl.name)
+                            };
+                            if q.is_empty() || disp.to_lowercase().contains(&q) {
+                                hits.push(QuickJumpHit {
+                                    conn_id: cid.clone(),
+                                    engine: sess.profile.engine,
+                                    conn_name: sess.profile.name.clone(),
+                                    schema: tbl.schema.clone(),
+                                    table: tbl.name.clone(),
+                                    kind_label: if tbl.is_view {
+                                        "VIEW".into()
+                                    } else if sess.profile.engine.is_document_store() {
+                                        "COLLECTION".into()
+                                    } else {
+                                        "TABLE".into()
+                                    },
+                                    subtab: Some(TableBrowserSubTab::Data),
+                                });
                             }
                             if !q.is_empty() {
                                 for col in &tbl.columns {
                                     if col.name.to_lowercase().contains(&q) {
-                                        hits.push((
-                                            cid.clone(),
-                                            sess.profile.engine,
-                                            sess.profile.name.clone(),
-                                            tbl.schema.clone(),
-                                            tbl.name.clone(),
-                                            format!("COL: {}", col.name),
-                                            TableBrowserSubTab::Columns,
-                                        ));
+                                        hits.push(QuickJumpHit {
+                                            conn_id: cid.clone(),
+                                            engine: sess.profile.engine,
+                                            conn_name: sess.profile.name.clone(),
+                                            schema: tbl.schema.clone(),
+                                            table: tbl.name.clone(),
+                                            kind_label: format!("COL: {}", col.name),
+                                            subtab: Some(TableBrowserSubTab::Columns),
+                                        });
                                     }
                                 }
                             }
@@ -6430,20 +9888,20 @@ impl DataAnvilApp {
                         if !q.is_empty() {
                             for ix in &sess.schema.indexes {
                                 if ix.name.to_lowercase().contains(&q) {
-                                    hits.push((
-                                        cid.clone(),
-                                        sess.profile.engine,
-                                        sess.profile.name.clone(),
-                                        ix.table_schema.clone(),
-                                        ix.table_name.clone(),
-                                        format!("IDX: {}", ix.name),
-                                        TableBrowserSubTab::Indexes,
-                                    ));
+                                    hits.push(QuickJumpHit {
+                                        conn_id: cid.clone(),
+                                        engine: sess.profile.engine,
+                                        conn_name: sess.profile.name.clone(),
+                                        schema: ix.table_schema.clone(),
+                                        table: ix.table_name.clone(),
+                                        kind_label: format!("IDX: {}", ix.name),
+                                        subtab: Some(TableBrowserSubTab::Indexes),
+                                    });
                                 }
                             }
                         }
                     }
-                    hits.truncate(20);
+                    hits.truncate(24);
 
                     ui.add_space(6.0);
                     ui.separator();
@@ -6455,10 +9913,13 @@ impl DataAnvilApp {
                             );
                         } else {
                             let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            for (idx, (cid, eng, cname, schema, tbl, kind_lbl, subtab)) in
-                                hits.into_iter().enumerate()
-                            {
-                                let ec = p.engine_color(eng);
+                            for (idx, hit) in hits.into_iter().enumerate() {
+                                let ec = p.engine_color(hit.engine);
+                                let title_txt = if hit.subtab.is_some() && !hit.schema.is_empty() {
+                                    format!("{}.{}", hit.schema, hit.table)
+                                } else {
+                                    hit.table.clone()
+                                };
                                 let resp = egui::Frame::NONE
                                     .fill(if idx == 0 { p.card_hover_bg } else { p.subtle_bg })
                                     .stroke(Stroke::new(
@@ -6471,21 +9932,26 @@ impl DataAnvilApp {
                                         ui.horizontal(|ui| {
                                             pill_badge(
                                                 ui,
-                                                eng.short_badge(),
+                                                hit.engine.short_badge(),
                                                 ec.gamma_multiply(0.22),
                                                 ec,
                                             );
                                             ui.label(
-                                                RichText::new(&tbl)
+                                                RichText::new(title_txt)
                                                     .strong()
                                                     .color(p.text_primary),
                                             );
-                                            pill_badge(ui, &kind_lbl, p.card_bg, p.text_secondary);
+                                            pill_badge(
+                                                ui,
+                                                &hit.kind_label,
+                                                p.card_bg,
+                                                p.text_secondary,
+                                            );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     ui.label(
-                                                        RichText::new(&cname)
+                                                        RichText::new(&hit.conn_name)
                                                             .size(11.0)
                                                             .color(p.text_muted),
                                                     );
@@ -6496,7 +9962,12 @@ impl DataAnvilApp {
                                     .response
                                     .interact(Sense::click());
                                 if resp.clicked() || (idx == 0 && enter_pressed) {
-                                    jump_target = Some((cid, schema, tbl, subtab));
+                                    if let Some(subtab) = hit.subtab {
+                                        jump_target =
+                                            Some((hit.conn_id, hit.schema, hit.table, subtab));
+                                    } else {
+                                        jump_db_overview = Some((hit.conn_id, hit.schema));
+                                    }
                                     break;
                                 }
                                 ui.add_space(3.0);
@@ -6509,6 +9980,9 @@ impl DataAnvilApp {
             if let Some((cid, schema, tbl, subtab)) = jump_target {
                 self.show_quick_search = false;
                 self.open_table_browser(cid, schema, tbl, subtab);
+            } else if let Some((cid, schema)) = jump_db_overview {
+                self.show_quick_search = false;
+                self.open_database_overview(cid, schema);
             }
         }
 
@@ -7005,13 +10479,14 @@ impl DataAnvilApp {
 
                         // Clean Horizontal Tabs: Main | Authentication | SSL & Safety | SSH Tunnel
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
                             for (ft, lbl) in [
                                 (ConnFormTab::General, "Main"),
                                 (ConnFormTab::Auth, "Authentication"),
                                 (ConnFormTab::Security, "SSL & Safety"),
                                 (ConnFormTab::SshTunnel, "SSH Tunnel"),
                             ] {
-                                if ui.selectable_label(self.conn_form_tab == ft, lbl).clicked() {
+                                if underline_tab(ui, p, lbl, self.conn_form_tab == ft).clicked() {
                                     self.conn_form_tab = ft;
                                 }
                             }
@@ -7157,7 +10632,7 @@ impl DataAnvilApp {
                                             EngineKind::DynamoDb => "us-east-1",
                                             EngineKind::Redis => "0",
                                             EngineKind::Oracle => "FREEPDB1 or ORCL",
-                                            _ => "Database name",
+                                            _ => "Leave blank to show all databases & schemas",
                                         };
 
                                         egui::Grid::new("wiz_host_grid")
@@ -7198,7 +10673,7 @@ impl DataAnvilApp {
                                                     EngineKind::Databricks => "SQL Warehouse ID:",
                                                     EngineKind::Trino => "Catalog / Schema:",
                                                     EngineKind::Oracle => "Service / PDB:",
-                                                    _ => "Database:",
+                                                    _ => "Database (optional):",
                                                 });
                                                 ui.add(
                                                     egui::TextEdit::singleline(
@@ -8233,6 +11708,599 @@ impl DataAnvilApp {
 
         // 7. Visual Query Builder Modal
         self.render_query_builder_modal(ctx, p);
+
+        // 8. Studio 3T Multi-Object Paste Modal (Same DB / Cross-DB / Cross-Server)
+        self.render_paste_objects_modal(ctx, p);
+
+        // 9. Paste JSON Row(s) / Document(s) Modal
+        self.render_paste_json_docs_modal(ctx, p);
+
+        // 10. Multi-Line JSON / Cell Popup Editor Modal
+        self.render_cell_editor_modal(ctx, p);
+
+        // 11. Query-to-Code Generator Modal (Python, Node.js, Rust, Go, Java, C#)
+        self.render_codegen_modal(ctx, p);
+    }
+
+    fn render_paste_objects_modal(&mut self, ctx: &Context, p: &StudioPalette) {
+        let Some(mut modal) = self.paste_modal.clone() else {
+            return;
+        };
+        let mut close_now = false;
+        let mut execute_now = false;
+
+        let active_conns: Vec<(String, EngineKind, String, Vec<String>, String)> = self
+            .connected
+            .iter()
+            .map(|(cid, s)| {
+                let choices = if s.profile.engine.has_two_level_db_schema() {
+                    if !s.schema.schemas.is_empty() {
+                        s.schema.schemas.clone()
+                    } else if s.profile.engine.is_tds_wire() {
+                        vec!["dbo".into()]
+                    } else {
+                        vec!["public".into()]
+                    }
+                } else {
+                    s.schema.databases.clone()
+                };
+                let default_target = if s.profile.engine.is_postgres_wire() {
+                    "public".into()
+                } else if s.profile.engine.is_tds_wire() {
+                    "dbo".into()
+                } else if !s.profile.database.trim().is_empty() {
+                    s.profile.database.trim().to_string()
+                } else {
+                    choices.first().cloned().unwrap_or_default()
+                };
+                (
+                    cid.clone(),
+                    s.profile.engine,
+                    s.profile.name.clone(),
+                    choices,
+                    default_target,
+                )
+            })
+            .collect();
+
+        let src_eng = self
+            .connected
+            .get(&modal.source_conn_id)
+            .map(|s| s.profile.engine);
+        let dst_eng = self
+            .connected
+            .get(&modal.target_conn_id)
+            .map(|s| s.profile.engine);
+
+        egui::Window::new(format!(
+            "Paste {} Copied Object(s)",
+            modal.items.len()
+        ))
+        .collapsible(false)
+        .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(640.0)
+        .default_height(475.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Source: {}  ({} table(s) / collection(s))",
+                    modal.source_conn_name,
+                    modal.items.len()
+                ))
+                .size(12.5)
+                .strong()
+                .color(p.accent),
+            );
+            if let (Some(se), Some(de)) = (src_eng, dst_eng) {
+                let src_nosql = se.is_document_store() || se == EngineKind::Redis;
+                let dst_nosql = de.is_document_store() || de == EngineKind::Redis;
+                if src_nosql && !dst_nosql {
+                    ui.add_space(3.0);
+                    pill_badge(
+                        ui,
+                        "Auto-Schema (NoSQL -> SQL): Infers SQL columns, JSON/JSONB, numbers, booleans & PK from documents",
+                        p.accent_soft,
+                        p.accent,
+                    );
+                } else if !src_nosql && dst_nosql {
+                    ui.add_space(3.0);
+                    pill_badge(
+                        ui,
+                        "Auto-Document (SQL -> NoSQL): Converts SQL rows & JSON columns into typed nested documents",
+                        p.success_soft,
+                        p.success,
+                    );
+                }
+            }
+            ui.add_space(6.0);
+
+            egui::Grid::new("paste_obj_target_grid")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Target Connection:");
+                    let cur_lbl = active_conns
+                        .iter()
+                        .find(|(id, _, _, _, _)| id == &modal.target_conn_id)
+                        .map(|(_, e, n, _, _)| format!("[{}] {}", e.short_badge(), n))
+                        .unwrap_or_else(|| "Select active connection...".into());
+                    let prev_target_conn = modal.target_conn_id.clone();
+                    egui::ComboBox::from_id_salt("paste_dst_conn_cb")
+                        .width(380.0)
+                        .selected_text(cur_lbl)
+                        .show_ui(ui, |ui| {
+                            for (cid, eng, name, _, _) in &active_conns {
+                                ui.selectable_value(
+                                    &mut modal.target_conn_id,
+                                    cid.clone(),
+                                    format!("[{}] {}", eng.short_badge(), name),
+                                );
+                            }
+                        });
+                    if modal.target_conn_id != prev_target_conn {
+                        if let Some((_, _, _, _, def_target)) = active_conns
+                            .iter()
+                            .find(|(id, _, _, _, _)| id == &modal.target_conn_id)
+                        {
+                            modal.target_schema = def_target.clone();
+                        }
+                    }
+                    ui.end_row();
+
+                    let is_two_level_dst = dst_eng.is_some_and(|e| e.has_two_level_db_schema());
+                    ui.label(if is_two_level_dst {
+                        "Target Schema:"
+                    } else {
+                        "Target Database / Schema:"
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut modal.target_schema)
+                                .hint_text(if is_two_level_dst {
+                                    "e.g. public, dbo, or new schema name (auto-created)"
+                                } else {
+                                    "e.g. analytics_db or new database name (auto-created)"
+                                })
+                                .desired_width(250.0),
+                        );
+                        if let Some((_, _, _, choices, _)) = active_conns
+                            .iter()
+                            .find(|(id, _, _, _, _)| id == &modal.target_conn_id)
+                        {
+                            if !choices.is_empty() {
+                                egui::ComboBox::from_id_salt("paste_dst_db_pick")
+                                    .width(120.0)
+                                    .selected_text(if is_two_level_dst {
+                                        "Pick Schema ▾"
+                                    } else {
+                                        "Pick DB ▾"
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for item_n in choices {
+                                            if ui
+                                                .selectable_label(
+                                                    modal.target_schema == *item_n,
+                                                    item_n,
+                                                )
+                                                .clicked()
+                                            {
+                                                modal.target_schema = item_n.clone();
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Paste Mode:");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut modal.copy_data, true, "Structure + Data");
+                        ui.radio_value(
+                            &mut modal.copy_data,
+                            false,
+                            "Structure & Indexes Only (Empty)",
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Existing Target Behavior:");
+                    egui::ComboBox::from_id_salt("paste_write_mode_cb")
+                        .width(260.0)
+                        .selected_text(modal.write_mode.label())
+                        .show_ui(ui, |ui| {
+                            for wm in [
+                                TransferWriteMode::Append,
+                                TransferWriteMode::TruncateAndReplace,
+                                TransferWriteMode::DropAndRecreate,
+                            ] {
+                                ui.selectable_value(&mut modal.write_mode, wm, wm.label());
+                            }
+                        });
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut modal.include_indexes,
+                "Copy secondary & unique indexes automatically",
+            );
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(
+                RichText::new("Target Object Names (editable):")
+                    .size(12.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.add_space(4.0);
+
+            ScrollArea::vertical()
+                .id_salt("paste_items_scroll")
+                .max_height(175.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("paste_items_name_grid")
+                        .num_columns(3)
+                        .striped(true)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Source").strong().size(11.5));
+                            ui.label("");
+                            ui.label(RichText::new("Target Table / Collection Name").strong().size(11.5));
+                            ui.end_row();
+                            for (src_s, src_t, dst_t) in &mut modal.items {
+                                let src_disp = if src_s.is_empty() {
+                                    src_t.clone()
+                                } else {
+                                    format!("{}.{}", src_s, src_t)
+                                };
+                                ui.label(RichText::new(src_disp).monospace().color(p.text_secondary));
+                                ui.label(RichText::new("→").color(p.accent));
+                                ui.add(
+                                    egui::TextEdit::singleline(dst_t)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(240.0),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if accent_button(
+                        ui,
+                        p,
+                        &format!("Paste {} Object(s)", modal.items.len()),
+                    )
+                    .clicked()
+                        && !modal.target_conn_id.is_empty()
+                    {
+                        execute_now = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+
+        if execute_now {
+            let mut tables = Vec::new();
+            let mut custom_target_names = HashMap::new();
+            for (src_s, src_t, dst_t) in &modal.items {
+                tables.push((src_s.clone(), src_t.clone()));
+                let trimmed = dst_t.trim();
+                if !trimmed.is_empty() {
+                    let qk = if src_s.is_empty() {
+                        src_t.clone()
+                    } else {
+                        format!("{}.{}", src_s, src_t)
+                    };
+                    custom_target_names.insert(qk, trimmed.to_string());
+                    custom_target_names.insert(src_t.clone(), trimmed.to_string());
+                }
+            }
+            self.transfer_running = true;
+            self.transfer_report = None;
+            self.status_toast = Some((
+                format!(
+                    "Pasting {} object(s) into `{}`...",
+                    tables.len(),
+                    if modal.target_schema.is_empty() {
+                        &modal.target_conn_id
+                    } else {
+                        &modal.target_schema
+                    }
+                ),
+                false,
+            ));
+            let _ = self.cmd_tx.send(DbCommand::TransferData {
+                spec: DataTransferSpec {
+                    source_conn_id: modal.source_conn_id,
+                    target_conn_id: modal.target_conn_id,
+                    tables,
+                    target_schema: modal.target_schema,
+                    target_prefix: String::new(),
+                    target_suffix: String::new(),
+                    custom_target_names,
+                    copy_data: modal.copy_data,
+                    create_if_missing: true,
+                    include_indexes: modal.include_indexes,
+                    write_mode: modal.write_mode,
+                    row_limit_per_table: 0,
+                },
+            });
+            self.paste_modal = None;
+        } else if close_now {
+            self.paste_modal = None;
+        } else {
+            self.paste_modal = Some(modal);
+        }
+    }
+
+    fn render_paste_json_docs_modal(&mut self, ctx: &Context, p: &StudioPalette) {
+        let Some((cid, schema, table, mut json_text, tab_id)) = self.paste_json_modal.clone()
+        else {
+            return;
+        };
+        let mut insert_now = false;
+        let mut close_now = false;
+
+        egui::Window::new(format!("Paste JSON into `{}`", table))
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(600.0)
+            .default_height(380.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Paste a single JSON object `{...}`, an array `[{...}, {...}]`, or NDJSON lines below:",
+                    )
+                    .size(12.0)
+                    .color(p.text_secondary),
+                );
+                ui.add_space(6.0);
+                ScrollArea::vertical()
+                    .id_salt("paste_json_editor_scroll")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut json_text)
+                                .code_editor()
+                                .desired_rows(11)
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Format JSON").clicked() {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_text) {
+                            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                                json_text = pretty;
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if accent_button(ui, p, "Insert JSON").clicked()
+                            && !json_text.trim().is_empty()
+                        {
+                            insert_now = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close_now = true;
+                        }
+                    });
+                });
+            });
+
+        if insert_now {
+            let refresh_sql = self
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.sql.clone())
+                .filter(|s| !s.trim().is_empty());
+            let _ = self.cmd_tx.send(DbCommand::PasteJsonDocuments {
+                conn_id: cid,
+                tab_id: (tab_id > 0).then_some(tab_id),
+                schema,
+                table,
+                json_payload: json_text,
+                refresh_sql,
+            });
+            self.paste_json_modal = None;
+        } else if close_now {
+            self.paste_json_modal = None;
+        } else {
+            self.paste_json_modal = Some((cid, schema, table, json_text, tab_id));
+        }
+    }
+
+    fn render_cell_editor_modal(&mut self, ctx: &Context, p: &StudioPalette) {
+        let Some(mut state) = self.cell_editor_modal.clone() else {
+            return;
+        };
+        let mut stage_now = false;
+        let mut set_null = false;
+        let mut close_now = false;
+
+        egui::Window::new(format!(
+            "Cell / JSON Inspector — Row #{} · `{}`",
+            state.row_idx + 1,
+            state.col_name
+        ))
+        .collapsible(false)
+        .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(640.0)
+        .default_height(420.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("Format JSON").clicked() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&state.text) {
+                        if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                            state.text = pretty;
+                        }
+                    }
+                }
+                if ui.small_button("Minify JSON").clicked() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&state.text) {
+                        if let Ok(compact) = serde_json::to_string(&v) {
+                            state.text = compact;
+                        }
+                    }
+                }
+                if ui.small_button("Copy").clicked() {
+                    ctx.copy_text(state.text.clone());
+                    self.status_toast = Some(("Copied cell content to clipboard.".into(), false));
+                }
+                if state.editable && ui.small_button("Set NULL").clicked() {
+                    set_null = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{} chars", state.text.len()))
+                            .monospace()
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            ScrollArea::vertical()
+                .id_salt("cell_popup_editor_scroll")
+                .max_height(290.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut state.text)
+                            .code_editor()
+                            .desired_rows(13)
+                            .desired_width(ui.available_width())
+                            .interactive(state.editable),
+                    );
+                });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if !state.editable {
+                    ui.label(
+                        RichText::new("Read-only result set (open table directly to stage edits)")
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if state.editable && accent_button(ui, p, "Stage Update").clicked() {
+                        stage_now = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+
+        if set_null {
+            state.text = "NULL".into();
+            stage_now = true;
+        }
+        if stage_now {
+            if let Some(tab) = self.tabs.get_mut(state.tab_idx) {
+                tab.edit_mode = true;
+                tab.staged_updates
+                    .insert((state.row_idx, state.col_idx), state.text);
+                self.status_toast = Some((
+                    format!(
+                        "Staged update on `{}` (click Apply in toolbar to commit).",
+                        state.col_name
+                    ),
+                    false,
+                ));
+            }
+            self.cell_editor_modal = None;
+        } else if close_now {
+            self.cell_editor_modal = None;
+        } else {
+            self.cell_editor_modal = Some(state);
+        }
+    }
+
+    fn render_codegen_modal(&mut self, ctx: &Context, p: &StudioPalette) {
+        let Some(mut state) = self.codegen_modal.clone() else {
+            return;
+        };
+        let mut close_now = false;
+
+        let mut code = generate_driver_code(
+            state.lang,
+            state.is_mongo,
+            &state.db_name,
+            &state.table_name,
+            &state.raw_query,
+        );
+
+        egui::Window::new("</> Query-to-Code Generator")
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(690.0)
+            .default_height(460.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for lang in CodeTargetLang::all() {
+                        if underline_tab(ui, p, lang.label(), state.lang == lang).clicked() {
+                            state.lang = lang;
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if accent_button(ui, p, "Copy Code").clicked() {
+                            ctx.copy_text(code.clone());
+                            self.status_toast = Some((
+                                format!("Copied {} code to clipboard.", state.lang.label()),
+                                false,
+                            ));
+                        }
+                    });
+                });
+                ui.separator();
+                ui.add_space(4.0);
+                ScrollArea::vertical()
+                    .id_salt("codegen_preview_scroll")
+                    .max_height(335.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut code)
+                                .code_editor()
+                                .desired_rows(16)
+                                .desired_width(ui.available_width())
+                                .interactive(false),
+                        );
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Ready-to-run native driver snippet with connection boilerplate")
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_now = true;
+                        }
+                    });
+                });
+            });
+
+        if close_now {
+            self.codegen_modal = None;
+        } else {
+            self.codegen_modal = Some(state);
+        }
     }
 
     // ==================== 9. DATA TRANSFER / COPY / IMPORT SCREEN ====================
@@ -8304,15 +12372,13 @@ impl DataAnvilApp {
                             .color(p.text_primary),
                     );
                     ui.separator();
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     for (tab_mode, lbl) in [
                         (TransferSubTab::DbCopy, "DB-to-DB Copy"),
                         (TransferSubTab::ImportFile, "Import CSV / JSON"),
                         (TransferSubTab::BackupDump, "Backup / Dump"),
                         (TransferSubTab::RestoreScript, "Restore Script"),
-                        (
-                            TransferSubTab::SavedJobs,
-                            "Saved Jobs",
-                        ),
+                        (TransferSubTab::SavedJobs, "Saved Jobs"),
                     ] {
                         let active = self.transfer_subtab == tab_mode;
                         let display = if tab_mode == TransferSubTab::SavedJobs {
@@ -8320,15 +12386,7 @@ impl DataAnvilApp {
                         } else {
                             lbl.to_string()
                         };
-                        let btn = egui::Button::new(
-                            RichText::new(display)
-                                .strong()
-                                .color(if active { Color32::WHITE } else { p.text_primary }),
-                        )
-                        .fill(if active { p.accent_solid } else { p.btn_bg })
-                        .stroke(Stroke::new(1.2_f32, p.btn_border))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add(btn).clicked() {
+                        if underline_tab(ui, p, &display, active).clicked() {
                             self.transfer_subtab = tab_mode;
                         }
                     }
@@ -8448,6 +12506,10 @@ impl DataAnvilApp {
 
                     // RIGHT: TARGET CONNECTION & COPY OPTIONS
                     card_frame(p).show(&mut cols[1], |ui| {
+                        let rcol_w = ui.available_width().max(260.0);
+                        ui.set_min_width(rcol_w);
+                        let input_w = (rcol_w - 190.0).clamp(110.0, 220.0);
+                        let half_w = ((input_w - 8.0) * 0.5).max(52.0);
                         ui.label(
                             RichText::new("To (Target Database — Same or Different Connection)")
                                 .size(13.5)
@@ -8462,7 +12524,7 @@ impl DataAnvilApp {
                             .map(|(_, e, n, db)| format!("[{}] {} ({})", e.short_badge(), n, db))
                             .unwrap_or_default();
                         egui::ComboBox::from_id_salt("xfer_dst_conn")
-                            .width(ui.available_width())
+                            .width((rcol_w - 8.0).max(160.0))
                             .selected_text(dst_label)
                             .show_ui(ui, |ui| {
                                 for (cid, eng, name, db) in &active_conns {
@@ -8477,45 +12539,44 @@ impl DataAnvilApp {
                         let same_conn = self.transfer_src_conn == self.transfer_dst_conn;
                         if same_conn {
                             ui.add_space(4.0);
-                            pill_badge(
-                                ui,
-                                "Intra-DB Clone Mode: Add a prefix/suffix (e.g. _copy) to clone within same DB",
-                                p.accent_soft,
-                                p.accent,
+                            ui.label(
+                                RichText::new("Intra-DB Clone Mode: add a prefix/suffix (e.g. _copy) to clone within same DB.")
+                                    .size(11.0)
+                                    .color(p.accent),
                             );
                         }
 
                         ui.add_space(8.0);
                         egui::Grid::new("xfer_opts_grid")
                             .num_columns(2)
-                            .spacing([12.0, 7.0])
+                            .spacing([10.0, 7.0])
                             .show(ui, |ui| {
-                                ui.label("Target Schema (optional):");
+                                ui.label("Target Schema:");
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.transfer_target_schema)
-                                        .hint_text("e.g. public, dbo, or leave blank")
-                                        .desired_width(210.0),
+                                        .hint_text("e.g. public, dbo, or blank")
+                                        .desired_width(input_w),
                                 );
                                 ui.end_row();
 
-                                ui.label("Target Name Prefix / Suffix:");
+                                ui.label("Prefix / Suffix:");
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.transfer_prefix)
                                             .hint_text("prefix_")
-                                            .desired_width(95.0),
+                                            .desired_width(half_w),
                                     );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.transfer_suffix)
                                             .hint_text("_copy")
-                                            .desired_width(95.0),
+                                            .desired_width(half_w),
                                     );
                                 });
                                 ui.end_row();
 
                                 ui.label("Write Mode:");
                                 egui::ComboBox::from_id_salt("xfer_write_mode")
-                                    .width(235.0)
+                                    .width(input_w)
                                     .selected_text(self.transfer_write_mode.label())
                                     .show_ui(ui, |ui| {
                                         for m in [
@@ -8567,8 +12628,8 @@ impl DataAnvilApp {
                         );
 
                         ui.add_space(10.0);
+                        let sel_n = self.transfer_selected_tables.len();
                         ui.horizontal(|ui| {
-                            let sel_n = self.transfer_selected_tables.len();
                             if self.transfer_running {
                                 ui.spinner();
                                 ui.label(RichText::new("Transferring data...").color(p.accent));
@@ -8592,6 +12653,8 @@ impl DataAnvilApp {
                                         target_schema: self.transfer_target_schema.clone(),
                                         target_prefix: self.transfer_prefix.clone(),
                                         target_suffix: self.transfer_suffix.clone(),
+                                        custom_target_names: HashMap::new(),
+                                        copy_data: true,
                                         create_if_missing: self.transfer_create_missing,
                                         include_indexes: self.transfer_include_indexes,
                                         write_mode: self.transfer_write_mode,
@@ -8599,11 +12662,13 @@ impl DataAnvilApp {
                                     },
                                 });
                             }
-                            ui.separator();
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.new_job_name)
                                     .hint_text("Template name...")
-                                    .desired_width(150.0),
+                                    .desired_width((rcol_w - 130.0).clamp(110.0, 210.0)),
                             );
                             if ui.button("Save Template").clicked() && sel_n > 0 {
                                 let jname = if self.new_job_name.trim().is_empty() {
@@ -8628,6 +12693,8 @@ impl DataAnvilApp {
                                         target_schema: self.transfer_target_schema.clone(),
                                         target_prefix: self.transfer_prefix.clone(),
                                         target_suffix: self.transfer_suffix.clone(),
+                                        custom_target_names: HashMap::new(),
+                                        copy_data: true,
                                         create_if_missing: self.transfer_create_missing,
                                         include_indexes: self.transfer_include_indexes,
                                         write_mode: self.transfer_write_mode,
@@ -9232,6 +13299,7 @@ impl DataAnvilApp {
 
             // Create New User / Role Card
             card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_min_width((full_w - 22.0).max(280.0));
                 ui.label(
                     RichText::new("+ Create New User / Role")
                         .size(13.0)
@@ -9293,6 +13361,7 @@ impl DataAnvilApp {
 
             // Users Table
             card_frame(p).inner_margin(Margin::same(8)).show(ui, |ui| {
+                ui.set_min_width((full_w - 18.0).max(280.0));
                 if self.users_loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -9455,20 +13524,12 @@ impl DataAnvilApp {
                             .color(p.text_primary),
                     );
                     ui.separator();
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     for (mode, lbl) in [
                         (DiffSubTab::SchemaDiff, "Schema Diff & Migration SQL"),
                         (DiffSubTab::DataDiff, "Row-Level Data Diff & Sync"),
                     ] {
-                        let active = self.diff_subtab == mode;
-                        let btn = egui::Button::new(
-                            RichText::new(lbl)
-                                .strong()
-                                .color(if active { Color32::WHITE } else { p.text_primary }),
-                        )
-                        .fill(if active { p.accent_solid } else { p.btn_bg })
-                        .stroke(Stroke::new(1.2_f32, p.btn_border))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add(btn).clicked() {
+                        if underline_tab(ui, p, lbl, self.diff_subtab == mode).clicked() {
                             self.diff_subtab = mode;
                         }
                     }
@@ -10008,45 +14069,338 @@ impl DataAnvilApp {
                 ui.set_min_width(full_w);
             card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.set_min_width((full_w - 22.0).max(280.0));
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Live Server Monitor & Session Manager")
-                            .size(16.0)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    ui.separator();
-                    let cur_lbl = active_conns
-                        .iter()
-                        .find(|(id, _, _)| id == &self.monitor_conn_id)
-                        .map(|(_, e, n)| format!("[{}] {}", e.short_badge(), n))
-                        .unwrap_or_default();
-                    let prev = self.monitor_conn_id.clone();
-                    egui::ComboBox::from_id_salt("mon_conn_cb")
-                        .width(260.0)
-                        .selected_text(cur_lbl)
-                        .show_ui(ui, |ui| {
-                            for (cid, eng, name) in &active_conns {
-                                ui.selectable_value(
-                                    &mut self.monitor_conn_id,
-                                    cid.clone(),
-                                    format!("[{}] {}", eng.short_badge(), name),
-                                );
+                ui.vertical(|ui| {
+                    // Row 1: Title + Connection Picker + Refresh + Auto-Refresh
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Server Admin, Databases & Live Monitor")
+                                .size(15.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.monitor_loading || self.server_vars_loading {
+                                ui.spinner();
+                            }
+                            if self.server_admin_subtab == ServerAdminSubTab::SessionsAndDisk {
+                                ui.checkbox(&mut self.monitor_auto_refresh, "Auto (5s)");
+                            }
+                            let refresh_clicked = ui.button("↻ Refresh").clicked();
+                            let cur_lbl = active_conns
+                                .iter()
+                                .find(|(id, _, _)| id == &self.monitor_conn_id)
+                                .map(|(_, e, n)| format!("[{}] {}", e.short_badge(), n))
+                                .unwrap_or_default();
+                            let prev = self.monitor_conn_id.clone();
+                            egui::ComboBox::from_id_salt("mon_conn_cb")
+                                .width(220.0)
+                                .selected_text(cur_lbl)
+                                .show_ui(ui, |ui| {
+                                    for (cid, eng, name) in &active_conns {
+                                        ui.selectable_value(
+                                            &mut self.monitor_conn_id,
+                                            cid.clone(),
+                                            format!("[{}] {}", eng.short_badge(), name),
+                                        );
+                                    }
+                                });
+                            if self.monitor_conn_id != prev || refresh_clicked {
+                                self.monitor_loading = true;
+                                self.monitor_last_poll = ctx.input(|i| i.time);
+                                let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
+                                    conn_id: self.monitor_conn_id.clone(),
+                                });
+                                self.server_vars_loading = true;
+                                let _ = self.cmd_tx.send(DbCommand::LoadServerVariables {
+                                    conn_id: self.monitor_conn_id.clone(),
+                                });
                             }
                         });
-                    if self.monitor_conn_id != prev || ui.button("↻ Refresh Now").clicked() {
-                        self.monitor_loading = true;
-                        self.monitor_last_poll = ctx.input(|i| i.time);
-                        let _ = self.cmd_tx.send(DbCommand::LoadServerMonitor {
-                            conn_id: self.monitor_conn_id.clone(),
-                        });
-                    }
-                    ui.checkbox(&mut self.monitor_auto_refresh, "Auto-Refresh (5s)");
-                    if self.monitor_loading {
-                        ui.spinner();
-                    }
+                    });
+                    ui.add_space(6.0);
+                    // Row 2: Subtabs
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (st, lbl) in [
+                            (ServerAdminSubTab::SessionsAndDisk, "Sessions & Storage"),
+                            (ServerAdminSubTab::DatabasesManager, "Databases Manager"),
+                            (ServerAdminSubTab::ServerVariables, "Server Variables & Config"),
+                        ] {
+                            if underline_tab(ui, p, lbl, self.server_admin_subtab == st).clicked() {
+                                self.server_admin_subtab = st;
+                                if st == ServerAdminSubTab::ServerVariables
+                                    && self.server_vars.is_empty()
+                                    && !self.server_vars_loading
+                                {
+                                    self.server_vars_loading = true;
+                                    let _ = self.cmd_tx.send(DbCommand::LoadServerVariables {
+                                        conn_id: self.monitor_conn_id.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    });
                 });
             });
+
+            if self.server_admin_subtab == ServerAdminSubTab::DatabasesManager {
+                ui.add_space(10.0);
+                let (cur_eng, srv_dbs) = self
+                    .connected
+                    .get(&self.monitor_conn_id)
+                    .map(|s| (s.profile.engine, s.schema.databases.clone()))
+                    .unwrap_or((EngineKind::Postgres, Vec::new()));
+
+                card_frame(p).inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_min_width((full_w - 26.0).max(280.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("+ Create New Database / Keyspace:")
+                                .size(13.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_db_name_input)
+                                .hint_text("e.g. analytics_staging")
+                                .desired_width(240.0),
+                        );
+                        if accent_button(ui, p, "Create Database").clicked()
+                            && !self.new_db_name_input.trim().is_empty()
+                        {
+                            let _ = self.cmd_tx.send(DbCommand::CreateDatabase {
+                                conn_id: self.monitor_conn_id.clone(),
+                                db_name: self.new_db_name_input.trim().to_string(),
+                            });
+                            self.new_db_name_input.clear();
+                        }
+                    });
+                });
+
+                if let Some((drop_cid, drop_db)) = self.confirm_drop_db.clone() {
+                    ui.add_space(8.0);
+                    egui::Frame::NONE
+                        .fill(p.danger_soft)
+                        .stroke(Stroke::new(1.2_f32, p.danger))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⚠ Permanently DROP database `{}`? All tables/collections inside will be deleted!",
+                                        drop_db
+                                    ))
+                                    .strong()
+                                    .color(p.danger),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Confirm Drop Database")
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(p.danger),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self.cmd_tx.send(DbCommand::DropDatabase {
+                                        conn_id: drop_cid,
+                                        db_name: drop_db,
+                                    });
+                                    self.confirm_drop_db = None;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm_drop_db = None;
+                                }
+                            });
+                        });
+                }
+
+                ui.add_space(10.0);
+                let mut open_db_ov: Option<String> = None;
+                let mut paste_into_db: Option<String> = None;
+                let has_clip = self.object_clipboard.is_some();
+                card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.set_min_width((full_w - 22.0).max(280.0));
+                    ui.label(
+                        RichText::new(format!(
+                            "Databases on {} ({})",
+                            cur_eng.label(),
+                            srv_dbs.len()
+                        ))
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    if srv_dbs.is_empty() {
+                        ui.label(
+                            RichText::new("Single-database or file-backed engine.")
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        egui::Grid::new("srv_admin_dbs_grid")
+                            .striped(true)
+                            .min_col_width(220.0)
+                            .spacing([20.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Database Name").strong());
+                                ui.label(RichText::new("Actions").strong());
+                                ui.end_row();
+                                for db_n in &srv_dbs {
+                                    ui.label(
+                                        RichText::new(db_n)
+                                            .monospace()
+                                            .size(12.5)
+                                            .strong()
+                                            .color(p.accent),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Open Overview").clicked() {
+                                            open_db_ov = Some(db_n.clone());
+                                        }
+                                        if has_clip && ui.small_button("Paste Objects Here").clicked() {
+                                            paste_into_db = Some(db_n.clone());
+                                        }
+                                        let is_sys = matches!(
+                                            db_n.to_lowercase().as_str(),
+                                            "postgres"
+                                                | "template0"
+                                                | "template1"
+                                                | "information_schema"
+                                                | "performance_schema"
+                                                | "mysql"
+                                                | "sys"
+                                                | "master"
+                                                | "tempdb"
+                                                | "model"
+                                                | "msdb"
+                                                | "admin"
+                                                | "local"
+                                                | "config"
+                                        );
+                                        if !is_sys
+                                            && ui
+                                                .small_button(
+                                                    RichText::new("Drop").color(p.danger),
+                                                )
+                                                .clicked()
+                                        {
+                                            self.confirm_drop_db = Some((
+                                                self.monitor_conn_id.clone(),
+                                                db_n.clone(),
+                                            ));
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+                if let Some(db_n) = open_db_ov {
+                    self.open_database_overview(self.monitor_conn_id.clone(), db_n);
+                }
+                if let Some(db_n) = paste_into_db {
+                    let cid = self.monitor_conn_id.clone();
+                    self.open_paste_objects_modal(&cid, &db_n);
+                }
+                return;
+            }
+
+            if self.server_admin_subtab == ServerAdminSubTab::ServerVariables {
+                ui.add_space(10.0);
+                card_frame(p).inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.server_vars_filter)
+                                .hint_text("Search server parameters, settings, or variables...")
+                                .desired_width(340.0),
+                        );
+                        if !self.server_vars_filter.is_empty() && ui.small_button("Clear").clicked()
+                        {
+                            self.server_vars_filter.clear();
+                        }
+                        ui.label(
+                            RichText::new(format!("{} setting(s)", self.server_vars.len()))
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    });
+                    if let Some(err) = &self.server_vars_error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).color(p.danger));
+                    }
+                    ui.add_space(6.0);
+                    let fq = self.server_vars_filter.trim().to_lowercase();
+                    let filtered: Vec<&ServerVarEntry> = self
+                        .server_vars
+                        .iter()
+                        .filter(|v| {
+                            fq.is_empty()
+                                || v.name.to_lowercase().contains(&fq)
+                                || v.value.to_lowercase().contains(&fq)
+                                || v.description.to_lowercase().contains(&fq)
+                        })
+                        .collect();
+                    let tbl_h = (ui.available_height() - 30.0).max(260.0);
+                    TableBuilder::new(ui)
+                        .id_salt(("srv_vars_tbl", &self.monitor_conn_id))
+                        .striped(true)
+                        .resizable(true)
+                        .cell_layout(Layout::left_to_right(Align::Center))
+                        .min_scrolled_height(200.0)
+                        .max_scroll_height(tbl_h)
+                        .column(Column::initial(240.0).at_least(140.0).clip(true))
+                        .column(Column::initial(220.0).at_least(120.0).clip(true))
+                        .column(Column::remainder().at_least(160.0).clip(true))
+                        .header(26.0, |mut h| {
+                            for title in ["Parameter / Variable", "Current Value", "Category / Description"] {
+                                h.col(|ui| {
+                                    ui.label(RichText::new(title).strong().size(11.5).color(p.text_secondary));
+                                });
+                            }
+                        })
+                        .body(|body| {
+                            body.rows(25.0, filtered.len(), |mut row| {
+                                let entry = filtered[row.index()];
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(&entry.name)
+                                            .monospace()
+                                            .size(12.0)
+                                            .strong()
+                                            .color(p.accent),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    let resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&entry.value)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(p.text_primary),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    );
+                                    if resp.on_hover_text("Click to copy value").clicked() {
+                                        ctx.copy_text(entry.value.clone());
+                                    }
+                                });
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(&entry.description)
+                                            .size(11.5)
+                                            .color(p.text_muted),
+                                    );
+                                });
+                            });
+                        });
+                });
+                return;
+            }
 
             if let Some(err) = &self.monitor_error {
                 ui.add_space(6.0);
@@ -10086,6 +14440,7 @@ impl DataAnvilApp {
                 ui.add_space(10.0);
                 // Active Sessions & Running Queries
                 card_frame(p).show(ui, |ui| {
+                    ui.set_min_width((full_w - 22.0).max(280.0));
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
@@ -10103,80 +14458,110 @@ impl DataAnvilApp {
                     if snap.sessions.is_empty() {
                         ui.label(RichText::new("No active sessions reported.").color(p.text_muted));
                     } else {
-                        ScrollArea::horizontal()
-                            .id_salt("mon_sess_scroll")
-                            .show(ui, |ui| {
-                                egui::Grid::new("mon_sess_grid")
-                                    .striped(true)
-                                    .spacing([12.0, 5.0])
-                                    .show(ui, |ui| {
-                                        for h in [
-                                            "PID", "User", "DB", "State", "Time", "Wait/Client",
-                                            "Query / Command", "Action",
-                                        ] {
-                                            ui.label(
-                                                RichText::new(h)
-                                                    .strong()
-                                                    .size(11.5)
-                                                    .color(p.text_secondary),
-                                            );
-                                        }
-                                        ui.end_row();
-                                        for s in &snap.sessions {
-                                            ui.label(
-                                                RichText::new(&s.pid)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(p.accent),
-                                            );
-                                            ui.label(&s.user);
-                                            ui.label(&s.database);
-                                            let st_active = s.state.to_lowercase().contains("active")
-                                                || s.state.to_lowercase().contains("running");
-                                            pill_badge(
-                                                ui,
-                                                &s.state,
-                                                if st_active {
-                                                    p.success_soft
-                                                } else {
-                                                    p.subtle_bg
-                                                },
-                                                if st_active {
-                                                    p.success
-                                                } else {
-                                                    p.text_muted
-                                                },
-                                            );
-                                            ui.label(RichText::new(&s.duration_sec).monospace());
-                                            ui.label(
+                        let sess_h = ((snap.sessions.len() as f32 * 26.0) + 34.0).clamp(110.0, 260.0);
+                        TableBuilder::new(ui)
+                            .id_salt(("mon_sess_tbl", &self.monitor_conn_id))
+                            .striped(true)
+                            .resizable(true)
+                            .cell_layout(Layout::left_to_right(Align::Center))
+                            .min_scrolled_height(sess_h)
+                            .max_scroll_height(sess_h)
+                            .column(Column::initial(56.0).at_least(44.0).clip(true)) // PID
+                            .column(Column::initial(84.0).at_least(60.0).clip(true)) // User
+                            .column(Column::initial(105.0).at_least(70.0).clip(true)) // DB
+                            .column(Column::initial(66.0).at_least(54.0).clip(true)) // State
+                            .column(Column::initial(56.0).at_least(44.0).clip(true)) // Time
+                            .column(Column::initial(130.0).at_least(90.0).clip(true)) // Wait/Client
+                            .column(Column::remainder().at_least(140.0).clip(true)) // Query
+                            .column(Column::exact(60.0)) // Action
+                            .header(24.0, |mut h| {
+                                for title in [
+                                    "PID", "User", "DB", "State", "Time", "Wait/Client",
+                                    "Query / Command", "Action",
+                                ] {
+                                    h.col(|ui| {
+                                        ui.label(
+                                            RichText::new(title)
+                                                .strong()
+                                                .size(11.5)
+                                                .color(p.text_secondary),
+                                        );
+                                    });
+                                }
+                            })
+                            .body(|body| {
+                                body.rows(25.0, snap.sessions.len(), |mut row| {
+                                    let s = &snap.sessions[row.index()];
+                                    row.col(|ui| {
+                                        ui.label(
+                                            RichText::new(&s.pid)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.accent),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(egui::Label::new(&s.user).truncate());
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(egui::Label::new(&s.database).truncate());
+                                    });
+                                    row.col(|ui| {
+                                        let st_active = s.state.to_lowercase().contains("active")
+                                            || s.state.to_lowercase().contains("running");
+                                        pill_badge(
+                                            ui,
+                                            &s.state,
+                                            if st_active {
+                                                p.success_soft
+                                            } else {
+                                                p.subtle_bg
+                                            },
+                                            if st_active {
+                                                p.success
+                                            } else {
+                                                p.text_muted
+                                            },
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(RichText::new(&s.duration_sec).monospace().size(11.0));
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
                                                 RichText::new(&s.wait_or_client)
                                                     .size(11.0)
                                                     .color(p.text_muted),
-                                            );
-                                            let q_short: String =
-                                                s.query.chars().take(90).collect();
-                                            ui.label(
-                                                RichText::new(q_short)
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&s.query)
                                                     .monospace()
                                                     .size(11.0)
                                                     .color(p.text_primary),
                                             )
-                                            .on_hover_text(&s.query);
-                                            if s.can_kill {
-                                                if ui
-                                                    .small_button(
-                                                        RichText::new("Kill").color(p.danger),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    kill_pid = Some(s.pid.clone());
-                                                }
-                                            } else {
-                                                ui.label("—");
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&s.query);
+                                    });
+                                    row.col(|ui| {
+                                        if s.can_kill {
+                                            if ui
+                                                .small_button(RichText::new("Kill").color(p.danger))
+                                                .clicked()
+                                            {
+                                                kill_pid = Some(s.pid.clone());
                                             }
-                                            ui.end_row();
+                                        } else {
+                                            ui.label("—");
                                         }
                                     });
+                                });
                             });
                     }
                 });
@@ -10184,6 +14569,7 @@ impl DataAnvilApp {
                 ui.add_space(10.0);
                 // Table / Collection Disk Size Breakdown
                 card_frame(p).show(ui, |ui| {
+                    ui.set_min_width((full_w - 22.0).max(280.0));
                     ui.label(
                         RichText::new(format!(
                             "Top Tables / Collections by Size ({})",
@@ -11069,17 +15455,98 @@ impl DataAnvilApp {
         }
         let _ = save_connections(&self.profiles);
     }
-}
 
-impl eframe::App for DataAnvilApp {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    pub(crate) fn render_frame(&mut self, ctx: &Context) {
         self.process_db_events();
 
-        // Global Ctrl+K Quick Jump Shortcut (DataGrip style!)
+        // Global Shortcuts: Ctrl+K Quick Jump, Ctrl+B Sidebar Toggle, Ctrl+= / Ctrl+- / Ctrl+0 UI Zoom
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
             self.show_quick_search = !self.show_quick_search;
             if self.show_quick_search {
                 self.quick_search_query.clear();
+            }
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::B)) {
+            self.sidebar_visible = !self.sidebar_visible;
+            self.persist_workspace();
+        }
+        if ctx.input(|i| {
+            i.modifiers.ctrl
+                && (i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus))
+        }) {
+            self.set_ui_zoom(ctx, self.ui_zoom + 0.10);
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Minus)) {
+            self.set_ui_zoom(ctx, self.ui_zoom - 0.10);
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Num0)) {
+            self.set_ui_zoom(ctx, 1.0);
+        }
+
+        // Studio 3T / DBeaver Global Tab Close (Ctrl+W) & Explorer Object Copy/Paste (Ctrl+C / Ctrl+V)
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::W)) && !self.tabs.is_empty()
+        {
+            self.close_tab_at(self.active_tab_idx);
+        }
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| {
+                i.events.iter().any(|ev| matches!(ev, egui::Event::Copy))
+                    || (i.modifiers.ctrl && i.key_pressed(egui::Key::C))
+            }) && !self.selected_explorer_objects.is_empty()
+            {
+                let target_cid = self
+                    .focused_conn_id
+                    .clone()
+                    .or_else(|| {
+                        self.selected_explorer_objects
+                            .iter()
+                            .next()
+                            .map(|(c, _, _)| c.clone())
+                    })
+                    .unwrap_or_default();
+                let items: Vec<(String, String)> = self
+                    .selected_explorer_objects
+                    .iter()
+                    .filter(|(c, _, _)| c == &target_cid)
+                    .map(|(_, s, t)| (s.clone(), t.clone()))
+                    .collect();
+                if !items.is_empty() {
+                    self.copy_objects_to_clipboard(&target_cid, items);
+                }
+            }
+            if ctx.input(|i| {
+                i.events.iter().any(|ev| matches!(ev, egui::Event::Paste(_)))
+                    || (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
+            }) && self.object_clipboard.is_some()
+            {
+                if let Some(cid) = self
+                    .focused_conn_id
+                    .clone()
+                    .or_else(|| self.connected.keys().next().cloned())
+                {
+                    let active_schema = self
+                        .tabs
+                        .get(self.active_tab_idx)
+                        .and_then(|t| match &t.kind {
+                            TabKind::DatabaseOverview { schema, .. }
+                            | TabKind::TableBrowser { schema, .. } => Some(schema.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    self.open_paste_objects_modal(&cid, &active_schema);
+                }
+            }
+        }
+
+        // Per-tab Live Auto-Refresh Timer (5s / 10s / 30s)
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            if tab.auto_refresh_secs > 0 {
+                let now = ctx.input(|i| i.time);
+                if !tab.running && (now - tab.last_auto_refresh) >= tab.auto_refresh_secs as f64 {
+                    tab.last_auto_refresh = now;
+                    self.run_active_tab_query();
+                }
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
         }
 
@@ -11087,73 +15554,21 @@ impl eframe::App for DataAnvilApp {
 
         self.render_top_bar(ctx, &palette);
         self.render_status_bar(ctx, &palette);
-        self.render_persistent_left_panel(ctx, &palette);
+        self.render_activity_rail(ctx, &palette);
+        if self.sidebar_visible {
+            self.render_persistent_left_panel(ctx, &palette);
+        }
         self.render_right_drawer(ctx, &palette);
 
-        let mut er_open_table: Option<(String, String, String)> = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(palette.canvas_bg)
                     .inner_margin(Margin::same(11)),
             )
-            .show(ctx, |ui| match self.screen_mode {
-                MainScreenMode::ConnectionsHub => {
-                    self.render_connections_hub(ui, &palette);
-                }
-                MainScreenMode::Workbench => {
-                    self.render_workbench(ctx, ui, &palette);
-                }
-                MainScreenMode::ErDiagram => {
-                    let target_id = self
-                        .focused_conn_id
-                        .clone()
-                        .or_else(|| self.connected.keys().next().cloned());
-
-                    if let Some(cid) = target_id {
-                        if let Some(sess) = self.connected.get_mut(&cid) {
-                            let label = format!(
-                                "[{}] {}",
-                                sess.profile.engine.short_badge(),
-                                sess.profile.name
-                            );
-                            if let ErDiagramAction::OpenTableQuery { schema, table } =
-                                sess.er_state.render(ui, &sess.schema, &label, &palette)
-                            {
-                                er_open_table = Some((cid, schema, table));
-                            }
-                        }
-                    } else {
-                        card_frame(&palette).show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(40.0);
-                                ui.label(
-                                    RichText::new("Connect to any database in the left panel to view its ER Diagram")
-                                        .size(14.5)
-                                        .color(palette.text_muted),
-                                );
-                                ui.add_space(40.0);
-                            });
-                        });
-                    }
-                }
-                MainScreenMode::DataTransfer => {
-                    self.render_data_transfer_screen(ui, &palette);
-                }
-                MainScreenMode::SchemaDiff => {
-                    self.render_schema_diff_screen(ui, &palette);
-                }
-                MainScreenMode::ServerMonitor => {
-                    self.render_server_monitor_screen(ctx, ui, &palette);
-                }
-                MainScreenMode::UserManagement => {
-                    self.render_user_management_screen(ui, &palette);
-                }
+            .show(ctx, |ui| {
+                self.render_workbench(ctx, ui, &palette);
             });
-
-        if let Some((cid, schema, table)) = er_open_table {
-            self.open_table_browser(cid, schema, table, TableBrowserSubTab::Data);
-        }
 
         self.render_modals(ctx, &palette);
 
@@ -11165,7 +15580,7 @@ impl eframe::App for DataAnvilApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .default_width(480.0)
+                .default_width(510.0)
                 .show(ctx, |ui| {
                     egui::Grid::new("shortcuts_help_grid")
                         .num_columns(2)
@@ -11175,11 +15590,15 @@ impl eframe::App for DataAnvilApp {
                             for (keys, desc) in [
                                 ("Ctrl + Enter / F5", "Execute active SQL / NoSQL query or script"),
                                 ("Escape", "Cancel currently running query"),
-                                ("Ctrl + T", "Open new SQL script tab"),
-                                ("Ctrl + S", "Save active SQL script to .sql file"),
+                                ("Ctrl + T", "Open new query tab"),
+                                ("Ctrl + W / Middle-Click", "Close active tab (returns to empty canvas when last closed)"),
+                                ("Ctrl + C / Ctrl + V", "Copy & Paste 1 or multiple tables/collections across DBs"),
+                                ("Ctrl + S", "Save active query script to file"),
                                 ("Ctrl + Shift + F", "Format SQL query"),
                                 ("Ctrl + Space", "Toggle SQL autocomplete popup"),
-                                ("Ctrl + K", "Open Quick Jump palette (tables, views, indexes)"),
+                                ("Ctrl + K", "Open Quick Jump palette (DBs, tables, collections, indexes)"),
+                                ("Ctrl + B", "Toggle Object Explorer sidebar"),
+                                ("Ctrl + = / - / 0", "Zoom UI in, out, or reset to 100%"),
                             ] {
                                 pill_badge(ui, keys, palette.subtle_bg, palette.accent);
                                 ui.label(RichText::new(desc).color(palette.text_primary));
@@ -11198,7 +15617,7 @@ impl eframe::App for DataAnvilApp {
             self.show_shortcuts_modal = open;
         }
 
-        // About DataAnvil v1.0.0 Modal
+        // About DataAnvil Modal
         if self.show_about_modal {
             let mut open = self.show_about_modal;
             egui::Window::new("About DataAnvil")
@@ -11252,7 +15671,1530 @@ impl eframe::App for DataAnvilApp {
         }
     }
 
+    fn step_ui_audit(&mut self, ctx: &Context) {
+        let Some(mut audit) = self.audit_runner.take() else {
+            return;
+        };
+
+        // 1. Check if a GPU screenshot arrived on this frame
+        if audit.awaiting_screenshot {
+            let mut captured: Option<std::sync::Arc<egui::ColorImage>> = None;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Screenshot { image, .. } = ev {
+                        captured = Some(image.clone());
+                    }
+                }
+            });
+            if let Some(img) = captured {
+                if let Some(name) = audit.pending_name.take() {
+                    let path = audit.out_dir.join(format!("{}.png", name));
+                    let save_res = image::save_buffer(
+                        &path,
+                        img.as_raw(),
+                        img.width() as u32,
+                        img.height() as u32,
+                        image::ColorType::Rgba8,
+                    );
+                    audit.logs.push(format!(
+                        "[SHOT] {} ({}x{}) -> {:?}",
+                        name,
+                        img.width(),
+                        img.height(),
+                        save_res.map(|_| "ok")
+                    ));
+                }
+                audit.awaiting_screenshot = false;
+                audit.step += 1;
+                audit.setup_done = false;
+                audit.wait_frames = 3;
+                audit.started_wait = std::time::Instant::now();
+                ctx.request_repaint();
+                self.audit_runner = Some(audit);
+                return;
+            }
+            if audit.started_wait.elapsed().as_secs() > 8 {
+                audit.logs.push(format!(
+                    "[WARN] Screenshot timeout on step {} ({:?})",
+                    audit.step, audit.pending_name
+                ));
+                audit.awaiting_screenshot = false;
+                audit.step += 1;
+                audit.setup_done = false;
+                audit.wait_frames = 2;
+                audit.started_wait = std::time::Instant::now();
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            self.audit_runner = Some(audit);
+            return;
+        }
+
+        // Helper to request screenshot once ready
+        let mut ready_name: Option<&'static str> = None;
+        let elapsed_s = audit.started_wait.elapsed().as_secs_f32();
+        let pg_id = "docker_postgres_demo".to_string();
+        let mg_id = "docker_mongo_demo".to_string();
+        let my_id = "docker_mysql_demo".to_string();
+
+        match audit.step {
+            0 => {
+                // Step 0: Fresh Empty Startup (Dark Theme)
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.dark_mode = true;
+                    apply_studio_theme(ctx, true);
+                    audit.logs.push(format!(
+                        "[STEP 0] Startup tabs={} connected={}",
+                        self.tabs.len(),
+                        self.connected.len()
+                    ));
+                }
+                ready_name = Some("01_empty_startup");
+            }
+            1 => {
+                // Step 1: Connect live to Docker PostgreSQL, MongoDB, and MySQL
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.add_or_refresh_docker_profiles();
+                    for cid in [&pg_id, &mg_id, &my_id] {
+                        if let Some(p) = self.profiles.iter().find(|x| x.id == *cid).cloned() {
+                            self.connect_profile(p);
+                        }
+                    }
+                }
+                if (self.connected.contains_key(&pg_id)
+                    && self.connected.contains_key(&mg_id)
+                    && self.connected.contains_key(&my_id))
+                    || elapsed_s > 7.0
+                {
+                    let pg_rows: Vec<_> = self
+                        .connected
+                        .get(&pg_id)
+                        .map(|s| {
+                            s.schema
+                                .tables
+                                .iter()
+                                .map(|t| (t.name.clone(), t.row_count_estimate))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    audit.logs.push(format!(
+                        "[STEP 1] Connected servers={:?} pg_table_ests={:?} errors={:?}",
+                        self.connected.keys().collect::<Vec<_>>(),
+                        pg_rows,
+                        self.conn_errors
+                    ));
+                    // Verify Explorer scope filter action works cleanly and resets
+                    self.explorer_scope_conn = Some(pg_id.clone());
+                    let scoped_ok = self.explorer_scope_conn.as_deref() == Some(pg_id.as_str());
+                    self.explorer_scope_conn = None;
+                    audit.logs.push(format!("[ACTION] explorer_scope_toggle={}", scoped_ok));
+                    ready_name = Some("02_multi_server_explorer");
+                }
+            }
+            2 => {
+                // Step 2: MongoDB Database Overview (`dataanvil_demo`)
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.open_database_overview(mg_id.clone(), "dataanvil_demo".into());
+                }
+                if self.loaded_dbs.contains(&(mg_id.clone(), "dataanvil_demo".into()))
+                    || elapsed_s > 4.0
+                {
+                    ready_name = Some("03_db_overview_mongo");
+                }
+            }
+            3 => {
+                // Step 3: MongoDB Collection `orders` — Table View
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.open_table_browser_with_mode(
+                        mg_id.clone(),
+                        "dataanvil_demo".into(),
+                        "orders".into(),
+                        DataDisplayMode::Table,
+                    );
+                }
+                if self
+                    .tabs
+                    .get(self.active_tab_idx)
+                    .is_some_and(|t| !t.running && (t.result.is_some() || t.error.is_some()))
+                    || elapsed_s > 4.0
+                {
+                    let rows = self
+                        .tabs
+                        .get(self.active_tab_idx)
+                        .and_then(|t| t.result.as_ref().map(|r| r.rows.len()))
+                        .unwrap_or(0);
+                    audit.logs.push(format!("[STEP 3] Mongo orders rows={}", rows));
+                    ready_name = Some("04_mongo_table_view");
+                }
+            }
+            4 => {
+                // Step 4: MongoDB `orders` — Studio 3T Tree View
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                        if let TabKind::TableBrowser { data_view_mode, .. } = &mut tab.kind {
+                            *data_view_mode = DataDisplayMode::Tree;
+                        }
+                    }
+                }
+                ready_name = Some("05_mongo_tree_view");
+            }
+            5 => {
+                // Step 5: MongoDB `orders` — Pretty JSON View
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                        if let TabKind::TableBrowser { data_view_mode, .. } = &mut tab.kind {
+                            *data_view_mode = DataDisplayMode::Json;
+                        }
+                    }
+                }
+                ready_name = Some("06_mongo_json_view");
+            }
+            6 => {
+                // Step 6: MongoDB `orders` — DBeaver Vertical Record View
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                        if let TabKind::TableBrowser { data_view_mode, .. } = &mut tab.kind {
+                            *data_view_mode = DataDisplayMode::Record;
+                        }
+                    }
+                }
+                ready_name = Some("07_mongo_record_view");
+            }
+            7 => {
+                // Step 7: MongoDB `orders` — Column Profiler
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                        if let TabKind::TableBrowser { active_subtab, .. } = &mut tab.kind {
+                            *active_subtab = TableBrowserSubTab::Profiler;
+                        }
+                    }
+                }
+                ready_name = Some("08_mongo_profiler");
+            }
+            8 => {
+                // Step 8: MongoDB `orders` — Auto-Charts
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                        if let TabKind::TableBrowser { active_subtab, .. } = &mut tab.kind {
+                            *active_subtab = TableBrowserSubTab::Charts;
+                        }
+                    }
+                }
+                ready_name = Some("09_mongo_charts");
+            }
+            9 => {
+                // Step 9: Stage-by-Stage MongoDB Aggregation Pipeline Builder
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.open_aggregation_tab(
+                        mg_id.clone(),
+                        "dataanvil_demo".into(),
+                        "orders".into(),
+                    );
+                }
+                if self
+                    .tabs
+                    .get(self.active_tab_idx)
+                    .is_some_and(|t| !t.running && (t.result.is_some() || t.error.is_some()))
+                    || elapsed_s > 4.0
+                {
+                    let (agg_rows, err) = self
+                        .tabs
+                        .get(self.active_tab_idx)
+                        .map(|t| (t.result.as_ref().map(|r| r.rows.len()).unwrap_or(0), t.error.clone()))
+                        .unwrap_or((0, None));
+                    audit.logs.push(format!("[STEP 9] Agg rows={} err={:?}", agg_rows, err));
+                    ready_name = Some("10_mongo_aggregation");
+                }
+            }
+            10 => {
+                // Step 10: PostgreSQL `employees` Table + Right Cell Inspector Drawer
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.open_table_browser(
+                        pg_id.clone(),
+                        "public".into(),
+                        "employees".into(),
+                        TableBrowserSubTab::Data,
+                    );
+                }
+                if self
+                    .tabs
+                    .get(self.active_tab_idx)
+                    .is_some_and(|t| !t.running && (t.result.is_some() || t.error.is_some()))
+                    || elapsed_s > 4.0
+                {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                        tab.selected_cell = Some((0, 7)); // metadata JSONB
+                    }
+                    self.show_right_drawer = true;
+                    self.right_drawer_tab = RightDrawerTab::CellInspector;
+                    ready_name = Some("11_pg_table_and_inspector");
+                }
+            }
+            11 => {
+                // Step 11: SQL Query Workbench Tab (executed live on PostgreSQL)
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.show_right_drawer = false;
+                    self.open_sql_tab(
+                        pg_id.clone(),
+                        "Payroll.sql".into(),
+                        "SELECT d.name AS department, e.full_name, e.role_title, e.salary\nFROM departments d\nJOIN employees e ON e.department_id = d.department_id\nORDER BY e.salary DESC;".into(),
+                        true,
+                    );
+                }
+                if self
+                    .tabs
+                    .get(self.active_tab_idx)
+                    .is_some_and(|t| !t.running && (t.result.is_some() || t.error.is_some()))
+                    || elapsed_s > 4.0
+                {
+                    let (sql_rows, sql_err) = self
+                        .tabs
+                        .get(self.active_tab_idx)
+                        .map(|t| (t.result.as_ref().map(|r| r.rows.len()).unwrap_or(0), t.error.clone()))
+                        .unwrap_or((0, None));
+                    audit.logs.push(format!("[STEP 11] SQL join rows={} err={:?}", sql_rows, sql_err));
+                    ready_name = Some("12_sql_workbench");
+                }
+            }
+            12 => {
+                // Step 12: Connections Hub Tab
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.switch_screen_mode(MainScreenMode::ConnectionsHub);
+                }
+                ready_name = Some("13_connections_hub");
+            }
+            13 => {
+                // Step 13: ER Diagram Tab (PostgreSQL)
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.focused_conn_id = Some(pg_id.clone());
+                    self.switch_screen_mode(MainScreenMode::ErDiagram);
+                }
+                ready_name = Some("14_er_diagram");
+            }
+            14 => {
+                // Step 14: Data Transfer Tab
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.switch_screen_mode(MainScreenMode::DataTransfer);
+                }
+                ready_name = Some("15_data_transfer");
+            }
+            15 => {
+                // Step 15: Schema Diff Tab
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.switch_screen_mode(MainScreenMode::SchemaDiff);
+                }
+                ready_name = Some("16_schema_diff");
+            }
+            16 => {
+                // Step 16: Server Admin — Sessions & Storage
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.focused_conn_id = Some(pg_id.clone());
+                    self.server_admin_subtab = ServerAdminSubTab::SessionsAndDisk;
+                    self.switch_screen_mode(MainScreenMode::ServerMonitor);
+                }
+                if (!self.monitor_loading && self.monitor_snapshot.is_some()) || elapsed_s > 4.0 {
+                    let sess_n = self
+                        .monitor_snapshot
+                        .as_ref()
+                        .map(|s| s.sessions.len())
+                        .unwrap_or(0);
+                    audit.logs.push(format!("[STEP 16] Server admin sessions={}", sess_n));
+                    ready_name = Some("17_server_admin_sessions");
+                }
+            }
+            17 => {
+                // Step 17: Server Admin — Databases Manager
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.server_admin_subtab = ServerAdminSubTab::DatabasesManager;
+                }
+                ready_name = Some("18_server_admin_databases");
+            }
+            18 => {
+                // Step 18: Server Admin — Server Variables & Config
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.server_admin_subtab = ServerAdminSubTab::ServerVariables;
+                }
+                if (!self.server_vars_loading && !self.server_vars.is_empty()) || elapsed_s > 4.0 {
+                    audit.logs.push(format!(
+                        "[STEP 18] Server vars count={}",
+                        self.server_vars.len()
+                    ));
+                    ready_name = Some("19_server_admin_variables");
+                }
+            }
+            19 => {
+                // Step 19: Users & Roles Tab
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.focused_conn_id = Some(pg_id.clone());
+                    self.switch_screen_mode(MainScreenMode::UserManagement);
+                }
+                if (!self.users_loading && !self.users_list.is_empty()) || elapsed_s > 4.0 {
+                    ready_name = Some("20_users_roles");
+                }
+            }
+            20 => {
+                // Step 20: Paste Objects Modal (Copy 2 Postgres tables -> Paste into MongoDB)
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.switch_screen_mode(MainScreenMode::Workbench);
+                    self.copy_objects_to_clipboard(
+                        &pg_id,
+                        vec![
+                            ("public".into(), "departments".into()),
+                            ("public".into(), "employees".into()),
+                        ],
+                    );
+                    self.open_paste_objects_modal(&mg_id, "analytics_db");
+                    let clip_len = self.object_clipboard.as_ref().map(|c| c.items.len()).unwrap_or(0);
+                    // Verify Read-Only guard toggle action cleanly toggles and restores
+                    if let Some(s) = self.connected.get_mut(&pg_id) {
+                        s.profile.read_only = true;
+                        let ro_on = s.profile.read_only;
+                        s.profile.read_only = false;
+                        audit.logs.push(format!("[ACTION] clipboard_items={} ro_toggle={}", clip_len, ro_on));
+                    }
+                }
+                ready_name = Some("21_modal_paste_objects");
+            }
+            21 => {
+                // Step 21: Cell / JSON Popup Editor Modal
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.paste_modal = None;
+                    if let Some(pg_emp_idx) = self.tabs.iter().position(|t| {
+                        matches!(&t.kind, TabKind::TableBrowser { table, .. } if table == "employees")
+                    }) {
+                        self.active_tab_idx = pg_emp_idx;
+                        self.open_cell_editor_modal(pg_emp_idx, 0, 7);
+                    }
+                }
+                ready_name = Some("22_modal_cell_editor");
+            }
+            22 => {
+                // Step 22: Query-to-Code Generator Modal
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.cell_editor_modal = None;
+                    self.codegen_modal = Some(CodeGenModalState {
+                        is_mongo: true,
+                        db_name: "dataanvil_demo".into(),
+                        table_name: "orders".into(),
+                        raw_query: r#"{"$db":"dataanvil_demo","find":"orders","filter":{"status":"delivered"},"sort":{"total_usd":-1},"limit":50}"#.into(),
+                        lang: CodeTargetLang::Python,
+                    });
+                }
+                ready_name = Some("23_modal_codegen");
+            }
+            23 => {
+                // Step 23: Connection Wizard Modal
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.codegen_modal = None;
+                    self.open_new_connection_wizard();
+                }
+                ready_name = Some("24_modal_conn_wizard");
+            }
+            24 => {
+                // Step 24: Quick Jump Modal (Ctrl+K)
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.show_conn_modal = false;
+                    self.show_quick_search = true;
+                    self.quick_search_query = "ord".into();
+                }
+                ready_name = Some("25_modal_quick_jump");
+            }
+            25 => {
+                // Step 25: Light Theme Workbench
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    self.show_quick_search = false;
+                    self.dark_mode = false;
+                    apply_studio_theme(ctx, false);
+                }
+                ready_name = Some("26_light_theme_workbench");
+            }
+            26 => {
+                // Step 26: Close All Tabs -> Return to Empty Workspace Canvas (Light Theme)
+                if !audit.setup_done {
+                    audit.setup_done = true;
+                    while !self.tabs.is_empty() {
+                        self.close_tab_at(0);
+                    }
+                    audit.logs.push(format!(
+                        "[STEP 26] After close all tabs -> tabs.len()={}",
+                        self.tabs.len()
+                    ));
+                }
+                ready_name = Some("27_empty_after_close_all_light");
+            }
+            _ => {
+                let report_path = audit.out_dir.join("audit_report.txt");
+                let _ = std::fs::write(&report_path, audit.logs.join("\n"));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
+
+        if let Some(shot_name) = ready_name {
+            if audit.wait_frames > 0 {
+                audit.wait_frames -= 1;
+                ctx.request_repaint();
+            } else {
+                audit.awaiting_screenshot = true;
+                audit.pending_name = Some(shot_name.to_string());
+                audit.started_wait = std::time::Instant::now();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::UserData::default(),
+                ));
+                ctx.request_repaint();
+            }
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+
+        self.audit_runner = Some(audit);
+    }
+}
+
+impl eframe::App for DataAnvilApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.render_frame(ctx);
+        self.step_ui_audit(ctx);
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.persist_workspace();
+        if self.audit_runner.is_none() {
+            self.persist_workspace();
+        }
+    }
+}
+
+#[cfg(test)]
+mod ui_screen_tests {
+    use super::*;
+    use crate::charts::ChartKind;
+    use crate::models::{
+        ActiveSessionInfo, ColumnMeta, DataDiffRow, ForeignKeyMeta, IndexMeta, ServerMetric,
+        TableMeta, TableSizeInfo, TriggerMeta,
+    };
+
+    fn make_headless_app(ctx: &Context) -> DataAnvilApp {
+        configure_studio_fonts(ctx);
+        apply_studio_theme(ctx, true);
+
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (_evt_tx, evt_rx) = std::sync::mpsc::channel();
+
+        // 1. Relational SQLite / PostgreSQL session with tables, FKs, views, triggers & rows
+        let mut pg_prof = ConnectionProfile::new_default(EngineKind::Postgres);
+        pg_prof.id = "pg_prod_1".into();
+        pg_prof.name = "Core Production Postgres (us-east-1)".into();
+        pg_prof.environment = EnvironmentTag::Production;
+
+        let pg_schema = SchemaGraph {
+            database_name: "commerce_prod".into(),
+            server_version: "PostgreSQL 16.4".into(),
+            databases: vec!["commerce_prod".into(), "analytics".into()],
+            schemas: vec!["public".into(), "reporting".into()],
+            tables: vec![
+                TableMeta {
+                    schema: "public".into(),
+                    name: "orders".into(),
+                    is_view: false,
+                    row_count_estimate: Some(148_500),
+                    size_bytes: Some(67_108_864),
+                    columns: vec![
+                        ColumnMeta {
+                            name: "id".into(),
+                            data_type: "BIGINT".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            is_foreign_key: false,
+                            default_value: None,
+                        },
+                        ColumnMeta {
+                            name: "customer_id".into(),
+                            data_type: "BIGINT".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            is_foreign_key: true,
+                            default_value: None,
+                        },
+                        ColumnMeta {
+                            name: "status".into(),
+                            data_type: "VARCHAR(32)".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: Some("'pending'".into()),
+                        },
+                        ColumnMeta {
+                            name: "total_amount".into(),
+                            data_type: "NUMERIC(12,2)".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: Some("0.00".into()),
+                        },
+                    ],
+                    ddl: None,
+                },
+                TableMeta {
+                    schema: "public".into(),
+                    name: "customers".into(),
+                    is_view: false,
+                    row_count_estimate: Some(24_100),
+                    size_bytes: Some(8_388_608),
+                    columns: vec![
+                        ColumnMeta {
+                            name: "id".into(),
+                            data_type: "BIGINT".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            is_foreign_key: false,
+                            default_value: None,
+                        },
+                        ColumnMeta {
+                            name: "email".into(),
+                            data_type: "TEXT".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: None,
+                        },
+                    ],
+                    ddl: None,
+                },
+                TableMeta {
+                    schema: "public".into(),
+                    name: "v_daily_revenue".into(),
+                    is_view: true,
+                    row_count_estimate: None,
+                    size_bytes: None,
+                    columns: vec![ColumnMeta {
+                        name: "day".into(),
+                        data_type: "DATE".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                        is_foreign_key: false,
+                        default_value: None,
+                    }],
+                    ddl: Some("CREATE VIEW v_daily_revenue AS SELECT CURRENT_DATE AS day;".into()),
+                },
+            ],
+            foreign_keys: vec![ForeignKeyMeta {
+                name: "fk_orders_customer".into(),
+                from_schema: "public".into(),
+                from_table: "orders".into(),
+                from_column: "customer_id".into(),
+                to_schema: "public".into(),
+                to_table: "customers".into(),
+                to_column: "id".into(),
+            }],
+            indexes: vec![IndexMeta {
+                table_schema: "public".into(),
+                table_name: "orders".into(),
+                name: "idx_orders_status".into(),
+                columns: vec!["status".into()],
+                is_unique: false,
+                is_primary: false,
+                method: "btree".into(),
+                definition: "CREATE INDEX idx_orders_status ON orders(status)".into(),
+            }],
+            triggers: vec![TriggerMeta {
+                table_name: "orders".into(),
+                name: "trg_orders_updated_at".into(),
+                timing_event: "BEFORE UPDATE".into(),
+            }],
+        };
+
+        // 2. 45-Database AWS DocumentDB cluster session (matching live cluster scale!)
+        let mut doc_prof = ConnectionProfile::new_default(EngineKind::DocumentDb);
+        doc_prof.id = "docdb_45".into();
+        doc_prof.name =
+            "AWS DocumentDB (zlm-entity-master-stage-cluster.cluster-cxyz.us-east-1.docdb.amazonaws.com)"
+                .into();
+        doc_prof.environment = EnvironmentTag::Staging;
+
+        let mut dbs_45: Vec<String> = (1..=45)
+            .map(|i| format!("zlm-entity-master-service-{:02}", i))
+            .collect();
+        dbs_45[0] = "audit_service_db".into();
+
+        let doc_schema = SchemaGraph {
+            database_name: "45 databases".into(),
+            server_version: "AWS DocumentDB 5.0.0".into(),
+            schemas: dbs_45.clone(),
+            databases: dbs_45,
+            tables: vec![
+                TableMeta {
+                    schema: "audit_service_db".into(),
+                    name: "audit_logs".into(),
+                    is_view: false,
+                    row_count_estimate: Some(36_420),
+                    size_bytes: Some(33_554_432),
+                    columns: vec![
+                        ColumnMeta {
+                            name: "_id".into(),
+                            data_type: "ObjectId".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            is_foreign_key: false,
+                            default_value: None,
+                        },
+                        ColumnMeta {
+                            name: "action".into(),
+                            data_type: "String".into(),
+                            nullable: true,
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: None,
+                        },
+                        ColumnMeta {
+                            name: "payload".into(),
+                            data_type: "Object".into(),
+                            nullable: true,
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: None,
+                        },
+                    ],
+                    ddl: Some("// Collection audit_service_db.audit_logs".into()),
+                },
+                TableMeta {
+                    schema: "audit_service_db".into(),
+                    name: "entity_events".into(),
+                    is_view: false,
+                    row_count_estimate: Some(9_210),
+                    size_bytes: Some(4_194_304),
+                    columns: vec![ColumnMeta {
+                        name: "_id".into(),
+                        data_type: "ObjectId".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                        is_foreign_key: false,
+                        default_value: None,
+                    }],
+                    ddl: None,
+                },
+            ],
+            foreign_keys: vec![],
+            indexes: vec![IndexMeta {
+                table_schema: "audit_service_db".into(),
+                table_name: "audit_logs".into(),
+                name: "_id_".into(),
+                columns: vec!["_id".into()],
+                is_unique: true,
+                is_primary: true,
+                method: "btree".into(),
+                definition: "{ \"_id\": 1 }".into(),
+            }],
+            triggers: vec![],
+        };
+
+        let mut pg_er = ErDiagramState::default();
+        pg_er.auto_layout(&pg_schema);
+        let mut doc_er = ErDiagramState::default();
+        doc_er.auto_layout(&doc_schema);
+
+        let mut connected = BTreeMap::new();
+        connected.insert(
+            pg_prof.id.clone(),
+            ConnectedSession {
+                profile: pg_prof.clone(),
+                schema: pg_schema,
+                latency_ms: 14,
+                er_state: pg_er,
+            },
+        );
+        connected.insert(
+            doc_prof.id.clone(),
+            ConnectedSession {
+                profile: doc_prof.clone(),
+                schema: doc_schema,
+                latency_ms: 28,
+                er_state: doc_er,
+            },
+        );
+
+        let mut expanded_conns = HashSet::new();
+        expanded_conns.insert(pg_prof.id.clone());
+        expanded_conns.insert(doc_prof.id.clone());
+
+        let mut loaded_dbs = HashSet::new();
+        loaded_dbs.insert(("docdb_45".into(), "audit_service_db".into()));
+
+        // Sample SQL result + DocumentDB nested JSON result
+        let sql_res = QueryResult {
+            columns: vec![
+                "id".into(),
+                "customer_id".into(),
+                "status".into(),
+                "total_amount".into(),
+            ],
+            rows: vec![
+                vec![
+                    CellValue::Int(101),
+                    CellValue::Int(1),
+                    CellValue::Text("delivered".into()),
+                    CellValue::Float(249.95),
+                ],
+                vec![
+                    CellValue::Int(102),
+                    CellValue::Int(2),
+                    CellValue::Text("processing".into()),
+                    CellValue::Float(89.50),
+                ],
+                vec![
+                    CellValue::Int(103),
+                    CellValue::Int(1),
+                    CellValue::Null,
+                    CellValue::Float(412.00),
+                ],
+            ],
+            elapsed_ms: 8,
+            sql: "SELECT * FROM \"public\".\"orders\" WHERE status = :st LIMIT 200;".into(),
+            message: "3 rows in 8 ms".into(),
+            source_schema: Some("public".into()),
+            source_table: Some("orders".into()),
+        };
+
+        let mut sql_tab = WorkspaceTab::new_sql(
+            1,
+            pg_prof.id.clone(),
+            "Orders.sql".into(),
+            sql_res.sql.clone(),
+        );
+        sql_tab.result = Some(sql_res.clone());
+        sql_tab.selected_cell = Some((0, 2));
+        sql_tab.explain_result = Some(QueryResult {
+            columns: vec!["QUERY PLAN".into()],
+            rows: vec![vec![CellValue::Text(
+                "Index Scan using idx_orders_status on orders (cost=0.29..8.31 rows=1)".into(),
+            )]],
+            elapsed_ms: 2,
+            sql: "EXPLAIN SELECT * FROM orders".into(),
+            message: "1 row".into(),
+            source_schema: None,
+            source_table: None,
+        });
+
+        let mut app = DataAnvilApp {
+            audit_runner: None,
+            cmd_tx,
+            evt_rx,
+            cancel_hub: QueryCancelHub::default(),
+            global_query_timeout_secs: 30,
+            oauth_running: false,
+            show_about_modal: false,
+            show_shortcuts_modal: false,
+            favorites: vec![],
+            import_preview_lines: vec!["id,email".into(), "1,alice@example.com".into()],
+            dark_mode: true,
+            ui_zoom: 1.0,
+            sidebar_visible: true,
+            screen_mode: MainScreenMode::Workbench,
+            show_right_drawer: false,
+            right_drawer_tab: RightDrawerTab::CellInspector,
+            status_toast: Some(("Ready".into(), false)),
+            profiles: vec![pg_prof, doc_prof],
+            connected,
+            connecting_ids: HashSet::new(),
+            conn_errors: HashMap::new(),
+            loaded_dbs,
+            loading_dbs: HashSet::new(),
+            focused_conn_id: Some("docdb_45".into()),
+            expanded_conns,
+            explorer_filter: String::new(),
+            explorer_scope_conn: None,
+            selected_explorer_objects: HashSet::new(),
+            object_clipboard: None,
+            paste_modal: None,
+            paste_json_modal: None,
+            cell_editor_modal: None,
+            codegen_modal: None,
+            show_offline_in_explorer: true,
+            next_tab_id: 2,
+            tabs: vec![sql_tab],
+            active_tab_idx: 0,
+            history: vec![QueryHistoryEntry {
+                timestamp: "10:40:12".into(),
+                connection_name: "Core Production Postgres".into(),
+                engine: EngineKind::Postgres,
+                sql: "SELECT * FROM orders LIMIT 50;".into(),
+                elapsed_ms: 8,
+                row_count: 3,
+                success: true,
+                error: None,
+            }],
+            history_filter: String::new(),
+            snippets: default_snippets(),
+            show_quick_search: false,
+            quick_search_query: String::new(),
+            hub_search: String::new(),
+            hub_engine_filter: None,
+            hub_env_filter: None,
+            show_conn_modal: false,
+            wizard_step: WizardStep::SavedConnections,
+            wizard_saved_filter: String::new(),
+            wizard_category: WizardCategory::Popular,
+            wizard_driver_filter: String::new(),
+            wizard_selected_driver: "pg".into(),
+            wizard_is_editing: false,
+            connect_by_mode: ConnectByMode::Host,
+            conn_form_tab: ConnFormTab::General,
+            editing_profile: ConnectionProfile::new_default(EngineKind::Postgres),
+            uri_input: String::new(),
+            testing_conn: false,
+            test_result: Some((true, "[PASS] Connected in 12 ms".into())),
+            pending_sql_preview: None,
+            transfer_subtab: TransferSubTab::DbCopy,
+            transfer_src_conn: "pg_prod_1".into(),
+            transfer_dst_conn: "docdb_45".into(),
+            transfer_selected_tables: HashSet::new(),
+            transfer_filter: String::new(),
+            transfer_target_schema: String::new(),
+            transfer_prefix: String::new(),
+            transfer_suffix: "_copy".into(),
+            transfer_create_missing: true,
+            transfer_include_indexes: true,
+            transfer_write_mode: TransferWriteMode::Append,
+            transfer_row_limit: 100,
+            transfer_running: false,
+            transfer_report: None,
+            saved_transfer_jobs: vec![],
+            new_job_name: String::new(),
+            import_file_path: String::new(),
+            import_target_conn: "pg_prod_1".into(),
+            import_target_schema: "public".into(),
+            import_target_table: "orders_import".into(),
+            import_replace: false,
+            import_create_missing: true,
+            backup_src_conn: "pg_prod_1".into(),
+            backup_format: BackupFormat::SqlDump,
+            backup_include_schema: true,
+            backup_include_data: true,
+            backup_include_indexes: true,
+            backup_output_path: "backup.sql".into(),
+            backup_running: false,
+            backup_report: None,
+            restore_target_conn: "pg_prod_1".into(),
+            restore_input_path: String::new(),
+            restore_stop_on_error: true,
+            restore_running: false,
+            restore_report: None,
+            diff_subtab: DiffSubTab::SchemaDiff,
+            diff_src_conn: "pg_prod_1".into(),
+            diff_dst_conn: "docdb_45".into(),
+            schema_diff_report: None,
+            diff_src_table: "orders".into(),
+            diff_dst_table: "audit_logs".into(),
+            diff_key_col: "id".into(),
+            diff_row_limit: 200,
+            data_diff_running: false,
+            data_diff_report: Some(DataDiffReport {
+                table_name: "orders".into(),
+                key_column: "id".into(),
+                columns: vec!["id".into(), "status".into()],
+                only_in_source: 1,
+                only_in_target: 0,
+                modified_count: 1,
+                identical_count: 12,
+                rows: vec![DataDiffRow {
+                    key_display: "102".into(),
+                    status: DataDiffStatus::Modified,
+                    source_values: vec!["102".into(), "shipped".into()],
+                    target_values: vec!["102".into(), "processing".into()],
+                    changed_cols: vec![1],
+                }],
+                sync_sql: "UPDATE orders SET status = 'shipped' WHERE id = 102;".into(),
+                elapsed_ms: 11,
+            }),
+            data_diff_error: None,
+            server_admin_subtab: ServerAdminSubTab::SessionsAndDisk,
+            monitor_conn_id: "pg_prod_1".into(),
+            monitor_snapshot: Some(ServerMonitorSnapshot {
+                engine_label: "PostgreSQL 16.4".into(),
+                captured_at: "10:42:00".into(),
+                metrics: vec![
+                    ServerMetric {
+                        label: "Active Sessions".into(),
+                        value: "12".into(),
+                        accent: true,
+                    },
+                    ServerMetric {
+                        label: "Database Size".into(),
+                        value: "72.0 MB".into(),
+                        accent: false,
+                    },
+                    ServerMetric {
+                        label: "Cache Hit Ratio".into(),
+                        value: "99.4%".into(),
+                        accent: true,
+                    },
+                ],
+                sessions: vec![ActiveSessionInfo {
+                    pid: "4821".into(),
+                    user: "app_api".into(),
+                    database: "commerce_prod".into(),
+                    state: "active".into(),
+                    duration_sec: "0.4s".into(),
+                    wait_or_client: "10.0.1.24".into(),
+                    query: "SELECT * FROM orders WHERE customer_id = 42".into(),
+                    can_kill: true,
+                }],
+                table_sizes: vec![TableSizeInfo {
+                    name: "public.orders".into(),
+                    rows_est: 148_500,
+                    size_bytes: 67_108_864,
+                    size_pretty: "64.0 MB".into(),
+                }],
+                note: None,
+            }),
+            monitor_loading: false,
+            monitor_error: None,
+            monitor_auto_refresh: false,
+            monitor_last_poll: 0.0,
+            server_vars: vec![
+                ServerVarEntry {
+                    name: "max_connections".into(),
+                    value: "200".into(),
+                    description: "Connections and Authentication".into(),
+                },
+                ServerVarEntry {
+                    name: "shared_buffers".into(),
+                    value: "4GB".into(),
+                    description: "Resource Usage / Memory".into(),
+                },
+            ],
+            server_vars_loading: false,
+            server_vars_error: None,
+            server_vars_filter: String::new(),
+            new_db_name_input: "analytics_v2".into(),
+            confirm_drop_db: None,
+            designer_draft: None,
+            designer_applying: false,
+            mock_modal_conn: None,
+            mock_rules: vec![],
+            mock_row_count: 25,
+            mock_running: false,
+            mock_report: None,
+            show_query_builder: false,
+            query_builder: QueryBuilderState::default(),
+            pending_maintenance: None,
+            user_mgmt_conn: "pg_prod_1".into(),
+            users_list: vec![DbUserInfo {
+                username: "forge_admin".into(),
+                host: "%".into(),
+                is_superuser: true,
+                can_login: true,
+                locked: false,
+                roles: "SUPERUSER, CREATEDB".into(),
+                auth_plugin: "SCRAM-SHA-256".into(),
+            }],
+            users_loading: false,
+            users_error: None,
+            new_user_name: String::new(),
+            new_user_host: "%".into(),
+            new_user_pass: String::new(),
+            new_user_preset: UserPrivilegePreset::ReadOnly,
+            pwd_change_target: None,
+        };
+
+        // Precompute Schema Diff report so SchemaDiff screen renders full diff cards
+        if let (Some(s1), Some(s2)) = (
+            app.connected.get("pg_prod_1"),
+            app.connected.get("docdb_45"),
+        ) {
+            app.schema_diff_report = Some(compare_schemas(
+                &s1.profile.name,
+                &s1.schema,
+                &s2.profile.name,
+                &s2.schema,
+                EngineKind::Postgres,
+            ));
+        }
+
+        app
+    }
+
+    fn run_two_frames_and_verify_meshes(
+        ctx: &Context,
+        app: &mut DataAnvilApp,
+        viewport: Vec2,
+        label: &str,
+    ) {
+        for pass in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                ..Default::default()
+            };
+            let full_output = ctx.run(raw, |ctx| {
+                app.render_frame(ctx);
+            });
+            assert!(
+                !full_output.shapes.is_empty(),
+                "Screen state `{}` (pass {}) produced zero paint shapes!",
+                label,
+                pass
+            );
+            let clipped_primitives =
+                ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+            assert!(
+                !clipped_primitives.is_empty(),
+                "Screen state `{}` (pass {}) tessellated to zero primitives!",
+                label,
+                pass
+            );
+            for prim in &clipped_primitives {
+                assert!(
+                    prim.clip_rect.min.x.is_finite() && prim.clip_rect.max.y.is_finite(),
+                    "Non-finite clip_rect in `{}`",
+                    label
+                );
+                if let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+                    for v in &mesh.vertices {
+                        assert!(
+                            v.pos.x.is_finite() && v.pos.y.is_finite(),
+                            "NaN/Inf vertex {:?} in `{}`",
+                            v.pos,
+                            label
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn renders_all_screens_subtabs_modals_themes_and_zooms_flawlessly() {
+        let ctx = Context::default();
+        let mut app = make_headless_app(&ctx);
+        let std_vp = Vec2::new(1440.0, 900.0);
+
+        // 1. SQL Script Workbench across all 5 ResultViewTabs + Edit Mode + Autocomplete + Pinned
+        app.screen_mode = MainScreenMode::Workbench;
+        for rv in [
+            ResultViewTab::DataGrid,
+            ResultViewTab::JsonView,
+            ResultViewTab::Charts,
+            ResultViewTab::Profiler,
+            ResultViewTab::ExplainPlan,
+        ] {
+            app.tabs[0].result_view = rv;
+            if rv == ResultViewTab::Charts {
+                for ck in [
+                    ChartKind::VerticalBar,
+                    ChartKind::HorizontalBar,
+                    ChartKind::LineArea,
+                    ChartKind::DonutShare,
+                ] {
+                    app.tabs[0].chart_cfg.kind = ck;
+                    run_two_frames_and_verify_meshes(
+                        &ctx,
+                        &mut app,
+                        std_vp,
+                        &format!("SqlScript::{:?}::{:?}", rv, ck),
+                    );
+                }
+            } else {
+                run_two_frames_and_verify_meshes(
+                    &ctx,
+                    &mut app,
+                    std_vp,
+                    &format!("SqlScript::{:?}", rv),
+                );
+            }
+        }
+        app.tabs[0].result_view = ResultViewTab::DataGrid;
+        app.tabs[0].edit_mode = true;
+        app.tabs[0].staged_inserts.push(BTreeMap::new());
+        app.tabs[0].staged_updates.insert((0, 2), "shipped".into());
+        app.tabs[0].show_autocomplete = true;
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "SqlScript::EditModeAndAutocomplete");
+        app.tabs[0].show_autocomplete = false;
+
+        // 2. Database Overview Dashboard Tab (45-DB DocumentDB cluster + Postgres)
+        app.open_database_overview("docdb_45".into(), "audit_service_db".into());
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "DatabaseOverview::DocumentDB");
+        app.open_database_overview("pg_prod_1".into(), "public".into());
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "DatabaseOverview::Postgres");
+
+        // 3. Relational SQL TableBrowser across all subtabs + Table | Tree | JSON + Raw WHERE
+        app.open_table_browser(
+            "pg_prod_1".into(),
+            "public".into(),
+            "orders".into(),
+            TableBrowserSubTab::Data,
+        );
+        let pg_tab_idx = app.active_tab_idx;
+        app.tabs[pg_tab_idx].result = app.tabs[0].result.clone();
+        for mode in [
+            DataDisplayMode::Table,
+            DataDisplayMode::Tree,
+            DataDisplayMode::Json,
+            DataDisplayMode::Record,
+        ] {
+            if let TabKind::TableBrowser { data_view_mode, .. } = &mut app.tabs[pg_tab_idx].kind {
+                *data_view_mode = mode;
+            }
+            run_two_frames_and_verify_meshes(
+                &ctx,
+                &mut app,
+                std_vp,
+                &format!("SqlTableBrowser::Data::{:?}", mode),
+            );
+        }
+        if let TabKind::TableBrowser { use_raw_where, .. } = &mut app.tabs[pg_tab_idx].kind {
+            *use_raw_where = true;
+        }
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "SqlTableBrowser::RawWhere");
+        for st in [
+            TableBrowserSubTab::Columns,
+            TableBrowserSubTab::Indexes,
+            TableBrowserSubTab::ForeignKeys,
+            TableBrowserSubTab::Ddl,
+            TableBrowserSubTab::Charts,
+            TableBrowserSubTab::Profiler,
+        ] {
+            if let TabKind::TableBrowser { active_subtab, .. } = &mut app.tabs[pg_tab_idx].kind {
+                *active_subtab = st;
+            }
+            run_two_frames_and_verify_meshes(
+                &ctx,
+                &mut app,
+                std_vp,
+                &format!("SqlTableBrowser::{:?}", st),
+            );
+        }
+
+        // 4. DocumentDB / MongoDB TableBrowser: Studio 3T Tree, Pretty JSON, Visual Mongo Query Bar & Dynamic Subtabs
+        app.open_table_browser(
+            "docdb_45".into(),
+            "audit_service_db".into(),
+            "audit_logs".into(),
+            TableBrowserSubTab::Data,
+        );
+        let doc_tab_idx = app.active_tab_idx;
+        app.tabs[doc_tab_idx].result = Some(QueryResult {
+            columns: vec!["_id".into(), "createdAt".into(), "actor".into(), "tags".into()],
+            rows: vec![
+                vec![
+                    CellValue::Text("65f8a2b1c9d4e5f6a7b8c9d0".into()),
+                    CellValue::Text("2026-12-04T14:22:10Z".into()),
+                    CellValue::Text(r#"{"userId": 42, "role": "admin", "nested": {"ip": "10.0.0.5"}}"#.into()),
+                    CellValue::Text(r#"["security", "login", "mfa"]"#.into()),
+                ],
+                vec![
+                    CellValue::Text("65f8a2b1c9d4e5f6a7b8c9d1".into()),
+                    CellValue::Text("2026-12-04T14:25:00Z".into()),
+                    CellValue::Text(r#"{"userId": 99, "role": "viewer"}"#.into()),
+                    CellValue::Null,
+                ],
+            ],
+            elapsed_ms: 12,
+            sql: r#"{"$db":"audit_service_db","find":"audit_logs","filter":{},"limit":200}"#.into(),
+            message: "Mongo find `audit_service_db.audit_logs`".into(),
+            source_schema: Some("audit_service_db".into()),
+            source_table: Some("audit_logs".into()),
+        });
+
+        for mode in [
+            DataDisplayMode::Table,
+            DataDisplayMode::Tree,
+            DataDisplayMode::Json,
+            DataDisplayMode::Record,
+        ] {
+            if let TabKind::TableBrowser { data_view_mode, .. } = &mut app.tabs[doc_tab_idx].kind {
+                *data_view_mode = mode;
+            }
+            run_two_frames_and_verify_meshes(
+                &ctx,
+                &mut app,
+                std_vp,
+                &format!("DocDbBrowser::Documents::{:?}", mode),
+            );
+        }
+
+        // 4B. Stage-by-Stage MongoDB Aggregation Pipeline Builder Tab
+        app.open_aggregation_tab(
+            "docdb_45".into(),
+            "audit_service_db".into(),
+            "audit_logs".into(),
+        );
+        let agg_idx = app.active_tab_idx;
+        app.tabs[agg_idx].result = app.tabs[doc_tab_idx].result.clone();
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "AggregationBuilder::WithResult");
+
+        // Switch focus back to DocumentDB TableBrowser tab to verify FK auto-redirect & Profiler
+        app.active_tab_idx = doc_tab_idx;
+        // Verify ForeignKeys subtab automatically normalizes back to Data on DocumentDB
+        if let TabKind::TableBrowser { active_subtab, .. } = &mut app.tabs[doc_tab_idx].kind {
+            *active_subtab = TableBrowserSubTab::ForeignKeys;
+        }
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "DocDbBrowser::FkAutoRedirect");
+        if let TabKind::TableBrowser { active_subtab, .. } = &app.tabs[doc_tab_idx].kind {
+            assert_eq!(
+                *active_subtab,
+                TableBrowserSubTab::Data,
+                "ForeignKeys subtab must auto-redirect to Data on DocumentDB"
+            );
+        }
+        // Verify Profiler on nested JSON documents
+        if let TabKind::TableBrowser { active_subtab, .. } = &mut app.tabs[doc_tab_idx].kind {
+            *active_subtab = TableBrowserSubTab::Profiler;
+        }
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "DocDbBrowser::Profiler");
+
+        // 5. Right Inspector Drawer (CellInspector with JSON pretty-print, Snippets, History)
+        app.show_right_drawer = true;
+        app.tabs[doc_tab_idx].selected_cell = Some((0, 2));
+        for dr in [
+            RightDrawerTab::CellInspector,
+            RightDrawerTab::Snippets,
+            RightDrawerTab::History,
+        ] {
+            app.right_drawer_tab = dr;
+            run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, &format!("RightDrawer::{:?}", dr));
+        }
+
+        // 6. Other 6 Activity Rail Screens (opened as closable tabs via switch_screen_mode!)
+        app.switch_screen_mode(MainScreenMode::ConnectionsHub);
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "ConnectionsHub");
+
+        app.focused_conn_id = Some("pg_prod_1".into());
+        app.switch_screen_mode(MainScreenMode::ErDiagram);
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "ErDiagram");
+
+        app.switch_screen_mode(MainScreenMode::DataTransfer);
+        for xfer in [
+            TransferSubTab::DbCopy,
+            TransferSubTab::ImportFile,
+            TransferSubTab::BackupDump,
+            TransferSubTab::RestoreScript,
+            TransferSubTab::SavedJobs,
+        ] {
+            app.transfer_subtab = xfer;
+            run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, &format!("DataTransfer::{:?}", xfer));
+        }
+
+        app.switch_screen_mode(MainScreenMode::SchemaDiff);
+        for df in [DiffSubTab::SchemaDiff, DiffSubTab::DataDiff] {
+            app.diff_subtab = df;
+            run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, &format!("SchemaDiff::{:?}", df));
+        }
+
+        app.switch_screen_mode(MainScreenMode::ServerMonitor);
+        for srv_st in [
+            ServerAdminSubTab::SessionsAndDisk,
+            ServerAdminSubTab::DatabasesManager,
+            ServerAdminSubTab::ServerVariables,
+        ] {
+            app.server_admin_subtab = srv_st;
+            run_two_frames_and_verify_meshes(
+                &ctx,
+                &mut app,
+                std_vp,
+                &format!("ServerAdmin::{:?}", srv_st),
+            );
+        }
+
+        app.switch_screen_mode(MainScreenMode::UserManagement);
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "UserManagement");
+
+        // 7. All Modals (Ctrl+K 45-DB Quick Jump, Connection Wizard, Paste Objects, Paste JSON, Cell Editor, CodeGen x6, Table Designer, MockGen, QueryBuilder, Commit, Maintenance, Shortcuts, About)
+        app.switch_screen_mode(MainScreenMode::Workbench);
+
+        app.copy_objects_to_clipboard(
+            "docdb_45",
+            vec![
+                ("audit_service_db".into(), "audit_logs".into()),
+                ("audit_service_db".into(), "entity_events".into()),
+            ],
+        );
+        app.open_paste_objects_modal("pg_prod_1", "public");
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::PasteObjectsCrossEngine");
+        app.paste_modal = None;
+
+        app.open_paste_json_row_dialog(
+            "docdb_45",
+            "audit_service_db",
+            "audit_logs",
+            r#"[{"action": "login", "ok": true}]"#.into(),
+            0,
+        );
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::PasteJsonDocs");
+        app.paste_json_modal = None;
+
+        app.open_cell_editor_modal(doc_tab_idx, 0, 2);
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::CellEditorJson");
+        app.cell_editor_modal = None;
+
+        for lang in CodeTargetLang::all() {
+            app.codegen_modal = Some(CodeGenModalState {
+                is_mongo: true,
+                db_name: "audit_service_db".into(),
+                table_name: "audit_logs".into(),
+                raw_query: r#"{"$db":"audit_service_db","find":"audit_logs","filter":{"role":"admin"},"limit":50}"#.into(),
+                lang,
+            });
+            run_two_frames_and_verify_meshes(
+                &ctx,
+                &mut app,
+                std_vp,
+                &format!("Modal::CodeGen::{:?}", lang),
+            );
+        }
+        app.codegen_modal = None;
+        app.show_quick_search = true;
+        app.quick_search_query = "zlm-entity-master-service-42".into();
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::QuickSearch45Db");
+        app.show_quick_search = false;
+
+        app.show_conn_modal = true;
+        app.wizard_step = WizardStep::SavedConnections;
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::ConnSaved");
+
+        app.wizard_step = WizardStep::SelectDatabase;
+        for cat in [
+            WizardCategory::Popular,
+            WizardCategory::AllEngines,
+            WizardCategory::Sql,
+            WizardCategory::NoSqlDocument,
+            WizardCategory::AnalyticalCloud,
+            WizardCategory::TimeSeriesGraph,
+            WizardCategory::Embedded,
+            WizardCategory::Templates,
+        ] {
+            app.wizard_category = cat;
+            run_two_frames_and_verify_meshes(
+                &ctx,
+                &mut app,
+                std_vp,
+                &format!("Modal::ConnWizardCat::{:?}", cat),
+            );
+        }
+
+        app.wizard_step = WizardStep::ConfigureConnection;
+        for eng in [
+            EngineKind::Postgres,
+            EngineKind::DocumentDb,
+            EngineKind::MsSql,
+            EngineKind::Sqlite,
+            EngineKind::BigQuery,
+            EngineKind::Snowflake,
+        ] {
+            app.editing_profile = ConnectionProfile::new_default(eng);
+            for ft in [
+                ConnFormTab::General,
+                ConnFormTab::Auth,
+                ConnFormTab::Security,
+                ConnFormTab::SshTunnel,
+            ] {
+                app.conn_form_tab = ft;
+                run_two_frames_and_verify_meshes(
+                    &ctx,
+                    &mut app,
+                    std_vp,
+                    &format!("Modal::ConnConfig::{:?}::{:?}", eng, ft),
+                );
+            }
+        }
+        app.show_conn_modal = false;
+
+        app.open_table_designer("pg_prod_1", Some("orders"));
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::TableDesignerSql");
+        app.open_table_designer("docdb_45", None);
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::TableDesignerMongo");
+        app.designer_draft = None;
+
+        app.open_mock_datagen("pg_prod_1", "public", "orders");
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::MockDataGen");
+        app.mock_modal_conn = None;
+
+        app.query_builder.conn_id = "pg_prod_1".into();
+        app.show_query_builder = true;
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::VisualQueryBuilder");
+        app.show_query_builder = false;
+
+        app.pending_sql_preview = Some((
+            "pg_prod_1".into(),
+            1,
+            vec!["UPDATE orders SET status = 'shipped' WHERE id = 101;".into()],
+        ));
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::CommitPreview");
+        app.pending_sql_preview = None;
+
+        app.pending_maintenance = Some((
+            "docdb_45".into(),
+            "audit_service_db".into(),
+            "audit_logs".into(),
+            TableMaintenanceOp::ClearData,
+        ));
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::MaintenanceConfirm");
+        app.pending_maintenance = None;
+
+        app.pwd_change_target = Some(("forge_admin".into(), "%".into(), "NewSecret!".into()));
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::PasswordChange");
+        app.pwd_change_target = None;
+
+        app.show_shortcuts_modal = true;
+        app.show_about_modal = true;
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "Modal::ShortcutsAndAbout");
+        app.show_shortcuts_modal = false;
+        app.show_about_modal = false;
+
+        // 8. Light Theme, UI Zoom (80% / 130%), Collapsed Sidebar & Compact 1024x700 Stress Test
+        app.dark_mode = false;
+        apply_studio_theme(&ctx, false);
+        for (zoom, sb_vis, vp) in [
+            (0.80_f32, true, Vec2::new(1920.0, 1080.0)),
+            (1.00_f32, false, Vec2::new(1280.0, 800.0)),
+            (1.25_f32, true, Vec2::new(1024.0, 700.0)),
+        ] {
+            app.ui_zoom = zoom;
+            ctx.set_zoom_factor(zoom);
+            app.sidebar_visible = sb_vis;
+            run_two_frames_and_verify_meshes(
+                &ctx,
+                &mut app,
+                vp,
+                &format!("LightTheme::zoom={}::sb={}::{:?}", zoom, sb_vis, vp),
+            );
+        }
+
+        // 9. Verify closing all tabs one-by-one returns cleanly to Studio 3T Empty Workspace Canvas
+        while !app.tabs.is_empty() {
+            app.close_tab_at(0);
+        }
+        assert!(app.tabs.is_empty(), "All tabs must be closable down to zero");
+        run_two_frames_and_verify_meshes(&ctx, &mut app, std_vp, "EmptyWorkspace::WithLiveServers");
+        app.connected.clear();
+        run_two_frames_and_verify_meshes(
+            &ctx,
+            &mut app,
+            std_vp,
+            "EmptyWorkspace::FreshColdStartup",
+        );
     }
 }

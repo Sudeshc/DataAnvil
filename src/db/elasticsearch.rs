@@ -218,6 +218,7 @@ impl ElasticsearchClient {
             database_name: cluster_name.clone(),
             server_version: format!("{} {}", dist, ver_num),
             databases: vec![cluster_name],
+            schemas: Vec::new(),
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),

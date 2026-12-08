@@ -131,7 +131,8 @@ pub fn docker_dev_profiles() -> Vec<ConnectionProfile> {
     mg.environment = EnvironmentTag::Development;
     mg.host = "127.0.0.1".into();
     mg.port = 27019;
-    mg.database = "dataanvil_demo".into();
+    mg.database = String::new(); // Multi-DB cluster discovery (dataanvil_demo, analytics_db, audit_db)
+    mg.auth.auth_source = "admin".into();
     mg.username = "forge".into();
     mg.password = "ForgePass123!".into();
     mg.ssl_mode = SslMode::Disable;

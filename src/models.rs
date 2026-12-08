@@ -305,6 +305,34 @@ impl EngineKind {
         )
     }
 
+    /// Engines with a 2-level hierarchy: Server -> Database -> Schema -> Tables/Views.
+    pub fn has_two_level_db_schema(self) -> bool {
+        self.is_postgres_wire()
+            || self.is_tds_wire()
+            || matches!(
+                self,
+                EngineKind::Oracle
+                    | EngineKind::Snowflake
+                    | EngineKind::Databricks
+                    | EngineKind::DuckDb
+            )
+    }
+
+    /// Engines with a 1-level multi-database/schema hierarchy: Server -> Database/Schema -> Objects.
+    pub fn is_multi_db_flat_schema(self) -> bool {
+        self.is_mysql_wire()
+            || self.is_mongo_wire()
+            || matches!(
+                self,
+                EngineKind::ClickHouse
+                    | EngineKind::BigQuery
+                    | EngineKind::Cassandra
+                    | EngineKind::InfluxDb
+                    | EngineKind::Trino
+                    | EngineKind::CouchDb
+            )
+    }
+
     pub fn quote_ident(self, ident: &str) -> String {
         if self.is_mysql_wire()
             || matches!(
@@ -607,24 +635,14 @@ impl ConnectionProfile {
             },
             port: engine.default_port(),
             database: match engine {
-                EngineKind::Postgres
-                | EngineKind::AuroraPostgres
-                | EngineKind::Supabase
-                | EngineKind::Neon
-                | EngineKind::AlloyDb
-                | EngineKind::Greenplum
-                | EngineKind::TimescaleDb => "postgres".to_string(),
-                EngineKind::YugabyteDb => "yugabyte".to_string(),
-                EngineKind::QuestDb => "qdb".to_string(),
-                EngineKind::CockroachDb | EngineKind::ClickHouse => "default".to_string(),
-                EngineKind::Redshift => "dev".to_string(),
-                EngineKind::MsSql | EngineKind::AzureSql => "master".to_string(),
                 EngineKind::Oracle => "FREEPDB1".to_string(),
                 EngineKind::Trino => "memory/default".to_string(),
                 EngineKind::Neo4j => "neo4j".to_string(),
-                EngineKind::MongoDb | EngineKind::DocumentDb => String::new(),
                 EngineKind::Redis => "0".to_string(),
                 EngineKind::DynamoDb => "us-east-1".to_string(),
+                // Leave blank by default for PostgreSQL, MySQL, MSSQL, MongoDB, ClickHouse, etc.
+                // so the Explorer discovers and displays ALL databases & schemas unless the user
+                // explicitly chooses one in the connection profile!
                 _ => String::new(),
             },
             username: match engine {
@@ -925,6 +943,8 @@ pub struct SchemaGraph {
     pub database_name: String,
     pub server_version: String,
     pub databases: Vec<String>,
+    /// All user schemas in the active database (including empty ones, e.g. `public`, `dbo`, `analytics`).
+    pub schemas: Vec<String>,
     pub tables: Vec<TableMeta>,
     pub foreign_keys: Vec<ForeignKeyMeta>,
     pub indexes: Vec<IndexMeta>,
@@ -1064,6 +1084,10 @@ pub struct DataTransferSpec {
     pub target_suffix: String,
     pub create_if_missing: bool,
     pub include_indexes: bool,
+    #[serde(default = "default_true_ws")]
+    pub copy_data: bool,
+    #[serde(default)]
+    pub custom_target_names: std::collections::HashMap<String, String>,
     pub write_mode: TransferWriteMode,
     pub row_limit_per_table: usize, // 0 = all rows
 }
@@ -1356,6 +1380,13 @@ pub struct TableSizeInfo {
     pub size_pretty: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ServerVarEntry {
+    pub name: String,
+    pub value: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ServerMonitorSnapshot {
     pub engine_label: String,
@@ -1549,6 +1580,10 @@ pub struct SavedWorkspaceState {
     pub dark_mode: bool,
     #[serde(default = "default_query_timeout_secs")]
     pub global_query_timeout_secs: u64,
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: f32,
+    #[serde(default = "default_true_ws")]
+    pub sidebar_visible: bool,
     #[serde(default)]
     pub tabs: Vec<SavedTabState>,
     #[serde(default)]
@@ -1563,11 +1598,17 @@ fn default_true_ws() -> bool {
     true
 }
 
+fn default_ui_zoom() -> f32 {
+    1.0
+}
+
 impl Default for SavedWorkspaceState {
     fn default() -> Self {
         Self {
             dark_mode: true,
             global_query_timeout_secs: default_query_timeout_secs(),
+            ui_zoom: 1.0,
+            sidebar_visible: true,
             tabs: Vec::new(),
             active_tab_index: 0,
             favorites: Vec::new(),

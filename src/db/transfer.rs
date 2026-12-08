@@ -8,10 +8,196 @@ use serde_json::Value;
 
 /// Formats a qualified table identifier cleanly per engine.
 pub fn qualify_table(engine: EngineKind, schema: &str, table: &str) -> String {
-    if schema.is_empty() || engine.is_file_based() || engine.is_mongo_wire() {
+    if schema.is_empty() || engine.is_file_based() {
         engine.quote_ident(table)
     } else {
         format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(table))
+    }
+}
+
+/// Auto-judges SQL column metadata from sampled NoSQL documents or SQL query rows.
+///
+/// - Preserves exact relational `source_meta` types when the source already provides complete
+///   typed schema metadata covering all columns.
+/// - For schema-less NoSQL sources (MongoDB, DocumentDB, Redis, Elasticsearch, CouchDB, DynamoDB)
+///   or any dynamic fields missing from `source_meta`, scans all non-null values in `rows` to
+///   infer the tightest lossless type (`BOOLEAN`, `BIGINT`, `DOUBLE PRECISION`, `JSONB`, `TEXT`,
+///   or `LONGTEXT`) and auto-detects `_id` primary keys safely.
+/// - If a source collection is completely empty (0 rows & 0 fields), synthesizes a clean
+///   `(_id TEXT PRIMARY KEY, document JSONB)` schema so empty NoSQL collections transfer cleanly.
+pub fn infer_columns_from_rows(
+    col_names: &[String],
+    rows: &[Vec<CellValue>],
+    source_meta: &[ColumnMeta],
+    source_is_schemaless: bool,
+) -> Vec<ColumnMeta> {
+    if col_names.is_empty() {
+        if !source_meta.is_empty() && !source_is_schemaless {
+            return source_meta.to_vec();
+        }
+        return vec![
+            ColumnMeta {
+                name: "_id".into(),
+                data_type: "TEXT".into(),
+                nullable: false,
+                is_primary_key: true,
+                is_foreign_key: false,
+                default_value: None,
+            },
+            ColumnMeta {
+                name: "document".into(),
+                data_type: "JSONB".into(),
+                nullable: true,
+                is_primary_key: false,
+                is_foreign_key: false,
+                default_value: None,
+            },
+        ];
+    }
+
+    let mut out = Vec::with_capacity(col_names.len());
+    for (ci, col_name) in col_names.iter().enumerate() {
+        let meta_match = source_meta
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(col_name));
+
+        // For strongly-typed relational SQL sources, keep their declared metadata directly
+        if !source_is_schemaless {
+            if let Some(m) = meta_match {
+                out.push(m.clone());
+                continue;
+            }
+        }
+
+        // Auto-judge column type from actual document/row values
+        let mut has_bool = false;
+        let mut has_int = false;
+        let mut has_float = false;
+        let mut has_json = false;
+        let mut has_text = false;
+        let mut has_null = false;
+        let mut max_text_len = 0usize;
+        let mut seen_vals = std::collections::HashSet::new();
+        let mut all_unique = true;
+        let mut non_null_count = 0usize;
+
+        for row in rows {
+            match row.get(ci).unwrap_or(&CellValue::Null) {
+                CellValue::Null => has_null = true,
+                CellValue::Bool(b) => {
+                    has_bool = true;
+                    non_null_count += 1;
+                    if !seen_vals.insert(b.to_string()) {
+                        all_unique = false;
+                    }
+                }
+                CellValue::Int(n) => {
+                    has_int = true;
+                    non_null_count += 1;
+                    if !seen_vals.insert(n.to_string()) {
+                        all_unique = false;
+                    }
+                }
+                CellValue::Float(f) => {
+                    has_float = true;
+                    non_null_count += 1;
+                    if !seen_vals.insert(f.to_string()) {
+                        all_unique = false;
+                    }
+                }
+                CellValue::Text(s) => {
+                    non_null_count += 1;
+                    max_text_len = max_text_len.max(s.len());
+                    if !seen_vals.insert(s.clone()) {
+                        all_unique = false;
+                    }
+                    let t = s.trim();
+                    if ((t.starts_with('{') && t.ends_with('}'))
+                        || (t.starts_with('[') && t.ends_with(']')))
+                        && serde_json::from_str::<Value>(t).is_ok()
+                    {
+                        has_json = true;
+                    } else {
+                        has_text = true;
+                    }
+                }
+                CellValue::Bytes(b) => {
+                    has_text = true;
+                    non_null_count += 1;
+                    max_text_len = max_text_len.max(b.len());
+                    all_unique = false;
+                }
+            }
+        }
+
+        let inferred_type = if non_null_count == 0 {
+            // Fall back to declared hint if available, else TEXT
+            meta_match
+                .map(|m| m.data_type.clone())
+                .unwrap_or_else(|| "TEXT".into())
+        } else if has_bool && !has_int && !has_float && !has_json && !has_text {
+            "BOOLEAN".into()
+        } else if has_int && !has_bool && !has_float && !has_json && !has_text {
+            "BIGINT".into()
+        } else if (has_int || has_float) && !has_bool && !has_json && !has_text {
+            "DOUBLE PRECISION".into()
+        } else if has_json && !has_bool && !has_int && !has_float && !has_text {
+            "JSONB".into()
+        } else if max_text_len > 250 {
+            "LONGTEXT".into()
+        } else {
+            "TEXT".into()
+        };
+
+        let is_pk = col_name == "_id"
+            && non_null_count > 0
+            && !has_null
+            && all_unique
+            && max_text_len <= 180
+            && !has_json;
+
+        out.push(ColumnMeta {
+            name: col_name.clone(),
+            data_type: inferred_type,
+            nullable: !is_pk,
+            is_primary_key: is_pk,
+            is_foreign_key: false,
+            default_value: None,
+        });
+    }
+    out
+}
+
+/// Generates an idempotent `CREATE SCHEMA` / `CREATE DATABASE` statement if needed before table creation.
+pub fn build_create_schema_sql(target_engine: EngineKind, target_schema: &str) -> Option<String> {
+    let s = target_schema.trim();
+    if s.is_empty() || target_engine.is_file_based() || target_engine.is_document_store() {
+        return None;
+    }
+    if target_engine.is_postgres_wire() {
+        if s.eq_ignore_ascii_case("public") {
+            return None;
+        }
+        Some(format!(
+            "CREATE SCHEMA IF NOT EXISTS {};",
+            target_engine.quote_ident(s)
+        ))
+    } else if target_engine.is_tds_wire() {
+        if s.eq_ignore_ascii_case("dbo") {
+            return None;
+        }
+        Some(format!(
+            "IF SCHEMA_ID(N'{}') IS NULL EXEC(N'CREATE SCHEMA {}');",
+            s.replace('\'', "''"),
+            target_engine.quote_ident(s).replace('\'', "''")
+        ))
+    } else if target_engine.is_mysql_wire() || target_engine == EngineKind::ClickHouse {
+        Some(format!(
+            "CREATE DATABASE IF NOT EXISTS {};",
+            target_engine.quote_ident(s)
+        ))
+    } else {
+        None
     }
 }
 
@@ -26,12 +212,13 @@ pub fn map_column_type(src_type: &str, target: EngineKind) -> String {
         || up.contains("NUM");
     let is_bool = up.contains("BOOL") || up == "BIT";
     let is_date = up.contains("TIMESTAMP") || up.contains("DATETIME") || up == "DATE";
-    let is_json = up.contains("JSON") || up.contains("DOC") || up.contains("ARRAY");
+    let is_json = up.contains("JSON") || up.contains("DOC") || up.contains("ARRAY") || up.contains("OBJECT");
+    let is_long_text = up.contains("LONGTEXT") || up.contains("CLOB") || up == "TEXT" || up.contains("MAX");
 
     if target.is_postgres_wire() {
         if is_bool {
             "BOOLEAN".into()
-        } else if is_int {
+        } else if is_int && !is_long_text {
             "BIGINT".into()
         } else if is_float {
             "DOUBLE PRECISION".into()
@@ -43,31 +230,31 @@ pub fn map_column_type(src_type: &str, target: EngineKind) -> String {
     } else if target.is_mysql_wire() {
         if is_bool {
             "TINYINT(1)".into()
-        } else if is_int {
+        } else if is_int && !is_long_text {
             "BIGINT".into()
         } else if is_float {
             "DOUBLE".into()
         } else if is_date {
             "VARCHAR(64)".into()
-        } else if is_json {
-            "TEXT".into()
+        } else if is_json || is_long_text {
+            "LONGTEXT".into()
         } else {
-            "VARCHAR(255)".into()
+            "TEXT".into()
         }
     } else if target.is_tds_wire() {
         if is_bool {
             "BIT".into()
-        } else if is_int {
+        } else if is_int && !is_long_text {
             "BIGINT".into()
         } else if is_float {
             "FLOAT".into()
         } else {
-            "NVARCHAR(450)".into()
+            "NVARCHAR(MAX)".into()
         }
     } else if target == EngineKind::ClickHouse {
         if is_bool {
             "Nullable(Bool)".into()
-        } else if is_int {
+        } else if is_int && !is_long_text {
             "Nullable(Int64)".into()
         } else if is_float {
             "Nullable(Float64)".into()
@@ -76,7 +263,7 @@ pub fn map_column_type(src_type: &str, target: EngineKind) -> String {
         }
     } else {
         // SQLite / DuckDB / generic SQL
-        if is_int {
+        if is_int && !is_long_text {
             "INTEGER".into()
         } else if is_float {
             "REAL".into()
@@ -99,9 +286,13 @@ pub fn build_create_table_sql(
 
     for col in columns {
         let mut ty = map_column_type(&col.data_type, target_engine);
-        // MySQL requires bounded key length for PK/indexed text columns
-        if target_engine.is_mysql_wire() && col.is_primary_key && ty == "TEXT" {
-            ty = "VARCHAR(191)".into();
+        // MySQL & SQL Server require bounded key lengths for PK columns (not TEXT/LONGTEXT/NVARCHAR(MAX))
+        if col.is_primary_key {
+            if target_engine.is_mysql_wire() && (ty == "TEXT" || ty == "LONGTEXT") {
+                ty = "VARCHAR(191)".into();
+            } else if target_engine.is_tds_wire() && ty == "NVARCHAR(MAX)" {
+                ty = "NVARCHAR(255)".into();
+            }
         }
         let null_sql = if col.is_primary_key { " NOT NULL" } else { "" };
         defs.push(format!("  {} {}{}", target_engine.quote_ident(&col.name), ty, null_sql));
@@ -410,7 +601,45 @@ mod tests {
 
         let my_ddl = build_create_table_sql(EngineKind::MySql, "demo", "users_copy", &cols);
         assert!(my_ddl.contains("`demo`.`users_copy`"));
-        assert!(my_ddl.contains("VARCHAR(255)"));
+        assert!(my_ddl.contains("LONGTEXT") || my_ddl.contains("TEXT"));
+
+        // Verify NoSQL document auto-schema inference (mixed types, nested JSON, _id PK, empty fallback)
+        let doc_cols = vec![
+            "_id".into(),
+            "total_usd".into(),
+            "active".into(),
+            "items".into(),
+            "notes".into(),
+        ];
+        let doc_rows = vec![
+            vec![
+                CellValue::Text("6b13f87813a768400c0c3405".into()),
+                CellValue::Int(1299),
+                CellValue::Bool(true),
+                CellValue::Text(r#"[{"sku":"A1"}]"#.into()),
+                CellValue::Text("hello".into()),
+            ],
+            vec![
+                CellValue::Text("6b13f87813a768400c0c3406".into()),
+                CellValue::Float(49.95),
+                CellValue::Null,
+                CellValue::Text(r#"[{"sku":"B2"}]"#.into()),
+                CellValue::Null,
+            ],
+        ];
+        let inferred = infer_columns_from_rows(&doc_cols, &doc_rows, &[], true);
+        assert_eq!(inferred.len(), 5);
+        assert!(inferred[0].is_primary_key); // _id unique non-null -> PK
+        assert_eq!(inferred[1].data_type, "DOUBLE PRECISION"); // int + float widened
+        assert_eq!(inferred[2].data_type, "BOOLEAN");
+        assert_eq!(inferred[3].data_type, "JSONB");
+        assert_eq!(inferred[4].data_type, "TEXT");
+        let pg_from_mongo = build_create_table_sql(EngineKind::Postgres, "public", "orders", &inferred);
+        assert!(pg_from_mongo.contains("\"items\" JSONB"));
+        assert!(pg_from_mongo.contains("PRIMARY KEY (\"_id\")"));
+        assert!(build_create_schema_sql(EngineKind::Postgres, "mongo_import")
+            .unwrap()
+            .contains("CREATE SCHEMA IF NOT EXISTS \"mongo_import\""));
 
         let ix = IndexMeta {
             name: "idx_email".into(),
