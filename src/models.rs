@@ -305,17 +305,20 @@ impl EngineKind {
         )
     }
 
+    /// Engines with a 3-level JDBC hierarchy: Server -> Catalog -> Schema -> Tables/Views -> Columns
+    /// (all lazy-loaded on expand just like DBeaver/DataGrip JDBC drivers!).
+    pub fn is_three_level_catalog_engine(self) -> bool {
+        matches!(
+            self,
+            EngineKind::Trino | EngineKind::Snowflake | EngineKind::Databricks
+        )
+    }
+
     /// Engines with a 2-level hierarchy: Server -> Database -> Schema -> Tables/Views.
     pub fn has_two_level_db_schema(self) -> bool {
         self.is_postgres_wire()
             || self.is_tds_wire()
-            || matches!(
-                self,
-                EngineKind::Oracle
-                    | EngineKind::Snowflake
-                    | EngineKind::Databricks
-                    | EngineKind::DuckDb
-            )
+            || matches!(self, EngineKind::Oracle | EngineKind::DuckDb)
     }
 
     /// Engines with a 1-level multi-database/schema hierarchy: Server -> Database/Schema -> Objects.
@@ -328,7 +331,6 @@ impl EngineKind {
                     | EngineKind::BigQuery
                     | EngineKind::Cassandra
                     | EngineKind::InfluxDb
-                    | EngineKind::Trino
                     | EngineKind::CouchDb
             )
     }
@@ -636,12 +638,11 @@ impl ConnectionProfile {
             port: engine.default_port(),
             database: match engine {
                 EngineKind::Oracle => "FREEPDB1".to_string(),
-                EngineKind::Trino => "memory/default".to_string(),
                 EngineKind::Neo4j => "neo4j".to_string(),
                 EngineKind::Redis => "0".to_string(),
                 EngineKind::DynamoDb => "us-east-1".to_string(),
-                // Leave blank by default for PostgreSQL, MySQL, MSSQL, MongoDB, ClickHouse, etc.
-                // so the Explorer discovers and displays ALL databases & schemas unless the user
+                // Leave blank by default for Trino, Snowflake, Databricks, PostgreSQL, MySQL, MSSQL, MongoDB, ClickHouse, etc.
+                // so the Explorer discovers and displays ALL catalogs/databases & schemas unless the user
                 // explicitly chooses one in the connection profile!
                 _ => String::new(),
             },
@@ -945,6 +946,8 @@ pub struct SchemaGraph {
     pub databases: Vec<String>,
     /// All user schemas in the active database (including empty ones, e.g. `public`, `dbo`, `analytics`).
     pub schemas: Vec<String>,
+    /// For 3-level JDBC catalog engines (Trino, Snowflake, Databricks): lazily loaded `catalog -> [schemas]`.
+    pub catalog_schemas: std::collections::BTreeMap<String, Vec<String>>,
     pub tables: Vec<TableMeta>,
     pub foreign_keys: Vec<ForeignKeyMeta>,
     pub indexes: Vec<IndexMeta>,

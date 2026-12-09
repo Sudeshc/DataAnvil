@@ -6,12 +6,22 @@ use crate::models::{
 };
 use serde_json::Value;
 
-/// Formats a qualified table identifier cleanly per engine.
+/// Formats a qualified table identifier cleanly per engine (supports 3-part `catalog.schema.table`).
 pub fn qualify_table(engine: EngineKind, schema: &str, table: &str) -> String {
     if schema.is_empty() || engine.is_file_based() {
         engine.quote_ident(table)
     } else {
-        format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(table))
+        let quoted_schema = schema
+            .split('.')
+            .filter(|seg| !seg.trim().is_empty())
+            .map(|seg| engine.quote_ident(seg.trim()))
+            .collect::<Vec<_>>()
+            .join(".");
+        if quoted_schema.is_empty() {
+            engine.quote_ident(table)
+        } else {
+            format!("{}.{}", quoted_schema, engine.quote_ident(table))
+        }
     }
 }
 
@@ -668,5 +678,14 @@ mod tests {
         assert_eq!(csv_cols, vec!["id", "name", "active"]);
         assert_eq!(csv_rows.len(), 2);
         assert_eq!(csv_rows[0][1].display_text(), "Alice, Inc.");
+
+        assert_eq!(
+            qualify_table(EngineKind::Trino, "iceberg_prod.analytics", "events"),
+            "\"iceberg_prod\".\"analytics\".\"events\""
+        );
+        assert_eq!(
+            qualify_table(EngineKind::Snowflake, "PROD_DB.PUBLIC", "ORDERS"),
+            "\"PROD_DB\".\"PUBLIC\".\"ORDERS\""
+        );
     }
 }

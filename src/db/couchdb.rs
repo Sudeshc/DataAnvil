@@ -241,6 +241,7 @@ impl CouchDbClient {
             },
             server_version: format!("CouchDB {}", ver),
             schemas: databases.clone(),
+            catalog_schemas: Default::default(),
             databases,
             tables,
             foreign_keys: Vec::new(),

@@ -2,6 +2,21 @@
 
 All notable changes to **DataAnvil** are documented in this file.
 
+## [1.2.1] - 2026-12-09
+
+### Added
+- **JDBC-Style Lazy Metadata & Production Trino `StatementClientV1` Driver**:
+  - Upgraded the Trino HTTP REST client (`src/db/extra_engines.rs`) to match `io.trino:trino-jdbc` `StatementClientV1`: adaptive backoff `nextUri` polling up to the configured query timeout, `Bearer`/`ApiKey`/Basic auth headers + `X-Trino-Source: DataAnvil`, `Accept-Encoding: identity`, chunked transfer decoding, `GET /v1/info` version discovery, and clean `DELETE nextUri` query cancellation on timeout.
+  - Replaced eager N×M schema/table scanning on Connect with true JDBC `DatabaseMetaData` lazy drill-down (`SHOW CATALOGS` on connect → `SHOW SCHEMAS` on catalog expand → `information_schema.tables` / `SHOW TABLES` on schema expand → `SHOW COLUMNS` / `DESCRIBE` on table expand) for **Trino**, **Snowflake**, **Databricks**, and **BigQuery** — allowing clusters with 10+ catalogs and 5,000+ tables to connect in milliseconds without timing out.
+  - **Resilient JDBC-Style Connect**: If initial metadata introspection times out or hits permission limits on a busy server, DataAnvil keeps the live connection open with a non-fatal warning toast so you can still execute SQL or click **Refresh**.
+- **Streamlined DBeaver / Studio 3T Explorer Object View**:
+  - Added a dedicated **3-level Catalog → Schema → Tables/Views → Columns** Explorer tree for Trino, Snowflake, and Databricks (supporting both `catalog/schema` and `catalog.schema` scoping and 3-part `"catalog"."schema"."table"` identifier quoting).
+  - Added **smooth 60fps pagination** (`Showing 120 / N  [+200]  [All]`) with filter-first narrowing for schemas containing thousands of tables.
+  - Tightened object tree density, styled inline row/size stats in muted monospace, and hid noisy empty `Indexes (0)` folders on engines without index metadata.
+
+### Fixed
+- **Trino Default Connection Database**: Left `Database` blank by default for new Trino profiles (previously hardcoded to `memory/default`) so all cluster catalogs are discovered automatically unless scoped.
+
 ## [1.2.0] - 2026-12-08
 
 ### Added

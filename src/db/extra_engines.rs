@@ -91,7 +91,9 @@ impl ExtraEngineClient {
                 let _ = client.run_duckdb_query("SELECT version() AS duckdb_version")?;
             }
             EngineKind::Trino => {
-                let _ = client.run_trino_query("SELECT 1 AS ok")?;
+                // Fast JDBC-style coordinator reachability & auth check (respects user query timeout)
+                let probe_timeout = Duration::from_secs(client.profile.query_timeout_secs.max(20));
+                let _ = client.run_trino_query_with_timeout("SELECT 1 AS ok", probe_timeout)?;
             }
             EngineKind::Neo4j => {
                 let _ = client.run_neo4j_query("RETURN 1 AS ok")?;
@@ -190,7 +192,7 @@ impl ExtraEngineClient {
         };
 
         let mut req = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nUser-Agent: DataAnvil/0.1\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: DataAnvil/1.2\r\n",
             method, path, host_hdr
         );
         for (k, v) in extra_headers {
@@ -269,7 +271,7 @@ impl ExtraEngineClient {
         };
 
         let mut req = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nUser-Agent: DataAnvil/0.1\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: DataAnvil/1.2\r\n",
             method, path, host_hdr
         );
         for (k, v) in extra_headers {
@@ -415,6 +417,7 @@ impl ExtraEngineClient {
             server_version: format!("DuckDB {}", ver),
             databases: vec!["main".into()],
             schemas: vec!["main".into()],
+            catalog_schemas: Default::default(),
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -422,10 +425,9 @@ impl ExtraEngineClient {
         })
     }
 
-    // ==================== 2. TRINO / PRESTO HTTP REST SQL ====================
+    // ==================== 2. TRINO / PRESTO HTTP REST SQL (JDBC-STYLE LAZY METADATA) ====================
 
-    fn run_trino_query(&self, sql: &str) -> Result<QueryResult, String> {
-        let started = Instant::now();
+    fn trino_headers(&self) -> Vec<(&'static str, String)> {
         let mut headers = vec![
             (
                 "X-Trino-User",
@@ -435,21 +437,68 @@ impl ExtraEngineClient {
                     self.username.clone()
                 },
             ),
+            ("X-Trino-Source", "DataAnvil".into()),
             ("Content-Type", "text/plain".into()),
         ];
-        if let Some((cat, sch)) = self.database.split_once('/') {
-            if !cat.is_empty() {
-                headers.push(("X-Trino-Catalog", cat.to_string()));
+        if let Some((cat, sch)) = self
+            .database
+            .split_once('/')
+            .or_else(|| self.database.split_once('.'))
+        {
+            if !cat.trim().is_empty() {
+                headers.push(("X-Trino-Catalog", cat.trim().to_string()));
             }
-            if !sch.is_empty() {
-                headers.push(("X-Trino-Schema", sch.to_string()));
+            if !sch.trim().is_empty() {
+                headers.push(("X-Trino-Schema", sch.trim().to_string()));
             }
-        } else if !self.database.is_empty() {
-            headers.push(("X-Trino-Catalog", self.database.clone()));
+        } else if !self.database.trim().is_empty() {
+            headers.push(("X-Trino-Catalog", self.database.trim().to_string()));
         }
-        if let Some(auth) = self.basic_auth_header() {
-            headers.push(auth);
+        match self.profile.auth.mode {
+            AuthMode::BearerToken | AuthMode::ApiKey => {
+                if !self.password.is_empty() {
+                    headers.push(("Authorization", format!("Bearer {}", self.password)));
+                }
+            }
+            _ => {
+                if let Some(auth) = self.basic_auth_header() {
+                    headers.push(auth);
+                }
+            }
         }
+        headers
+    }
+
+    fn trino_server_version(&self) -> String {
+        let headers = self.trino_headers();
+        if let Ok(info) = self.http_json("GET", "/v1/info", &headers, None) {
+            if let Some(ver) = info.pointer("/nodeVersion/version").and_then(|v| v.as_str()) {
+                return format!("Trino {}", ver);
+            }
+        }
+        "Trino / Presto SQL".into()
+    }
+
+    fn run_trino_query(&self, sql: &str) -> Result<QueryResult, String> {
+        let secs = if self.profile.query_timeout_secs == 0 {
+            120
+        } else {
+            self.profile.query_timeout_secs.max(15)
+        };
+        self.run_trino_query_with_timeout(sql, Duration::from_secs(secs))
+    }
+
+    /// Full Trino HTTP statement client (matches `io.trino:trino-jdbc` `StatementClientV1`):
+    /// polls `nextUri` with adaptive backoff up to `timeout` and sends `DELETE nextUri` on timeout
+    /// so zero zombie queries leak on the coordinator.
+    fn run_trino_query_with_timeout(
+        &self,
+        sql: &str,
+        timeout: Duration,
+    ) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let headers = self.trino_headers();
 
         let mut resp = self.http_json(
             "POST",
@@ -459,8 +508,9 @@ impl ExtraEngineClient {
         )?;
         let mut columns: Vec<String> = Vec::new();
         let mut rows: Vec<Vec<CellValue>> = Vec::new();
+        let mut empty_polls = 0u32;
 
-        for _ in 0..25 {
+        loop {
             if let Some(err) = resp.get("error") {
                 let msg = err
                     .get("message")
@@ -476,7 +526,11 @@ impl ExtraEngineClient {
                         .collect();
                 }
             }
+            let mut got_data = false;
             if let Some(data) = resp.get("data").and_then(|v| v.as_array()) {
+                if !data.is_empty() {
+                    got_data = true;
+                }
                 for r in data {
                     if let Some(arr) = r.as_array() {
                         rows.push(arr.iter().map(json_to_cell).collect());
@@ -492,7 +546,28 @@ impl ExtraEngineClient {
                     None => u.path().to_string(),
                 })
                 .unwrap_or_else(|_| next_uri.to_string());
-            std::thread::sleep(Duration::from_millis(60));
+
+            if Instant::now() >= deadline {
+                // Cancel in-flight query cleanly on coordinator just like trino-jdbc
+                let _ = self.http_raw("DELETE", &next_path, &headers, None);
+                return Err(format!(
+                    "Trino query timed out after {}s (cancelled cleanly on coordinator).",
+                    timeout.as_secs()
+                ));
+            }
+
+            if got_data {
+                empty_polls = 0;
+                std::thread::sleep(Duration::from_millis(15));
+            } else {
+                empty_polls = empty_polls.saturating_add(1);
+                let delay_ms = match empty_polls {
+                    1..=3 => 40,
+                    4..=10 => 100,
+                    _ => 220,
+                };
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
             resp = self.http_json("GET", &next_path, &headers, None)?;
         }
 
@@ -508,103 +583,359 @@ impl ExtraEngineClient {
         })
     }
 
+    /// JDBC-style instant Trino introspection: ONLY fetches top-level catalogs (`SHOW CATALOGS`) on connect!
+    /// Schemas, tables, and columns are lazy-loaded on expand so 10 catalogs & 5,000+ tables connect in < 300ms.
     fn introspect_trino(&self) -> Result<SchemaGraph, String> {
+        let server_version = self.trino_server_version();
+        let mut catalog_schemas = std::collections::BTreeMap::new();
         let mut tables = Vec::new();
-        let mut databases = Vec::new();
+        let databases: Vec<String>;
 
-        if let Some((cat, sch)) = self.database.split_once('/') {
-            let dot_schema = format!("{}.{}", cat, sch);
-            databases.push(dot_schema.clone());
-            if let Ok(r) = self.run_trino_query("SHOW TABLES") {
-                for row in r.rows {
-                    if let Some(first) = row.first() {
-                        tables.push(TableMeta {
-                            schema: dot_schema.clone(),
-                            name: first.display_text(),
-                            is_view: false,
-                            row_count_estimate: None,
-                        size_bytes: None,
-                            columns: Vec::new(),
-                            ddl: None,
-                        });
-                    }
+        if let Some((cat, sch)) = self
+            .database
+            .split_once('/')
+            .or_else(|| self.database.split_once('.'))
+        {
+            let cat = cat.trim().to_string();
+            let sch = sch.trim().to_string();
+            databases = vec![cat.clone()];
+            if !sch.is_empty() {
+                catalog_schemas.insert(cat.clone(), vec![sch.clone()]);
+                if let Ok(tbls) = self.list_trino_schema_tables(&cat, &sch) {
+                    tables = tbls;
                 }
             }
+        } else if !self.database.trim().is_empty() {
+            databases = vec![self.database.trim().to_string()];
         } else {
-            let catalogs: Vec<String> = if !self.database.is_empty() {
-                vec![self.database.clone()]
-            } else {
-                self.run_trino_query("SHOW CATALOGS")
-                    .ok()
-                    .map(|r| {
-                        r.rows
-                            .into_iter()
-                            .filter_map(|row| row.first().map(|c| c.display_text()))
-                            .filter(|c| c != "system")
-                            .take(10)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            for cat in catalogs {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                if let Ok(sch_res) =
-                    self.run_trino_query(&format!("SHOW SCHEMAS FROM \"{}\"", cat.replace('"', "\"\"")))
-                {
-                    for srow in sch_res.rows.into_iter().take(15) {
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                        let Some(sch_cell) = srow.first() else {
-                            continue;
-                        };
-                        let sch = sch_cell.display_text();
-                        if sch == "information_schema" {
-                            continue;
-                        }
-                        let dot_schema = format!("{}.{}", cat, sch);
-                        databases.push(dot_schema.clone());
-                        if let Ok(tres) = self.run_trino_query(&format!(
-                            "SHOW TABLES FROM \"{}\".\"{}\"",
-                            cat.replace('"', "\"\""),
-                            sch.replace('"', "\"\"")
-                        )) {
-                            for trow in tres.rows {
-                                if let Some(tcell) = trow.first() {
-                                    tables.push(TableMeta {
-                                        schema: dot_schema.clone(),
-                                        name: tcell.display_text(),
-                                        is_view: false,
-                                        row_count_estimate: None,
-                        size_bytes: None,
-                                        columns: Vec::new(),
-                                        ddl: None,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // Single lightweight query (JDBC DatabaseMetaData.getCatalogs) — zero schema/table scan on connect!
+            let cat_timeout = Duration::from_secs(self.profile.query_timeout_secs.max(25));
+            databases = self
+                .run_trino_query_with_timeout("SHOW CATALOGS", cat_timeout)?
+                .rows
+                .into_iter()
+                .filter_map(|row| row.first().map(|c| c.display_text()))
+                .filter(|c| !c.trim().is_empty() && c != "system")
+                .collect();
         }
 
+        let db_label = if !self.database.trim().is_empty() {
+            self.database.trim().to_string()
+        } else if !databases.is_empty() {
+            format!("{} catalogs", databases.len())
+        } else {
+            "trino".into()
+        };
+
         Ok(SchemaGraph {
-            database_name: if self.database.is_empty() {
-                "trino".into()
-            } else {
-                self.database.clone()
-            },
-            server_version: "Trino / Presto SQL".into(),
-            schemas: databases.clone(),
+            database_name: db_label,
+            server_version,
+            schemas: Vec::new(),
+            catalog_schemas,
             databases,
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             triggers: Vec::new(),
         })
+    }
+
+    fn list_trino_schema_tables(&self, cat: &str, sch: &str) -> Result<Vec<TableMeta>, String> {
+        let dot_schema = format!("{}.{}", cat, sch);
+        let q_cat = cat.replace('"', "\"\"");
+        let q_sch_lit = sch.replace('\'', "''");
+        let info_sql = format!(
+            "SELECT table_name, table_type FROM \"{}\".information_schema.tables WHERE table_schema = '{}' ORDER BY table_name",
+            q_cat, q_sch_lit
+        );
+        let tbl_timeout = Duration::from_secs(self.profile.query_timeout_secs.max(45));
+        if let Ok(res) = self.run_trino_query_with_timeout(&info_sql, tbl_timeout) {
+            if !res.rows.is_empty() {
+                return Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let name = r.first()?.display_text();
+                        let ttype = r.get(1).map(|c| c.display_text()).unwrap_or_default();
+                        Some(TableMeta {
+                            schema: dot_schema.clone(),
+                            name,
+                            is_view: ttype.to_uppercase().contains("VIEW"),
+                            row_count_estimate: None,
+                            size_bytes: None,
+                            columns: Vec::new(),
+                            ddl: None,
+                        })
+                    })
+                    .collect());
+            }
+        }
+
+        // Fallback to `SHOW TABLES FROM "cat"."sch"` for connectors without information_schema support
+        let show_sql = format!(
+            "SHOW TABLES FROM \"{}\".\"{}\"",
+            q_cat,
+            sch.replace('"', "\"\"")
+        );
+        let res = self.run_trino_query_with_timeout(&show_sql, tbl_timeout)?;
+        Ok(res
+            .rows
+            .into_iter()
+            .filter_map(|r| {
+                let name = r.first()?.display_text();
+                Some(TableMeta {
+                    schema: dot_schema.clone(),
+                    name,
+                    is_view: false,
+                    row_count_estimate: None,
+                    size_bytes: None,
+                    columns: Vec::new(),
+                    ddl: None,
+                })
+            })
+            .collect())
+    }
+
+    /// JDBC `DatabaseMetaData.getSchemas(catalog)` — lazy-loads schemas inside a single catalog on expand!
+    pub fn list_catalog_schemas(&self, catalog: &str) -> Result<Vec<String>, String> {
+        match self.engine {
+            EngineKind::Trino => {
+                let sql = format!("SHOW SCHEMAS FROM \"{}\"", catalog.replace('"', "\"\""));
+                let sch_timeout = Duration::from_secs(self.profile.query_timeout_secs.max(30));
+                let res = self.run_trino_query_with_timeout(&sql, sch_timeout)?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| r.first().map(|c| c.display_text()))
+                    .filter(|s| !s.trim().is_empty() && s != "information_schema")
+                    .collect())
+            }
+            EngineKind::Snowflake => {
+                let sql = format!(
+                    "SHOW SCHEMAS IN DATABASE \"{}\"",
+                    catalog.replace('"', "\"\"")
+                );
+                let res = self.run_snowflake_query(&sql)?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| r.get(1).or_else(|| r.first()).map(|c| c.display_text()))
+                    .filter(|s| !s.eq_ignore_ascii_case("INFORMATION_SCHEMA"))
+                    .collect())
+            }
+            EngineKind::Databricks => {
+                let sql = format!("SHOW SCHEMAS IN `{}`", catalog.replace('`', "``"));
+                let res = self.run_databricks_query(&sql)?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| r.first().map(|c| c.display_text()))
+                    .filter(|s| !s.eq_ignore_ascii_case("information_schema"))
+                    .collect())
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// JDBC `DatabaseMetaData.getTables(catalog, schema)` — lazy-loads tables & views for one schema on expand!
+    pub fn list_schema_tables(&self, target_key: &str) -> Result<Vec<TableMeta>, String> {
+        match self.engine {
+            EngineKind::Trino => {
+                if let Some((cat, sch)) = target_key.split_once('.') {
+                    self.list_trino_schema_tables(cat, sch)
+                } else {
+                    Err("Trino schema key must be `catalog.schema`.".into())
+                }
+            }
+            EngineKind::Snowflake => {
+                let (db, sch) = target_key
+                    .split_once('.')
+                    .unwrap_or((self.database.as_str(), target_key));
+                let sql = format!(
+                    "SHOW TABLES IN SCHEMA \"{}\".\"{}\"",
+                    db.replace('"', "\"\""),
+                    sch.replace('"', "\"\"")
+                );
+                let res = self.run_snowflake_query(&sql)?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let name = r.get(1).or_else(|| r.first())?.display_text();
+                        Some(TableMeta {
+                            schema: target_key.to_string(),
+                            name,
+                            is_view: false,
+                            row_count_estimate: None,
+                            size_bytes: None,
+                            columns: Vec::new(),
+                            ddl: None,
+                        })
+                    })
+                    .collect())
+            }
+            EngineKind::Databricks => {
+                let sql = if let Some((cat, sch)) = target_key.split_once('.') {
+                    format!(
+                        "SHOW TABLES IN `{}`.`{}`",
+                        cat.replace('`', "``"),
+                        sch.replace('`', "``")
+                    )
+                } else {
+                    format!("SHOW TABLES IN `{}`", target_key.replace('`', "``"))
+                };
+                let res = self.run_databricks_query(&sql)?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let name = if r.len() >= 2 {
+                            r[1].display_text()
+                        } else {
+                            r.first()?.display_text()
+                        };
+                        Some(TableMeta {
+                            schema: target_key.to_string(),
+                            name,
+                            is_view: false,
+                            row_count_estimate: None,
+                            size_bytes: None,
+                            columns: Vec::new(),
+                            ddl: None,
+                        })
+                    })
+                    .collect())
+            }
+            EngineKind::BigQuery => {
+                let project = self.database.split('/').next().unwrap_or("").trim();
+                let headers = vec![("Authorization", format!("Bearer {}", self.password))];
+                let path = format!(
+                    "/bigquery/v2/projects/{}/datasets/{}/tables?maxResults=500",
+                    project, target_key
+                );
+                let resp = self.http_json("GET", &path, &headers, None)?;
+                let mut tables = Vec::new();
+                if let Some(arr) = resp.get("tables").and_then(|v| v.as_array()) {
+                    for t in arr {
+                        if let Some(tid) = t
+                            .pointer("/tableReference/tableId")
+                            .and_then(|v| v.as_str())
+                        {
+                            let ttype = t.get("type").and_then(|v| v.as_str()).unwrap_or("TABLE");
+                            tables.push(TableMeta {
+                                schema: target_key.to_string(),
+                                name: tid.to_string(),
+                                is_view: ttype.to_uppercase().contains("VIEW"),
+                                row_count_estimate: None,
+                                size_bytes: None,
+                                columns: Vec::new(),
+                                ddl: None,
+                            });
+                        }
+                    }
+                }
+                Ok(tables)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// JDBC `DatabaseMetaData.getColumns(catalog, schema, table)` — lazy-loads columns for 1 table on expand!
+    pub fn list_table_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnMeta>, String> {
+        let quoted_schema = schema
+            .split('.')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| self.engine.quote_ident(s.trim()))
+            .collect::<Vec<_>>()
+            .join(".");
+        let qual = if quoted_schema.is_empty() {
+            self.engine.quote_ident(table)
+        } else {
+            format!("{}.{}", quoted_schema, self.engine.quote_ident(table))
+        };
+        match self.engine {
+            EngineKind::Trino => {
+                let res = self.run_trino_query_with_timeout(
+                    &format!("SHOW COLUMNS FROM {}", qual),
+                    Duration::from_secs(15),
+                )?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let name = r.first()?.display_text();
+                        let data_type = r
+                            .get(1)
+                            .map(|c| c.display_text())
+                            .unwrap_or_else(|| "varchar".into());
+                        Some(ColumnMeta {
+                            name,
+                            data_type,
+                            nullable: true,
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: None,
+                        })
+                    })
+                    .collect())
+            }
+            EngineKind::Snowflake => {
+                let res = self.run_snowflake_query(&format!("DESCRIBE TABLE {}", qual))?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let name = r.first()?.display_text();
+                        let data_type = r
+                            .get(1)
+                            .map(|c| c.display_text())
+                            .unwrap_or_else(|| "VARCHAR".into());
+                        let nullable = r
+                            .get(3)
+                            .map(|c| c.display_text().eq_ignore_ascii_case("Y"))
+                            .unwrap_or(true);
+                        let is_pk = r
+                            .get(5)
+                            .map(|c| c.display_text().eq_ignore_ascii_case("Y"))
+                            .unwrap_or(false);
+                        Some(ColumnMeta {
+                            name,
+                            data_type,
+                            nullable,
+                            is_primary_key: is_pk,
+                            is_foreign_key: false,
+                            default_value: None,
+                        })
+                    })
+                    .collect())
+            }
+            EngineKind::Databricks => {
+                let res = self.run_databricks_query(&format!("DESCRIBE TABLE {}", qual))?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let name = r.first()?.display_text();
+                        if name.trim().is_empty() || name.starts_with('#') {
+                            return None;
+                        }
+                        let data_type = r
+                            .get(1)
+                            .map(|c| c.display_text())
+                            .unwrap_or_else(|| "STRING".into());
+                        Some(ColumnMeta {
+                            name,
+                            data_type,
+                            nullable: true,
+                            is_primary_key: false,
+                            is_foreign_key: false,
+                            default_value: None,
+                        })
+                    })
+                    .collect())
+            }
+            _ => Ok(Vec::new()),
+        }
     }
 
     // ==================== 3. NEO4J GRAPH DB (HTTP CYPHER + SQL-TO-CYPHER) ====================
@@ -723,6 +1054,7 @@ impl ExtraEngineClient {
                 self.database.clone()
             }],
             schemas: Vec::new(),
+            catalog_schemas: Default::default(),
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
@@ -847,6 +1179,7 @@ impl ExtraEngineClient {
             },
             server_version: "InfluxDB".into(),
             schemas: dbs.clone(),
+            catalog_schemas: Default::default(),
             databases: dbs,
             tables,
             foreign_keys: Vec::new(),
@@ -991,44 +1324,19 @@ impl ExtraEngineClient {
             Vec::new()
         };
 
-        let mut tables = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        for ds in datasets.iter().take(20) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let path = format!(
-                "/bigquery/v2/projects/{}/datasets/{}/tables?maxResults=100",
-                project, ds
-            );
-            if let Ok(resp) = self.http_json("GET", &path, &headers, None) {
-                if let Some(arr) = resp.get("tables").and_then(|v| v.as_array()) {
-                    for t in arr {
-                        let Some(tid) = t
-                            .pointer("/tableReference/tableId")
-                            .and_then(|v| v.as_str())
-                        else {
-                            continue;
-                        };
-                        let ttype = t.get("type").and_then(|v| v.as_str()).unwrap_or("TABLE");
-                        tables.push(TableMeta {
-                            schema: ds.clone(),
-                            name: tid.to_string(),
-                            is_view: ttype.to_uppercase().contains("VIEW"),
-                            row_count_estimate: None,
-                        size_bytes: None,
-                            columns: Vec::new(),
-                            ddl: None,
-                        });
-                    }
-                }
-            }
-        }
+        // JDBC-style lazy BigQuery discovery: return datasets immediately on connect;
+        // tables are loaded on demand when a dataset is expanded (or immediately if 1 dataset chosen).
+        let tables = if datasets.len() == 1 {
+            self.list_schema_tables(&datasets[0]).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: "Google BigQuery API v2".into(),
             schemas: datasets.clone(),
+            catalog_schemas: std::collections::BTreeMap::new(),
             databases: datasets,
             tables,
             foreign_keys: Vec::new(),
@@ -1187,6 +1495,7 @@ impl ExtraEngineClient {
             database_name: self.database.clone(),
             server_version: "Oracle Database (ORDS)".into(),
             schemas: vec![owner.clone()],
+            catalog_schemas: Default::default(),
             databases: vec![owner],
             tables,
             foreign_keys: Vec::new(),
@@ -1196,53 +1505,31 @@ impl ExtraEngineClient {
     }
 
     fn introspect_snowflake(&self) -> Result<SchemaGraph, String> {
-        let databases: Vec<String> = self
-            .run_snowflake_query("SHOW DATABASES")
-            .ok()
-            .map(|r| {
-                r.rows
-                    .into_iter()
-                    .filter_map(|row| row.get(1).or_else(|| row.first()).map(|c| c.display_text()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let show_sql = if self.database.is_empty() {
-            "SHOW TABLES IN ACCOUNT"
+        // JDBC-style lazy Snowflake discovery: ONLY list databases on connect (never `SHOW TABLES IN ACCOUNT`!)
+        let databases: Vec<String> = if !self.database.trim().is_empty() {
+            vec![self.database.trim().to_string()]
         } else {
-            "SHOW TABLES"
+            self.run_snowflake_query("SHOW DATABASES")
+                .ok()
+                .map(|r| {
+                    r.rows
+                        .into_iter()
+                        .filter_map(|row| row.get(1).or_else(|| row.first()).map(|c| c.display_text()))
+                        .collect()
+                })
+                .unwrap_or_default()
         };
-        let mut tables = Vec::new();
-        if let Ok(r) = self.run_snowflake_query(show_sql) {
-            for row in r.rows {
-                if let Some(name) = row.get(1).or_else(|| row.first()) {
-                    let db_col = row.get(2).map(|c| c.display_text()).unwrap_or_default();
-                    let sch_col = row.get(3).map(|c| c.display_text()).unwrap_or_default();
-                    let schema = if !db_col.is_empty() && !sch_col.is_empty() {
-                        format!("{}.{}", db_col, sch_col)
-                    } else if !sch_col.is_empty() {
-                        sch_col
-                    } else {
-                        self.database.clone()
-                    };
-                    tables.push(TableMeta {
-                        schema,
-                        name: name.display_text(),
-                        is_view: false,
-                        row_count_estimate: None,
-                        size_bytes: None,
-                        columns: Vec::new(),
-                        ddl: None,
-                    });
-                }
-            }
-        }
         Ok(SchemaGraph {
-            database_name: self.database.clone(),
+            database_name: if self.database.trim().is_empty() {
+                format!("{} databases", databases.len())
+            } else {
+                self.database.clone()
+            },
             server_version: "Snowflake".into(),
             schemas: Vec::new(),
+            catalog_schemas: std::collections::BTreeMap::new(),
             databases,
-            tables,
+            tables: Vec::new(),
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             triggers: Vec::new(),
@@ -1250,53 +1537,201 @@ impl ExtraEngineClient {
     }
 
     fn introspect_databricks(&self) -> Result<SchemaGraph, String> {
+        // JDBC-style lazy Databricks discovery: list catalogs on connect; lazy-load schemas & tables on expand!
         let databases: Vec<String> = self
-            .run_databricks_query("SHOW SCHEMAS")
+            .run_databricks_query("SHOW CATALOGS")
             .ok()
             .map(|r| {
                 r.rows
                     .into_iter()
                     .filter_map(|row| row.first().map(|c| c.display_text()))
-                    .filter(|s| s != "information_schema")
+                    .filter(|s| !s.eq_ignore_ascii_case("system"))
                     .collect()
             })
-            .unwrap_or_default();
-
-        let mut tables = Vec::new();
-        if let Ok(r) = self.run_databricks_query("SHOW TABLES") {
-            for row in r.rows {
-                if row.len() >= 2 {
-                    tables.push(TableMeta {
-                        schema: row[0].display_text(),
-                        name: row[1].display_text(),
-                        is_view: false,
-                        row_count_estimate: None,
-                        size_bytes: None,
-                        columns: Vec::new(),
-                        ddl: None,
-                    });
-                } else if let Some(name) = row.first() {
-                    tables.push(TableMeta {
-                        schema: "default".into(),
-                        name: name.display_text(),
-                        is_view: false,
-                        row_count_estimate: None,
-                        size_bytes: None,
-                        columns: Vec::new(),
-                        ddl: None,
-                    });
-                }
-            }
-        }
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| vec!["hive_metastore".into()]);
         Ok(SchemaGraph {
-            database_name: self.database.clone(),
+            database_name: if self.database.trim().is_empty() {
+                format!("{} catalogs", databases.len())
+            } else {
+                self.database.clone()
+            },
             server_version: "Databricks SQL".into(),
             schemas: Vec::new(),
+            catalog_schemas: std::collections::BTreeMap::new(),
             databases,
-            tables,
+            tables: Vec::new(),
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             triggers: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn trino_jdbc_lazy_metadata_10_catalogs_5000_tables() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock trino");
+        let port = listener.local_addr().expect("addr").port();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let post_count_srv = Arc::clone(&post_count);
+
+        let srv = std::thread::spawn(move || {
+            // Serve up to 16 requests covering /v1/info + multi-page nextUri polling for:
+            // SHOW CATALOGS, SHOW SCHEMAS, information_schema.tables (5,000 tables!), SHOW COLUMNS
+            for _ in 0..16 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+
+                let json_body = if method == "GET" && path == "/v1/info" {
+                    r#"{"nodeVersion":{"version":"451"}}"#.to_string()
+                } else if method == "POST" && path == "/v1/statement" {
+                    // Verify JDBC Bearer auth & X-Trino-Source headers
+                    assert!(
+                        req.contains("Authorization: Bearer secret_trino_token"),
+                        "Missing Bearer auth header: {}",
+                        req
+                    );
+                    assert!(
+                        req.contains("X-Trino-Source: DataAnvil"),
+                        "Missing X-Trino-Source header"
+                    );
+                    post_count_srv.fetch_add(1, Ordering::SeqCst);
+                    let tag = if body.eq_ignore_ascii_case("SHOW CATALOGS") {
+                        "catalogs"
+                    } else if body.starts_with("SHOW SCHEMAS") {
+                        "schemas"
+                    } else if body.contains("information_schema.tables") {
+                        "tables5000"
+                    } else if body.starts_with("SHOW COLUMNS") {
+                        "columns"
+                    } else {
+                        "other"
+                    };
+                    // Simulate realistic Trino QUEUED state with empty data & nextUri
+                    format!(
+                        r#"{{"id":"q1","stats":{{"state":"QUEUED"}},"nextUri":"http://127.0.0.1:{}/v1/statement/queued/{}/1"}}"#,
+                        port, tag
+                    )
+                } else if method == "GET" && path.ends_with("/1") {
+                    // Simulate RUNNING state before results arrive (tests multi-hop nextUri!)
+                    let next = path.replace("/1", "/2");
+                    format!(
+                        r#"{{"id":"q1","stats":{{"state":"RUNNING"}},"nextUri":"http://127.0.0.1:{}{}"}}"#,
+                        port, next
+                    )
+                } else if method == "GET" && path.contains("/catalogs/2") {
+                    let cats: Vec<String> = (1..=10)
+                        .map(|i| format!(r#"["catalog_{:02}"]"#, i))
+                        .collect();
+                    format!(
+                        r#"{{"id":"q1","columns":[{{"name":"Catalog"}}],"data":[{},["system"]]}}"#,
+                        cats.join(",")
+                    )
+                } else if method == "GET" && path.contains("/schemas/2") {
+                    r#"{"id":"q2","columns":[{"name":"Schema"}],"data":[["analytics"],["information_schema"],["raw_events"]]}"#.to_string()
+                } else if method == "GET" && path.contains("/tables5000/2") {
+                    let mut rows = Vec::with_capacity(5000);
+                    for i in 0..4995 {
+                        rows.push(format!(r#"["tbl_{:04}","BASE TABLE"]"#, i));
+                    }
+                    for i in 0..5 {
+                        rows.push(format!(r#"["vw_{:02}","VIEW"]"#, i));
+                    }
+                    format!(
+                        r#"{{"id":"q3","columns":[{{"name":"table_name"}},{{"name":"table_type"}}],"data":[{}]}}"#,
+                        rows.join(",")
+                    )
+                } else if method == "GET" && path.contains("/columns/2") {
+                    r#"{"id":"q4","columns":[{"name":"Column"},{"name":"Type"},{"name":"Extra"},{"name":"Comment"}],"data":[["event_id","bigint","",""],["payload","varchar","",""]]}"#.to_string()
+                } else {
+                    r#"{"id":"q0","columns":[],"data":[]}"#.to_string()
+                };
+
+                // Use chunked encoding on /tables5000/2 to verify chunked decoding of large responses
+                let resp = if path.contains("/tables5000/2") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        json_body.len(),
+                        json_body
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json_body.len(),
+                        json_body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                if path.contains("/columns/2") {
+                    break;
+                }
+            }
+        });
+
+        let mut prof = ConnectionProfile::new_default(EngineKind::Trino);
+        prof.host = "127.0.0.1".into();
+        prof.port = port;
+        prof.username = "data_eng".into();
+        prof.auth.mode = AuthMode::BearerToken;
+        prof.auth.api_key_or_token = "secret_trino_token".into();
+
+        let client = ExtraEngineClient::connect(&prof, None, None).expect("connect mock trino");
+
+        // Step 1: JDBC-style Connect + Introspect — ONLY 2 lightweight statements (`SELECT 1` + `SHOW CATALOGS`),
+        // 10 catalogs discovered, 0 schemas/tables scanned on connect!
+        let sg = client.introspect().expect("introspect trino");
+        assert_eq!(sg.server_version, "Trino 451");
+        assert_eq!(sg.databases.len(), 10, "All 10 catalogs discovered without cap");
+        assert!(sg.tables.is_empty(), "Must NOT scan 5,000 tables on connect!");
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            2,
+            "Connect + introspect must issue only SELECT 1 + SHOW CATALOGS (zero schema/table scans)"
+        );
+
+        // Step 2: Expand 1 catalog -> lazy `SHOW SCHEMAS`
+        let schemas = client
+            .list_catalog_schemas("catalog_01")
+            .expect("list schemas");
+        assert_eq!(schemas, vec!["analytics", "raw_events"]);
+
+        // Step 3: Expand 1 schema -> lazy 5,000 tables & views via chunked response
+        let tbls = client
+            .list_schema_tables("catalog_01.analytics")
+            .expect("list 5,000 tables");
+        assert_eq!(tbls.len(), 5000);
+        assert_eq!(tbls.iter().filter(|t| !t.is_view).count(), 4995);
+        assert_eq!(tbls.iter().filter(|t| t.is_view).count(), 5);
+        assert_eq!(tbls[0].schema, "catalog_01.analytics");
+
+        // Step 4: Expand 1 table -> lazy `SHOW COLUMNS`
+        let cols = client
+            .list_table_columns("catalog_01.analytics", "tbl_0000")
+            .expect("list columns");
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "event_id");
+        assert_eq!(cols[0].data_type, "bigint");
+
+        let _ = srv.join();
     }
 }

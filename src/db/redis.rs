@@ -241,6 +241,7 @@ impl RedisClient {
             server_version: version,
             databases: vec![format!("db{}", self.db_index)],
             schemas: Vec::new(),
+            catalog_schemas: Default::default(),
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),

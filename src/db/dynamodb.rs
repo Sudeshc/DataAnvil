@@ -310,6 +310,7 @@ impl DynamoDbClient {
             server_version: format!("Amazon DynamoDB ({})", self.region),
             databases: vec![self.region.clone()],
             schemas: vec![self.region.clone()],
+            catalog_schemas: Default::default(),
             tables,
             foreign_keys: Vec::new(),
             indexes,

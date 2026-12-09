@@ -266,6 +266,7 @@ impl ClickHouseClient {
             database_name: self.database.clone(),
             server_version: format!("ClickHouse {}", ver),
             schemas: databases.clone(),
+            catalog_schemas: Default::default(),
             databases,
             tables,
             foreign_keys: Vec::new(),

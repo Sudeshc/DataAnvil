@@ -277,6 +277,7 @@ impl CassandraClient {
             },
             server_version: format!("Cassandra {}", ver),
             schemas: databases.clone(),
+            catalog_schemas: Default::default(),
             databases,
             tables,
             foreign_keys: Vec::new(),

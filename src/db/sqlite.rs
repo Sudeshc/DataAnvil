@@ -233,6 +233,7 @@ pub fn introspect_sqlite(conn: &Connection, db_label: &str) -> Result<SchemaGrap
         server_version: format!("SQLite {}", version),
         databases: vec!["main".into()],
         schemas: vec!["main".into()],
+        catalog_schemas: Default::default(),
         tables,
         foreign_keys,
         indexes,

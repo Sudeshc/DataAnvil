@@ -551,6 +551,7 @@ pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<Schem
         server_version: version,
         databases,
         schemas,
+        catalog_schemas: Default::default(),
         tables,
         foreign_keys,
         indexes,

@@ -450,6 +450,7 @@ pub async fn introspect_mssql(
         server_version: version,
         databases,
         schemas,
+        catalog_schemas: Default::default(),
         tables,
         foreign_keys,
         indexes,

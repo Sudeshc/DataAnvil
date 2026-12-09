@@ -99,6 +99,15 @@ pub enum DbCommand {
         conn_id: String,
         database: String,
     },
+    LoadCatalogSchemas {
+        conn_id: String,
+        catalog: String,
+    },
+    LoadTableColumns {
+        conn_id: String,
+        schema: String,
+        table: String,
+    },
     SwitchDatabase {
         conn_id: String,
         database: String,
@@ -209,6 +218,7 @@ pub enum DbEvent {
         profile: Box<ConnectionProfile>,
         schema: SchemaGraph,
         latency_ms: u64,
+        warning: Option<String>,
     },
     ConnectionError {
         conn_id: String,
@@ -226,6 +236,19 @@ pub enum DbEvent {
         database: String,
         tables: Vec<crate::models::TableMeta>,
         indexes: Vec<crate::models::IndexMeta>,
+        error: Option<String>,
+    },
+    CatalogSchemasLoaded {
+        conn_id: String,
+        catalog: String,
+        schemas: Vec<String>,
+        error: Option<String>,
+    },
+    TableColumnsLoaded {
+        conn_id: String,
+        schema: String,
+        table: String,
+        columns: Vec<crate::models::ColumnMeta>,
         error: Option<String>,
     },
     DatabaseSwitched {
@@ -537,23 +560,55 @@ pub fn spawn_db_worker(
                                         profile: Box::new(p_clone),
                                         schema,
                                         latency_ms,
+                                        warning: None,
                                     });
                                 }
-                                Ok((_, Err(err))) => {
-                                    let _ = evt_tx.send(DbEvent::ConnectionError {
-                                        conn_id,
-                                        message: format!(
-                                            "Connected to {}, but schema introspection failed: {}",
-                                            profile.summary_endpoint(),
+                                Ok((sess, Err(err))) => {
+                                    // JDBC-style resilience: keep the valid live connection open even if
+                                    // initial metadata discovery was restricted or partially failed!
+                                    let p_clone = sess.profile.clone();
+                                    let fallback = SchemaGraph {
+                                        database_name: p_clone.database.clone(),
+                                        server_version: p_clone.engine.label().to_string(),
+                                        ..Default::default()
+                                    };
+                                    sessions.insert(conn_id, sess);
+                                    let _ = evt_tx.send(DbEvent::Connected {
+                                        profile: Box::new(p_clone),
+                                        schema: fallback,
+                                        latency_ms,
+                                        warning: Some(format!(
+                                            "Connected, but initial metadata discovery failed ({}). You can still run SQL or click Refresh.",
                                             err
-                                        ),
+                                        )),
                                     });
                                 }
                                 Err(timeout_err) => {
-                                    let _ = evt_tx.send(DbEvent::ConnectionError {
-                                        conn_id,
-                                        message: timeout_err,
-                                    });
+                                    // Re-open a fresh lightweight session without blocking on metadata so the
+                                    // user stays connected (just like a JDBC driver!) and can run SQL immediately.
+                                    if let Ok(fresh_sess) = open_session_with_timeout(rt.handle(), &profile, 10) {
+                                        let p_clone = fresh_sess.profile.clone();
+                                        let fallback = SchemaGraph {
+                                            database_name: p_clone.database.clone(),
+                                            server_version: p_clone.engine.label().to_string(),
+                                            ..Default::default()
+                                        };
+                                        sessions.insert(conn_id, fresh_sess);
+                                        let _ = evt_tx.send(DbEvent::Connected {
+                                            profile: Box::new(p_clone),
+                                            schema: fallback,
+                                            latency_ms,
+                                            warning: Some(format!(
+                                                "{} Kept connection open — run SQL directly or click Refresh.",
+                                                timeout_err
+                                            )),
+                                        });
+                                    } else {
+                                        let _ = evt_tx.send(DbEvent::ConnectionError {
+                                            conn_id,
+                                            message: timeout_err,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -604,6 +659,10 @@ pub fn spawn_db_worker(
                                 Ok(sg) => (sg.tables, sg.indexes, None),
                                 Err(e) => (Vec::new(), Vec::new(), Some(e)),
                             },
+                            ActiveBackend::Extra(client) => match client.list_schema_tables(&database) {
+                                Ok(t) => (t, Vec::new(), None),
+                                Err(e) => (Vec::new(), Vec::new(), Some(e)),
+                            },
                             _ => (Vec::new(), Vec::new(), None),
                         },
                     };
@@ -612,6 +671,53 @@ pub fn spawn_db_worker(
                         database,
                         tables,
                         indexes,
+                        error,
+                    });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::LoadCatalogSchemas { conn_id, catalog } => {
+                    let (schemas, error) = match sessions.get(&conn_id) {
+                        None => (Vec::new(), Some("Connection is not active.".into())),
+                        Some(sess) => match &sess.backend {
+                            ActiveBackend::Extra(client) => match client.list_catalog_schemas(&catalog) {
+                                Ok(s) => (s, None),
+                                Err(e) => (Vec::new(), Some(e)),
+                            },
+                            _ => (Vec::new(), None),
+                        },
+                    };
+                    let _ = evt_tx.send(DbEvent::CatalogSchemasLoaded {
+                        conn_id,
+                        catalog,
+                        schemas,
+                        error,
+                    });
+                    ctx.request_repaint();
+                }
+
+                DbCommand::LoadTableColumns {
+                    conn_id,
+                    schema,
+                    table,
+                } => {
+                    let (columns, error) = match sessions.get(&conn_id) {
+                        None => (Vec::new(), Some("Connection is not active.".into())),
+                        Some(sess) => match &sess.backend {
+                            ActiveBackend::Extra(client) => {
+                                match client.list_table_columns(&schema, &table) {
+                                    Ok(cols) => (cols, None),
+                                    Err(e) => (Vec::new(), Some(e)),
+                                }
+                            }
+                            _ => (Vec::new(), None),
+                        },
+                    };
+                    let _ = evt_tx.send(DbEvent::TableColumnsLoaded {
+                        conn_id,
+                        schema,
+                        table,
+                        columns,
                         error,
                     });
                     ctx.request_repaint();

@@ -219,6 +219,7 @@ impl ElasticsearchClient {
             server_version: format!("{} {}", dist, ver_num),
             databases: vec![cluster_name],
             schemas: Vec::new(),
+            catalog_schemas: Default::default(),
             tables,
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
