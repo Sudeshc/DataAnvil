@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 pub struct ParsedTnsEndpoint {
     pub host: String,
     pub port: u16,
+    pub failover_endpoints: Vec<(String, u16)>,
     pub protocol_tcps: bool,
     pub service_name: Option<String>,
     pub sid: Option<String>,
@@ -35,11 +36,12 @@ pub struct ParsedTnsEndpoint {
 
 /// Parses an Oracle TNS descriptor like:
 /// `(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db.example.com)(PORT=2484))(CONNECT_DATA=(SERVICE_NAME=FREEPDB1)))`
-/// (tolerates optional spaces around `=` as commonly written in `tnsnames.ora`).
+/// (tolerates optional spaces around `=` and extracts multi-address RAC `ADDRESS_LIST` failover hosts).
 pub fn parse_tns_descriptor(desc: &str) -> Option<ParsedTnsEndpoint> {
-    let extract = |key: &str| -> Option<String> {
+    let extract_all = |key: &str| -> Vec<String> {
         let key_u = key.to_ascii_uppercase();
         let bytes = desc.as_bytes();
+        let mut out = Vec::new();
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'(' {
@@ -50,7 +52,7 @@ pub fn parse_tns_descriptor(desc: &str) -> Option<ParsedTnsEndpoint> {
                         if k.trim().eq_ignore_ascii_case(&key_u) {
                             let val = v.trim();
                             if !val.is_empty() && !val.starts_with('(') {
-                                return Some(val.to_string());
+                                out.push(val.to_string());
                             }
                         }
                     }
@@ -58,13 +60,25 @@ pub fn parse_tns_descriptor(desc: &str) -> Option<ParsedTnsEndpoint> {
             }
             i += 1;
         }
-        None
+        out
     };
+    let extract = |key: &str| -> Option<String> { extract_all(key).into_iter().next() };
 
-    let host = extract("HOST")?;
-    let port: u16 = extract("PORT")
+    let hosts = extract_all("HOST");
+    let ports = extract_all("PORT");
+    let host = hosts.first()?.clone();
+    let port: u16 = ports
+        .first()
         .and_then(|p| p.parse().ok())
         .unwrap_or(1521);
+    let mut failover_endpoints = Vec::new();
+    for (idx, h) in hosts.iter().enumerate().skip(1) {
+        let p = ports
+            .get(idx)
+            .and_then(|ps| ps.parse().ok())
+            .unwrap_or(port);
+        failover_endpoints.push((h.clone(), p));
+    }
     let protocol_tcps = extract("PROTOCOL")
         .map(|p| p.eq_ignore_ascii_case("TCPS"))
         .unwrap_or(false);
@@ -81,6 +95,7 @@ pub fn parse_tns_descriptor(desc: &str) -> Option<ParsedTnsEndpoint> {
     Some(ParsedTnsEndpoint {
         host,
         port,
+        failover_endpoints,
         protocol_tcps,
         service_name,
         sid,
@@ -475,11 +490,13 @@ impl OracleSession {
             }
             _ => None,
         };
+        let mut tns_failover: Vec<(String, u16)> = Vec::new();
         if let Some(desc) = desc_candidate {
             if let Some(parsed) = parse_tns_descriptor(&desc) {
                 if host_override.is_none() {
                     target_host = parsed.host;
                     target_port = parsed.port;
+                    tns_failover = parsed.failover_endpoints;
                 }
                 if parsed.protocol_tcps {
                     force_tcps = true;
@@ -511,6 +528,7 @@ impl OracleSession {
 
         // Build candidate host list for failover (`host_override` wins when SSH tunnel is active)
         let mut endpoints: Vec<(String, u16)> = vec![(target_host.clone(), target_port)];
+        endpoints.extend(tns_failover);
         if host_override.is_none() && !profile.auth.multi_hosts.trim().is_empty() {
             for entry in profile.auth.multi_hosts.split(',') {
                 let e = entry.trim();
@@ -802,12 +820,21 @@ impl OracleSession {
         Ok((columns, indexes))
     }
 
+    /// Recovers the underlying `oracle-thin` TNS wire state after a cancelled or timed-out future
+    /// so subsequent queries on the same session succeed without `Error::Closed`.
+    pub async fn recover_cancelled(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.conn.recover()).await;
+    }
+
     pub async fn execute_query(
         &self,
         sql: &str,
         src_schema: Option<String>,
         src_table: Option<String>,
     ) -> Result<QueryResult, String> {
+        if self.conn.is_closed() {
+            self.recover_cancelled().await;
+        }
         let started = Instant::now();
         let trimmed_raw = sql.trim().trim_end_matches('/').trim();
         let trimmed = if is_plsql_block(trimmed_raw) {
@@ -978,5 +1005,10 @@ PROD19C, PROD_ALIAS =
         assert!(is_plsql_block("CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END;"));
         assert!(!is_plsql_block("SELECT * FROM dual;"));
         assert!(!is_plsql_block("CREATE TABLE t (id NUMBER);"));
+
+        let rac = "(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=rac1.corp)(PORT=1521))(ADDRESS=(PROTOCOL=TCP)(HOST=rac2.corp)(PORT=1522)))(CONNECT_DATA=(SERVICE_NAME=racsvc)))";
+        let rep = parse_tns_descriptor(rac).expect("rac tns");
+        assert_eq!(rep.host, "rac1.corp");
+        assert_eq!(rep.failover_endpoints, vec![("rac2.corp".into(), 1522)]);
     }
 }

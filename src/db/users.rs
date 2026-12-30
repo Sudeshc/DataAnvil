@@ -11,9 +11,11 @@ pub fn list_users_sql(engine: EngineKind) -> Result<&'static str, String> {
         Ok("SELECT User, Host, Super_priv, account_locked, plugin FROM mysql.user ORDER BY User, Host;")
     } else if engine.is_tds_wire() {
         Ok("SELECT name, type_desc, is_disabled, COALESCE(default_database_name, '') FROM sys.server_principals WHERE type IN ('S','U','G') AND name NOT LIKE '##%' ORDER BY name;")
+    } else if engine == EngineKind::Oracle {
+        Ok("SELECT username, common, created FROM all_users ORDER BY username")
     } else {
         Err(format!(
-            "User management is supported for PostgreSQL, MySQL/MariaDB, SQL Server, and MongoDB (not {}).",
+            "User management is supported for PostgreSQL, MySQL/MariaDB, SQL Server, Oracle, and MongoDB (not {}).",
             engine.label()
         ))
     }
@@ -73,6 +75,18 @@ pub fn parse_users_result(engine: EngineKind, res: &QueryResult) -> Vec<DbUserIn
                 locked: disabled,
                 roles: r[1].display_text(),
                 auth_plugin: r[1].display_text(),
+            });
+        } else if engine == EngineKind::Oracle && !r.is_empty() {
+            let uname = r[0].display_text();
+            let is_super = matches!(uname.as_str(), "SYS" | "SYSTEM");
+            out.push(DbUserInfo {
+                username: uname,
+                host: "%".into(),
+                is_superuser: is_super,
+                can_login: true,
+                locked: false,
+                roles: if is_super { "DBA / SYSTEM".into() } else { "SCHEMA USER".into() },
+                auth_plugin: "ORACLE".into(),
             });
         }
     }
@@ -251,11 +265,59 @@ pub fn build_user_manage_sql(
                 ])
             }
         }
+    } else if engine == EngineKind::Oracle {
+        let u = engine.quote_ident(username_of(op));
+        match op {
+            UserManageOp::CreateUser {
+                password, preset, ..
+            } => {
+                let mut stmts = vec![format!(
+                    "CREATE USER {} IDENTIFIED BY \"{}\"",
+                    u,
+                    password.replace('"', "\"\"")
+                )];
+                stmts.extend(oracle_grant_stmts(&u, *preset));
+                Ok(stmts)
+            }
+            UserManageOp::ChangePassword { new_password, .. } => Ok(vec![format!(
+                "ALTER USER {} IDENTIFIED BY \"{}\"",
+                u,
+                new_password.replace('"', "\"\"")
+            )]),
+            UserManageOp::GrantPreset { preset, .. } => Ok(oracle_grant_stmts(&u, *preset)),
+            UserManageOp::RevokeAll { .. } => Ok(vec![format!("REVOKE RESOURCE FROM {}", u)]),
+            UserManageOp::DropUser { .. } => Ok(vec![format!("DROP USER {} CASCADE", u)]),
+        }
     } else {
         Err(format!(
             "SQL user management is not supported on {}.",
             engine.label()
         ))
+    }
+}
+
+fn username_of(op: &UserManageOp) -> &str {
+    match op {
+        UserManageOp::CreateUser { username, .. }
+        | UserManageOp::ChangePassword { username, .. }
+        | UserManageOp::GrantPreset { username, .. }
+        | UserManageOp::RevokeAll { username, .. }
+        | UserManageOp::DropUser { username, .. } => username,
+    }
+}
+
+fn oracle_grant_stmts(u: &str, preset: UserPrivilegePreset) -> Vec<String> {
+    match preset {
+        UserPrivilegePreset::ReadOnly => vec![format!("GRANT CREATE SESSION TO {}", u)],
+        UserPrivilegePreset::ReadWrite => vec![
+            format!("GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE TO {}", u),
+            format!("ALTER USER {} QUOTA UNLIMITED ON USERS", u),
+        ],
+        UserPrivilegePreset::DbAdmin => vec![
+            format!("GRANT CONNECT, RESOURCE, CREATE VIEW, CREATE PROCEDURE TO {}", u),
+            format!("ALTER USER {} QUOTA UNLIMITED ON USERS", u),
+        ],
+        UserPrivilegePreset::Superuser => vec![format!("GRANT DBA TO {}", u)],
     }
 }
 

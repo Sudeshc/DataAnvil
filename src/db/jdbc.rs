@@ -604,18 +604,42 @@ fn expand_jdbc_classpath(jar_spec: &str) -> String {
     parts.join(join_sep)
 }
 
-fn ensure_bridge_java_file() -> Result<PathBuf, String> {
+fn ensure_bridge_java_target(java_bin: &str) -> Result<(PathBuf, bool), String> {
     let dir = config_dir().join("jdbc");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create JDBC dir: {}", e))?;
-    let path = dir.join("DataAnvilJdbcBridge.java");
-    let needs_write = std::fs::read_to_string(&path)
+    let java_file = dir.join("DataAnvilJdbcBridge.java");
+    let class_file = dir.join("DataAnvilJdbcBridge.class");
+    let needs_write = std::fs::read_to_string(&java_file)
         .map(|existing| existing != JDBC_BRIDGE_JAVA)
         .unwrap_or(true);
     if needs_write {
-        std::fs::write(&path, JDBC_BRIDGE_JAVA)
+        let _ = std::fs::remove_file(&class_file);
+        std::fs::write(&java_file, JDBC_BRIDGE_JAVA)
             .map_err(|e| format!("Failed to write JDBC bridge source: {}", e))?;
     }
-    Ok(path)
+    // Pre-compile once to `.class` if `javac` is available (skips ~1.5s JEP-330 compile on every connect!)
+    if !class_file.exists() {
+        let javac_cand = Path::new(java_bin)
+            .parent()
+            .map(|p| p.join(if cfg!(windows) { "javac.exe" } else { "javac" }))
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| if cfg!(windows) { "javac.exe" } else { "javac" }.to_string());
+        let mut jc = Command::new(javac_cand);
+        jc.arg("-d")
+            .arg(&dir)
+            .arg(&java_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        jc.creation_flags(CREATE_NO_WINDOW);
+        let _ = jc.status();
+    }
+    if class_file.exists() {
+        Ok((dir, true))
+    } else {
+        Ok((java_file, false))
+    }
 }
 
 /// Live external JDBC session backed by a lightweight `java` subprocess.
@@ -644,15 +668,25 @@ impl JdbcSession {
             "JDBC Driver Mode requires Java 11+ (`java` not found in PATH or JAVA_HOME). Install Eclipse Temurin JDK 11+ or switch Driver Mode to Native Rust."
                 .to_string()
         })?;
-        let bridge_file = ensure_bridge_java_file()?;
+        let (bridge_target, is_compiled_class) = ensure_bridge_java_target(&java)?;
         let cp = expand_jdbc_classpath(&profile.auth.jdbc_jar_paths);
+        let join_sep = if cfg!(windows) { ";" } else { ":" };
 
         let mut cmd = Command::new(&java);
-        if !cp.is_empty() {
-            cmd.arg("-cp").arg(&cp);
+        if is_compiled_class {
+            let full_cp = if cp.is_empty() {
+                bridge_target.to_string_lossy().to_string()
+            } else {
+                format!("{}{}{}", bridge_target.to_string_lossy(), join_sep, cp)
+            };
+            cmd.arg("-cp").arg(full_cp).arg("DataAnvilJdbcBridge");
+        } else {
+            if !cp.is_empty() {
+                cmd.arg("-cp").arg(&cp);
+            }
+            cmd.arg(&bridge_target);
         }
-        cmd.arg(&bridge_file)
-            .stdin(Stdio::piped())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
@@ -874,7 +908,16 @@ impl JdbcSession {
         src_table: Option<String>,
     ) -> Result<QueryResult, String> {
         let started = Instant::now();
-        let trimmed = sql.trim().trim_end_matches(';');
+        let trimmed_raw = sql.trim().trim_end_matches('/').trim();
+        let trimmed = if crate::db::oracle::is_plsql_block(trimmed_raw) {
+            if trimmed_raw.ends_with(';') {
+                trimmed_raw.to_string()
+            } else {
+                format!("{};", trimmed_raw)
+            }
+        } else {
+            trimmed_raw.trim_end_matches(';').trim().to_string()
+        };
         let v = self.roundtrip(&json!({
             "op": "query",
             "sql": trimmed,

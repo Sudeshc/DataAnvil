@@ -420,7 +420,31 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
             let mut p = ConnectionProfile::new_default(EngineKind::Postgres);
             p.auth.driver_mode = crate::models::DriverMode::Jdbc;
             p.auth.jdbc_url_override = trimmed.to_string();
-            p.name = "Custom JDBC Connection".into();
+            // Extract subprotocol & host/port/db from `jdbc:<vendor>://host:port/db` when present
+            let vendor = inner
+                .split(':')
+                .next()
+                .unwrap_or("jdbc")
+                .trim()
+                .to_uppercase();
+            if let Some((_, after_slashes)) = inner.split_once("://") {
+                let (hp, rest_path) = after_slashes
+                    .split_once(['/', ';', '?'])
+                    .unwrap_or((after_slashes, ""));
+                if let Some((h, ps)) = hp.rsplit_once(':') {
+                    p.host = h.trim().to_string();
+                    p.port = ps.trim().parse().unwrap_or(0);
+                } else if !hp.trim().is_empty() {
+                    p.host = hp.trim().to_string();
+                }
+                let db_part = rest_path.split(['?', ';']).next().unwrap_or("").trim();
+                if !db_part.is_empty() {
+                    p.database = db_part.to_string();
+                }
+                p.name = format!("{} JDBC ({})", vendor, p.host);
+            } else {
+                p.name = format!("{} JDBC Connection", vendor);
+            }
             return Ok(p);
         }
     }

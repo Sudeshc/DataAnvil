@@ -49,6 +49,20 @@ pub fn active_sessions_sql(engine: EngineKind) -> Option<&'static str> {
              WHERE s.is_user_process = 1 \
              ORDER BY r.total_elapsed_time DESC, s.session_id ASC",
         )
+    } else if engine == EngineKind::Oracle {
+        Some(
+            "SELECT TO_CHAR(s.sid) || ',' || TO_CHAR(s.serial#) AS pid, \
+             NVL(s.username, 'BACKGROUND') AS username, \
+             NVL(s.schemaname, '') AS db, \
+             NVL(s.status, 'INACTIVE') AS state, \
+             TO_CHAR(NVL(s.last_call_et, 0)) AS duration_s, \
+             NVL(s.event, NVL(s.machine, '')) AS wait_info, \
+             NVL(q.sql_text, '') AS query \
+             FROM v$session s \
+             LEFT JOIN v$sql q ON s.sql_id = q.sql_id AND q.child_number = 0 \
+             WHERE s.type = 'USER' \
+             ORDER BY (CASE WHEN s.status = 'ACTIVE' THEN 0 ELSE 1 END), s.last_call_et DESC",
+        )
     } else {
         None
     }
@@ -92,12 +106,39 @@ pub fn table_sizes_sql(engine: EngineKind, database: &str) -> Option<String> {
              ORDER BY size_bytes DESC"
                 .into(),
         )
+    } else if engine == EngineKind::Oracle {
+        Some(
+            "SELECT owner || '.' || table_name AS name, \
+             NVL(num_rows, 0) AS rows_est, \
+             NVL(blocks, 0) * 8192 AS size_bytes \
+             FROM all_tables \
+             WHERE owner NOT IN ('SYS', 'SYSTEM', 'OUTLN', 'XDB', 'WMSYS', 'CTXSYS', 'MDSYS', 'ORDSYS') \
+               AND ROWNUM <= 50"
+                .into(),
+        )
     } else {
         None
     }
 }
 
 pub fn build_kill_session_sql(engine: EngineKind, pid: &str) -> Result<String, String> {
+    if engine == EngineKind::Oracle {
+        let parts: Vec<String> = pid
+            .split(',')
+            .map(|p| p.chars().filter(|c| c.is_ascii_digit()).collect::<String>())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() == 2 {
+            return Ok(format!(
+                "ALTER SYSTEM KILL SESSION '{},{}' IMMEDIATE;",
+                parts[0], parts[1]
+            ));
+        }
+        return Err(format!(
+            "Invalid Oracle session 'sid,serial#': '{}'",
+            pid
+        ));
+    }
     let clean: String = pid.chars().filter(|c| c.is_ascii_digit()).collect();
     if clean.is_empty() {
         return Err(format!("Invalid numeric session PID '{}'", pid));
@@ -206,6 +247,10 @@ mod tests {
         assert_eq!(
             build_kill_session_sql(EngineKind::MsSql, "55").unwrap(),
             "KILL 55;"
+        );
+        assert_eq!(
+            build_kill_session_sql(EngineKind::Oracle, "142,8831").unwrap(),
+            "ALTER SYSTEM KILL SESSION '142,8831' IMMEDIATE;"
         );
         assert_eq!(format_bytes_pretty(2_097_152), "2.00 MB");
     }

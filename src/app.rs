@@ -776,6 +776,7 @@ pub struct DataAnvilApp {
     cancel_hub: QueryCancelHub,
     global_query_timeout_secs: u64,
     oauth_running: bool,
+    jdbc_downloading: bool,
     show_about_modal: bool,
     show_shortcuts_modal: bool,
     favorites: Vec<FavoriteQuery>,
@@ -1029,6 +1030,7 @@ impl DataAnvilApp {
             cancel_hub,
             global_query_timeout_secs: saved_ws.global_query_timeout_secs,
             oauth_running: false,
+            jdbc_downloading: false,
             show_about_modal: false,
             show_shortcuts_modal: false,
             favorites: saved_ws.favorites,
@@ -1329,10 +1331,15 @@ impl DataAnvilApp {
         } else if engine.is_tds_wire() {
             format!("SELECT TOP {} *\nFROM {}{};", limit, qualified, where_sql)
         } else if engine == EngineKind::Oracle {
-            format!(
-                "SELECT *\nFROM {}{}\nFETCH FIRST {} ROWS ONLY;",
-                qualified, where_sql, limit
-            )
+            // Works on ALL Oracle versions from 11g (11.2) through 12c, 19c, 21c, and 23ai!
+            if where_sql.is_empty() {
+                format!("SELECT *\nFROM {}\nWHERE ROWNUM <= {};", qualified, limit)
+            } else {
+                format!(
+                    "SELECT *\nFROM (\n  SELECT *\n  FROM {}{}\n)\nWHERE ROWNUM <= {};",
+                    qualified, where_sql, limit
+                )
+            }
         } else {
             format!("SELECT *\nFROM {}{}\nLIMIT {};", qualified, where_sql, limit)
         }
@@ -2588,6 +2595,7 @@ impl DataAnvilApp {
                     }
                 }
                 DbEvent::JdbcDriverDownloaded { result } => {
+                    self.jdbc_downloading = false;
                     match result {
                         Ok((jar_path, driver_class)) => {
                             self.editing_profile.auth.jdbc_jar_paths = jar_path.clone();
@@ -12567,14 +12575,23 @@ impl DataAnvilApp {
                                                     if let Some(spec) = crate::db::jdbc::find_driver_for_engine(
                                                         self.editing_profile.engine,
                                                     ) {
+                                                        let lbl = if self.jdbc_downloading {
+                                                            "Downloading..."
+                                                        } else {
+                                                            "Download Driver"
+                                                        };
                                                         if ui
-                                                            .button("Download Driver")
+                                                            .add_enabled(
+                                                                !self.jdbc_downloading,
+                                                                egui::Button::new(lbl),
+                                                            )
                                                             .on_hover_text(format!(
                                                                 "Download official {} from Maven Central",
                                                                 spec.label
                                                             ))
                                                             .clicked()
                                                         {
+                                                            self.jdbc_downloading = true;
                                                             self.test_result = Some((
                                                                 true,
                                                                 format!("Downloading {} from Maven Central...", spec.jar_filename),
@@ -17872,6 +17889,7 @@ mod ui_screen_tests {
             cancel_hub: QueryCancelHub::default(),
             global_query_timeout_secs: 30,
             oauth_running: false,
+            jdbc_downloading: false,
             show_about_modal: false,
             show_shortcuts_modal: false,
             favorites: vec![],

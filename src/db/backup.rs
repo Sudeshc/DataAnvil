@@ -127,8 +127,19 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
 
         if ch == ';' {
             let trimmed = strip_leading_comments(&current);
+            // If `current` is an Oracle PL/SQL block (`DECLARE` / `BEGIN` / `CREATE [OR REPLACE] PROCEDURE|FUNCTION|TRIGGER|PACKAGE`),
+            // only split on `;` once `BEGIN`/`CASE`/`LOOP`/`IF` nesting reaches its closing `END;`!
+            if !trimmed.is_empty() && is_incomplete_plsql_block(trimmed) {
+                current.push(';');
+                i += 1;
+                continue;
+            }
             if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
+                if crate::db::oracle::is_plsql_block(trimmed) {
+                    out.push(format!("{};", trimmed));
+                } else {
+                    out.push(trimmed.to_string());
+                }
             }
             current.clear();
             i += 1;
@@ -140,10 +151,67 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
     }
 
     let tail = strip_leading_comments(&current);
-    if !tail.is_empty() {
+    if !tail.is_empty() && tail != "/" {
         out.push(tail.to_string());
     }
     out
+}
+
+/// Checks whether a PL/SQL block currently being accumulated has not yet closed its outer `END`.
+fn is_incomplete_plsql_block(s: &str) -> bool {
+    if !crate::db::oracle::is_plsql_block(s) {
+        return false;
+    }
+    // Tokenize uppercase identifier words outside quotes/comments
+    let mut words: Vec<String> = Vec::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let c = chars[idx];
+        if c == '\'' {
+            idx += 1;
+            while idx < chars.len() {
+                if chars[idx] == '\'' {
+                    idx += 1;
+                    if idx < chars.len() && chars[idx] == '\'' {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = idx;
+            while idx < chars.len() && (chars[idx].is_ascii_alphanumeric() || chars[idx] == '_') {
+                idx += 1;
+            }
+            let w: String = chars[start..idx].iter().collect();
+            words.push(w.to_ascii_uppercase());
+            continue;
+        }
+        idx += 1;
+    }
+
+    let mut depth: i32 = 0;
+    let mut seen_begin_or_pkg = false;
+    let mut wi = 0;
+    while wi < words.len() {
+        let w = words[wi].as_str();
+        let prev = if wi > 0 { words[wi - 1].as_str() } else { "" };
+        if w == "BEGIN" || (w == "PACKAGE" && prev != "END") {
+            depth += 1;
+            seen_begin_or_pkg = true;
+        } else if (w == "IF" || w == "LOOP" || w == "CASE") && prev != "END" {
+            depth += 1;
+        } else if w == "END" {
+            depth -= 1;
+        }
+        wi += 1;
+    }
+    !seen_begin_or_pkg || depth > 0
 }
 
 fn strip_leading_comments(s: &str) -> &str {
@@ -193,5 +261,21 @@ mod tests {
         assert!(parts[1].contains("'hello; world'"));
         assert!(parts[2].contains("PERFORM 1;"));
         assert_eq!(parts[3], "SELECT * FROM t");
+
+        // Oracle PL/SQL blocks with inner semicolons must NOT split mid-block and must retain trailing `;`
+        let ora_script = r#"
+            BEGIN
+                INSERT INTO logs VALUES (1, 'start');
+                IF 1 = 1 THEN
+                    COMMIT;
+                END IF;
+            END;
+            SELECT * FROM logs;
+        "#;
+        let ora_parts = split_sql_statements(ora_script);
+        assert_eq!(ora_parts.len(), 2);
+        assert!(ora_parts[0].starts_with("BEGIN"));
+        assert!(ora_parts[0].ends_with("END;"));
+        assert_eq!(ora_parts[1], "SELECT * FROM logs");
     }
 }

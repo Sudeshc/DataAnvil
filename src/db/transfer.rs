@@ -6,6 +6,101 @@ use crate::models::{
 };
 use serde_json::Value;
 
+/// Builds a dialect-accurate limited `SELECT` query (works on Oracle 11g–23ai via `ROWNUM`, MSSQL via `TOP`, others via `LIMIT`).
+pub fn build_limited_select_sql(
+    engine: EngineKind,
+    qualified_table: &str,
+    select_expr: &str,
+    where_clause: &str,
+    limit: usize,
+) -> String {
+    let where_part = if where_clause.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", where_clause.trim())
+    };
+    if limit == 0 {
+        format!("SELECT {} FROM {}{};", select_expr, qualified_table, where_part)
+    } else if engine.is_tds_wire() {
+        format!(
+            "SELECT TOP {} {} FROM {}{};",
+            limit, select_expr, qualified_table, where_part
+        )
+    } else if engine == EngineKind::Oracle {
+        if where_part.is_empty() && select_expr.trim() == "*" {
+            format!(
+                "SELECT * FROM {} WHERE ROWNUM <= {};",
+                qualified_table, limit
+            )
+        } else {
+            format!(
+                "SELECT * FROM (SELECT {} FROM {}{}) WHERE ROWNUM <= {};",
+                select_expr, qualified_table, where_part, limit
+            )
+        }
+    } else {
+        format!(
+            "SELECT {} FROM {}{} LIMIT {};",
+            select_expr, qualified_table, where_part, limit
+        )
+    }
+}
+
+/// Builds a multi-row batch `INSERT` statement compatible with the target dialect
+/// (uses `INSERT ALL ... SELECT 1 FROM DUAL` on Oracle 11g–23ai and `VALUES (...), (...)` elsewhere).
+pub fn build_batch_insert_sql(
+    target_engine: EngineKind,
+    qualified_table: &str,
+    quoted_col_list: &str,
+    chunk: &[Vec<CellValue>],
+) -> String {
+    if target_engine == EngineKind::Oracle {
+        if chunk.len() == 1 {
+            let vals = chunk[0]
+                .iter()
+                .map(|c| format_cell_sql_literal(c, target_engine))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!(
+                "INSERT INTO {} ({}) VALUES ({});",
+                qualified_table, quoted_col_list, vals
+            );
+        }
+        let mut s = String::from("INSERT ALL\n");
+        for row in chunk {
+            let vals = row
+                .iter()
+                .map(|c| format_cell_sql_literal(c, target_engine))
+                .collect::<Vec<_>>()
+                .join(", ");
+            s.push_str(&format!(
+                "  INTO {} ({}) VALUES ({})\n",
+                qualified_table, quoted_col_list, vals
+            ));
+        }
+        s.push_str("SELECT 1 FROM DUAL;");
+        s
+    } else {
+        let tuples: Vec<String> = chunk
+            .iter()
+            .map(|row| {
+                let vals = row
+                    .iter()
+                    .map(|c| format_cell_sql_literal(c, target_engine))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({})", vals)
+            })
+            .collect();
+        format!(
+            "INSERT INTO {} ({}) VALUES {};",
+            qualified_table,
+            quoted_col_list,
+            tuples.join(", ")
+        )
+    }
+}
+
 /// Formats a qualified table identifier cleanly per engine (supports 3-part `catalog.schema.table`).
 pub fn qualify_table(engine: EngineKind, schema: &str, table: &str) -> String {
     if schema.is_empty() || engine.is_file_based() {
@@ -261,6 +356,20 @@ pub fn map_column_type(src_type: &str, target: EngineKind) -> String {
         } else {
             "NVARCHAR(MAX)".into()
         }
+    } else if target == EngineKind::Oracle {
+        if is_bool {
+            "NUMBER(1)".into()
+        } else if is_int && !is_long_text {
+            "NUMBER(19)".into()
+        } else if is_float {
+            "NUMBER".into()
+        } else if is_date {
+            "TIMESTAMP".into()
+        } else if is_json || is_long_text {
+            "CLOB".into()
+        } else {
+            "VARCHAR2(4000)".into()
+        }
     } else if target == EngineKind::ClickHouse {
         if is_bool {
             "Nullable(Bool)".into()
@@ -296,12 +405,16 @@ pub fn build_create_table_sql(
 
     for col in columns {
         let mut ty = map_column_type(&col.data_type, target_engine);
-        // MySQL & SQL Server require bounded key lengths for PK columns (not TEXT/LONGTEXT/NVARCHAR(MAX))
+        // MySQL, SQL Server & Oracle require bounded key lengths for PK columns (not TEXT/LONGTEXT/NVARCHAR(MAX)/CLOB)
         if col.is_primary_key {
             if target_engine.is_mysql_wire() && (ty == "TEXT" || ty == "LONGTEXT") {
                 ty = "VARCHAR(191)".into();
             } else if target_engine.is_tds_wire() && ty == "NVARCHAR(MAX)" {
                 ty = "NVARCHAR(255)".into();
+            } else if target_engine == EngineKind::Oracle
+                && (ty == "CLOB" || ty == "VARCHAR2(4000)")
+            {
+                ty = "VARCHAR2(255)".into();
             }
         }
         let null_sql = if col.is_primary_key { " NOT NULL" } else { "" };
@@ -321,6 +434,12 @@ pub fn build_create_table_sql(
             qual.replace('\'', "''"),
             qual,
             defs.join(",\n")
+        )
+    } else if target_engine == EngineKind::Oracle {
+        let inner = format!("CREATE TABLE {} (\n{}\n)", qual, defs.join(",\n"));
+        format!(
+            "BEGIN\n  EXECUTE IMMEDIATE '{}';\nEXCEPTION\n  WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF;\nEND;",
+            inner.replace('\'', "''")
         )
     } else if target_engine == EngineKind::ClickHouse {
         let order_col = columns
@@ -392,7 +511,10 @@ pub fn format_cell_sql_literal(cell: &CellValue, target_engine: EngineKind) -> S
     match cell {
         CellValue::Null => "NULL".into(),
         CellValue::Bool(b) => {
-            if target_engine.is_tds_wire() || target_engine.is_file_based() {
+            if target_engine.is_tds_wire()
+                || target_engine.is_file_based()
+                || target_engine == EngineKind::Oracle
+            {
                 if *b { "1".into() } else { "0".into() }
             } else if *b {
                 "TRUE".into()
@@ -457,7 +579,17 @@ pub fn build_maintenance_sql(
                 vec![format!("TRUNCATE TABLE {};", qual)]
             }
         }
-        TableMaintenanceOp::DropTable => vec![format!("DROP TABLE IF EXISTS {};", qual)],
+        TableMaintenanceOp::DropTable => {
+            if engine == EngineKind::Oracle {
+                let inner = format!("DROP TABLE {} CASCADE CONSTRAINTS PURGE", qual);
+                vec![format!(
+                    "BEGIN EXECUTE IMMEDIATE '{}'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -942 THEN RAISE; END IF; END;",
+                    inner.replace('\'', "''")
+                )]
+            } else {
+                vec![format!("DROP TABLE IF EXISTS {};", qual)]
+            }
+        }
     }
 }
 
@@ -687,5 +819,26 @@ mod tests {
             qualify_table(EngineKind::Snowflake, "PROD_DB.PUBLIC", "ORDERS"),
             "\"PROD_DB\".\"PUBLIC\".\"ORDERS\""
         );
+
+        // Oracle 11g–23ai dialect checks (ROWNUM, INSERT ALL, idempotent CREATE/DROP TABLE)
+        assert_eq!(
+            build_limited_select_sql(EngineKind::Oracle, "\"HR\".\"EMP\"", "*", "", 200),
+            "SELECT * FROM \"HR\".\"EMP\" WHERE ROWNUM <= 200;"
+        );
+        let ora_ddl = build_create_table_sql(EngineKind::Oracle, "HR", "ORDERS", &inferred);
+        assert!(ora_ddl.contains("VARCHAR2(255) NOT NULL"));
+        assert!(ora_ddl.contains("\"items\" CLOB"));
+        assert!(ora_ddl.contains("SQLCODE != -955"));
+        let ora_ins = build_batch_insert_sql(
+            EngineKind::Oracle,
+            "\"HR\".\"T\"",
+            "\"ID\", \"FLAG\"",
+            &[
+                vec![CellValue::Int(1), CellValue::Bool(true)],
+                vec![CellValue::Int(2), CellValue::Bool(false)],
+            ],
+        );
+        assert!(ora_ins.starts_with("INSERT ALL\n"));
+        assert!(ora_ins.ends_with("SELECT 1 FROM DUAL;"));
     }
 }

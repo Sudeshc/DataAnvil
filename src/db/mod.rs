@@ -877,10 +877,26 @@ pub fn spawn_db_worker(
                                 let (cancel_flag, cancel_notify) =
                                     worker_cancel_hub.register(tab_id);
                                 let pg_cancel = if let ActiveBackend::Postgres(c) = &sess.backend {
-                                    Some(c.cancel_token())
+                                    Some((c.cancel_token(), sess.profile.clone()))
                                 } else {
                                     None
                                 };
+                                let fire_pg_cancel = |pair: Option<(tokio_postgres::CancelToken, ConnectionProfile)>| {
+                                    if let Some((tok, prof)) = pair {
+                                        tokio::spawn(async move {
+                                            if prof.ssl_mode != crate::models::SslMode::Disable {
+                                                if let Ok(connector) = auth::build_tls_connector(&prof) {
+                                                    let tls = postgres_native_tls::MakeTlsConnector::new(connector);
+                                                    if tok.cancel_query(tls).await.is_ok() {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            let _ = tok.cancel_query(tokio_postgres::NoTls).await;
+                                        });
+                                    }
+                                };
+                                let mut was_aborted = false;
                                 let res = rt.block_on(async {
                                     let exec_fut = run_script_or_query_on_session_cancellable(
                                         sess,
@@ -891,20 +907,14 @@ pub fn spawn_db_worker(
                                         tokio::select! {
                                             r = exec_fut => r,
                                             _ = cancel_notify.notified() => {
-                                                if let Some(tok) = pg_cancel {
-                                                    tokio::spawn(async move {
-                                                        let _ = tok.cancel_query(tokio_postgres::NoTls).await;
-                                                    });
-                                                }
+                                                was_aborted = true;
+                                                fire_pg_cancel(pg_cancel);
                                                 Err("Query cancelled by user.".into())
                                             }
                                             _ = tokio::time::sleep(Duration::from_secs(effective_timeout)) => {
+                                                was_aborted = true;
                                                 cancel_flag.store(true, Ordering::SeqCst);
-                                                if let Some(tok) = pg_cancel {
-                                                    tokio::spawn(async move {
-                                                        let _ = tok.cancel_query(tokio_postgres::NoTls).await;
-                                                    });
-                                                }
+                                                fire_pg_cancel(pg_cancel);
                                                 Err(format!(
                                                     "Query timed out after {}s (adjust timeout in Connection Settings or Toolbar).",
                                                     effective_timeout
@@ -915,16 +925,18 @@ pub fn spawn_db_worker(
                                         tokio::select! {
                                             r = exec_fut => r,
                                             _ = cancel_notify.notified() => {
-                                                if let Some(tok) = pg_cancel {
-                                                    tokio::spawn(async move {
-                                                        let _ = tok.cancel_query(tokio_postgres::NoTls).await;
-                                                    });
-                                                }
+                                                was_aborted = true;
+                                                fire_pg_cancel(pg_cancel);
                                                 Err("Query cancelled by user.".into())
                                             }
                                         }
                                     }
                                 });
+                                if was_aborted {
+                                    if let ActiveBackend::Oracle(ora) = &sess.backend {
+                                        rt.block_on(ora.recover_cancelled());
+                                    }
+                                }
                                 worker_cancel_hub.clear(tab_id);
                                 if res.is_ok() && is_ddl_sql(&sql) {
                                     if let Ok(schema) = rt.block_on(introspect_session(sess)) {
@@ -1028,6 +1040,18 @@ pub fn spawn_db_worker(
                                 )
                                 .ok()
                                 .map(|sg| (sg.tables, sg.indexes)),
+                                ActiveBackend::Oracle(client) => rt
+                                    .block_on(client.list_schema_tables(&target_db_hint))
+                                    .ok()
+                                    .map(|t| (t, Vec::new())),
+                                ActiveBackend::Jdbc(client) => client
+                                    .list_schema_tables(&target_db_hint)
+                                    .ok()
+                                    .map(|t| (t, Vec::new())),
+                                ActiveBackend::Extra(client) => client
+                                    .list_schema_tables(&target_db_hint)
+                                    .ok()
+                                    .map(|t| (t, Vec::new())),
                                 _ => None,
                             };
                             if let Some((tables, indexes)) = loaded_opt {
@@ -1477,11 +1501,7 @@ async fn execute_data_diff(
             .ok_or_else(|| "Source connection is not active.".to_string())?;
         let eng = src.profile.engine;
         let q = transfer::qualify_table(eng, source_schema, source_table);
-        let sql = if eng.is_tds_wire() {
-            format!("SELECT TOP {} * FROM {};", lim, q)
-        } else {
-            format!("SELECT * FROM {} LIMIT {};", q, lim)
-        };
+        let sql = transfer::build_limited_select_sql(eng, &q, "*", "", lim);
         (run_query_on_session(src, &sql).await?, eng)
     };
 
@@ -1491,11 +1511,7 @@ async fn execute_data_diff(
             .ok_or_else(|| "Target connection is not active.".to_string())?;
         let eng = dst.profile.engine;
         let q = transfer::qualify_table(eng, target_schema, target_table);
-        let sql = if eng.is_tds_wire() {
-            format!("SELECT TOP {} * FROM {};", lim, q)
-        } else {
-            format!("SELECT * FROM {} LIMIT {};", q, lim)
-        };
+        let sql = transfer::build_limited_select_sql(eng, &q, "*", "", lim);
         (run_query_on_session(dst, &sql).await?, eng)
     };
 
@@ -2095,11 +2111,7 @@ async fn execute_mock_data(
             if let Some((ref_tbl, ref_col)) = &rule.fk_target {
                 let q_tbl = transfer::qualify_table(eng, &spec.schema, ref_tbl);
                 let q_col = eng.quote_ident(ref_col);
-                let sql = if eng.is_tds_wire() {
-                    format!("SELECT TOP 200 {} FROM {};", q_col, q_tbl)
-                } else {
-                    format!("SELECT {} FROM {} LIMIT 200;", q_col, q_tbl)
-                };
+                let sql = transfer::build_limited_select_sql(eng, &q_tbl, &q_col, "", 200);
                 if let Ok(res) = run_query_on_session(sess, &sql).await {
                     let vals: Vec<CellValue> = res
                         .rows
@@ -2330,20 +2342,15 @@ async fn execute_data_transfer(
                 (q, extra_ix)
             } else {
                 let qual = transfer::qualify_table(src_engine, s_schema, s_table);
-                let select_sql = if effective_limit == 0 {
-                    format!("SELECT * FROM {};", qual)
-                } else if src_engine.is_tds_wire() {
-                    format!("SELECT TOP {} * FROM {};", effective_limit, qual)
-                } else {
-                    format!("SELECT * FROM {} LIMIT {};", qual, effective_limit)
-                };
+                let select_sql =
+                    transfer::build_limited_select_sql(src_engine, &qual, "*", "", effective_limit);
                 (run_query_on_session(src, &select_sql).await, Vec::new())
             }
         };
 
         match qres {
             Ok(res) => {
-                let declared_cols: Vec<ColumnMeta> = src_schema
+                let mut declared_cols: Vec<ColumnMeta> = src_schema
                     .tables
                     .iter()
                     .find(|t| {
@@ -2354,6 +2361,28 @@ async fn execute_data_transfer(
                     })
                     .map(|t| t.columns.clone())
                     .unwrap_or_default();
+
+                // On lazy-metadata engines (Oracle, Trino, Snowflake, Databricks, JDBC),
+                // fetch exact declared columns on demand so even empty Structure-Only copies preserve types & PKs!
+                if declared_cols.is_empty() && !src_is_schemaless {
+                    if let Some(src) = sessions.get_mut(&spec.source_conn_id) {
+                        declared_cols = match &mut src.backend {
+                            ActiveBackend::Oracle(c) => c
+                                .list_table_columns(s_schema, s_table)
+                                .await
+                                .map(|(cols, _)| cols)
+                                .unwrap_or_default(),
+                            ActiveBackend::Jdbc(c) => c
+                                .list_table_columns(s_schema, s_table)
+                                .map(|(cols, _)| cols)
+                                .unwrap_or_default(),
+                            ActiveBackend::Extra(c) => c
+                                .list_table_columns(s_schema, s_table)
+                                .unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                    }
+                }
 
                 // Auto-judge full SQL column schema (preserving SQL types for SQL sources,
                 // and inferring exact types + nested JSONB + _id PK for NoSQL sources!)
@@ -2612,23 +2641,8 @@ async fn execute_data_transfer(
                     .join(", ");
 
                 for chunk in tbl.rows.chunks(50) {
-                    let tuples: Vec<String> = chunk
-                        .iter()
-                        .map(|row| {
-                            let vals = row
-                                .iter()
-                                .map(|c| transfer::format_cell_sql_literal(c, target_engine))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            format!("({})", vals)
-                        })
-                        .collect();
-                    let insert_sql = format!(
-                        "INSERT INTO {} ({}) VALUES {};",
-                        qual,
-                        col_list,
-                        tuples.join(", ")
-                    );
+                    let insert_sql =
+                        transfer::build_batch_insert_sql(target_engine, &qual, &col_list, chunk);
                     if let Err(e) = run_query_on_session(target, &insert_sql).await {
                         t_err = Some(format!("Insert failed: {}", e));
                         break;
@@ -2791,23 +2805,8 @@ async fn execute_file_import(
             .collect::<Vec<_>>()
             .join(", ");
         for chunk in rows.chunks(50) {
-            let tuples: Vec<String> = chunk
-                .iter()
-                .map(|row| {
-                    let vals = row
-                        .iter()
-                        .map(|c| transfer::format_cell_sql_literal(c, target_engine))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("({})", vals)
-                })
-                .collect();
-            let insert_sql = format!(
-                "INSERT INTO {} ({}) VALUES {};",
-                qual,
-                col_list,
-                tuples.join(", ")
-            );
+            let insert_sql =
+                transfer::build_batch_insert_sql(target_engine, &qual, &col_list, chunk);
             if let Err(e) = run_query_on_session(target, &insert_sql).await {
                 report.errors.push(format!("Import insert failed: {}", e));
                 return report;
@@ -3045,6 +3044,8 @@ async fn load_server_variables(sess: &mut LiveSession) -> Result<Vec<ServerVarEn
         "SELECT name, CAST(value_in_use AS NVARCHAR(256)), CAST(description AS NVARCHAR(256)) FROM sys.configurations ORDER BY name;"
     } else if eng == EngineKind::ClickHouse {
         "SELECT name, value, description FROM system.settings ORDER BY name LIMIT 400;"
+    } else if eng == EngineKind::Oracle {
+        "SELECT name, NVL(display_value, NVL(value, '')), NVL(description, '') FROM v$parameter ORDER BY name"
     } else {
         return Err(format!(
             "Server configuration variables are not exposed via SQL on {}.",
