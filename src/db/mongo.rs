@@ -82,28 +82,42 @@ impl MongoClient {
         port_override: Option<u16>,
     ) -> Result<Self, String> {
         let mut srv_auth_source: Option<String> = None;
-        let (host, port) = if profile.auth.use_srv && host_override.is_none() {
+        let mut endpoints: Vec<(String, u16)> = Vec::new();
+        let default_port = port_override.unwrap_or(profile.port).max(1);
+        if profile.auth.use_srv && host_override.is_none() {
             let srv = resolve_mongodb_srv(&profile.host)?;
             srv_auth_source = srv.auth_source;
-            (srv.host, srv.port)
+            endpoints.push((srv.host, srv.port));
         } else {
-            (
-                host_override.unwrap_or(&profile.host).trim().to_string(),
-                port_override.unwrap_or(profile.port),
-            )
-        };
-        let addr = format!("{}:{}", host, port);
-
-        let sock_addr = addr
-            .to_socket_addrs()
-            .map_err(|e| format!("DNS lookup failed for {}: {}", addr, e))?
-            .next()
-            .ok_or_else(|| format!("Could not resolve {}", addr))?;
-
-        let tcp = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(8))
-            .map_err(|e| format!("MongoDB/DocumentDB connect failed ({}): {}", addr, e))?;
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(8)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
+            let raw_host = host_override.unwrap_or(&profile.host).trim();
+            for part in raw_host.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if let Some((h, ps)) = p.rsplit_once(':') {
+                    endpoints.push((h.trim().to_string(), ps.trim().parse().unwrap_or(default_port)));
+                } else {
+                    endpoints.push((p.to_string(), default_port));
+                }
+            }
+            if host_override.is_none() && !profile.auth.multi_hosts.trim().is_empty() {
+                for part in profile.auth.multi_hosts.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    if let Some((h, ps)) = p.rsplit_once(':') {
+                        endpoints.push((h.trim().to_string(), ps.trim().parse().unwrap_or(default_port)));
+                    } else {
+                        endpoints.push((p.to_string(), default_port));
+                    }
+                }
+            }
+        }
+        if endpoints.is_empty() {
+            endpoints.push((profile.host.trim().to_string(), default_port));
+        }
 
         let is_docdb = profile.engine == crate::models::EngineKind::DocumentDb;
         let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
@@ -111,25 +125,47 @@ impl MongoClient {
             || profile.auth.use_srv
             || profile.auth.mode == AuthMode::ClientCertMtls
             || !profile.auth.ca_cert_path.trim().is_empty();
-        let tls_domain = if profile.auth.use_srv && host_override.is_none() {
-            host.as_str()
-        } else {
-            profile.host.trim()
-        };
-        let stream = if use_tls {
-            let connector = build_tls_connector(profile)?;
-            let tls = connector
-                .connect(tls_domain, tcp)
-                .map_err(|e| {
-                    format!(
-                        "MongoDB/DocumentDB TLS handshake failed ({}): {}",
-                        tls_domain, e
-                    )
-                })?;
-            MongoStream::Tls(Box::new(tls))
-        } else {
-            MongoStream::Plain(tcp)
-        };
+
+        let mut connected_opt: Option<(MongoStream, String)> = None;
+        let mut last_conn_err = String::new();
+        for (ep_host, ep_port) in &endpoints {
+            let addr = format!("{}:{}", ep_host, ep_port);
+            let sock_addr = match addr.to_socket_addrs().ok().and_then(|mut it| it.next()) {
+                Some(sa) => sa,
+                None => {
+                    last_conn_err = format!("DNS lookup failed for {}", addr);
+                    continue;
+                }
+            };
+            let tcp = match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(8)) {
+                Ok(t) => t,
+                Err(e) => {
+                    last_conn_err = format!("MongoDB/DocumentDB connect failed ({}): {}", addr, e);
+                    continue;
+                }
+            };
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(8)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
+
+            let stream = if use_tls {
+                let connector = build_tls_connector(profile)?;
+                match connector.connect(ep_host.as_str(), tcp) {
+                    Ok(tls) => MongoStream::Tls(Box::new(tls)),
+                    Err(e) => {
+                        last_conn_err = format!(
+                            "MongoDB/DocumentDB TLS handshake failed ({}): {}",
+                            ep_host, e
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                MongoStream::Plain(tcp)
+            };
+            connected_opt = Some((stream, addr));
+            break;
+        }
+        let (stream, addr) = connected_opt.ok_or(last_conn_err)?;
 
         let trimmed_db = profile.database.trim();
         let explicit_database = if trimmed_db.is_empty() || trimmed_db.eq_ignore_ascii_case("admin") {

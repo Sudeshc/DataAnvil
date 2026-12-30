@@ -18,6 +18,11 @@ fn build_mysql_ssl_opts(profile: &ConnectionProfile) -> SslOpts {
     let mut ssl = SslOpts::default();
     if profile.trust_server_cert && profile.ssl_mode != SslMode::VerifyCa {
         ssl = ssl.with_danger_accept_invalid_certs(true);
+        if !profile.auth.verify_hostname {
+            ssl = ssl.with_danger_skip_domain_validation(true);
+        }
+    } else if profile.ssl_mode == SslMode::VerifyCa && !profile.auth.verify_hostname {
+        ssl = ssl.with_danger_skip_domain_validation(true);
     }
     if !profile.auth.ca_cert_path.trim().is_empty() {
         ssl = ssl.with_root_cert_path(Some(PathBuf::from(profile.auth.ca_cert_path.trim())));
@@ -61,23 +66,36 @@ pub fn connect_mysql(
         _ => (!profile.password.is_empty()).then(|| profile.password.clone()),
     };
 
-    let opts = OptsBuilder::new()
-        .ip_or_hostname(Some(host_override.unwrap_or(&profile.host)))
-        .tcp_port(port_override.unwrap_or(profile.port))
-        .user(if profile.username.is_empty() {
-            None
+    let primary_host = host_override.unwrap_or(&profile.host).trim();
+    let primary_port = port_override.unwrap_or(profile.port);
+    let mut endpoints: Vec<(String, u16)> = Vec::new();
+    for part in primary_host.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((h, ps)) = p.rsplit_once(':') {
+            endpoints.push((h.trim().to_string(), ps.trim().parse().unwrap_or(primary_port)));
         } else {
-            Some(profile.username.as_str())
-        })
-        .pass(effective_password.as_deref())
-        .db_name(if profile.database.is_empty() {
-            None
-        } else {
-            Some(profile.database.as_str())
-        })
-        .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)))
-        .read_timeout(Some(std::time::Duration::from_secs(20)))
-        .write_timeout(Some(std::time::Duration::from_secs(15)));
+            endpoints.push((p.to_string(), primary_port));
+        }
+    }
+    if host_override.is_none() && !profile.auth.multi_hosts.trim().is_empty() {
+        for part in profile.auth.multi_hosts.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((h, ps)) = p.rsplit_once(':') {
+                endpoints.push((h.trim().to_string(), ps.trim().parse().unwrap_or(primary_port)));
+            } else {
+                endpoints.push((p.to_string(), primary_port));
+            }
+        }
+    }
+    if endpoints.is_empty() {
+        endpoints.push((primary_host.to_string(), primary_port));
+    }
 
     let force_tls = matches!(
         profile.auth.mode,
@@ -90,23 +108,82 @@ pub fn connect_mysql(
         profile.ssl_mode
     };
 
-    match effective_ssl {
-        SslMode::Disable => {
-            Conn::new(opts).map_err(|e| format!("MySQL connection error: {}", e))
+    let init_sqls: Vec<String> = profile
+        .auth
+        .driver_properties
+        .get("init")
+        .map(|s| s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+
+    let mut last_err = String::new();
+    for (ep_host, ep_port) in endpoints {
+        let mut opts = OptsBuilder::new()
+            .ip_or_hostname(Some(ep_host.as_str()))
+            .tcp_port(ep_port)
+            .user(if profile.username.is_empty() {
+                None
+            } else {
+                Some(profile.username.as_str())
+            })
+            .pass(effective_password.as_deref())
+            .db_name(if profile.database.is_empty() {
+                None
+            } else {
+                Some(profile.database.as_str())
+            })
+            .tcp_connect_timeout(Some(std::time::Duration::from_secs(
+                profile.query_timeout_secs.clamp(8, 30),
+            )))
+            .read_timeout(Some(std::time::Duration::from_secs(20)))
+            .write_timeout(Some(std::time::Duration::from_secs(15)));
+
+        if !init_sqls.is_empty() {
+            opts = opts.init(init_sqls.clone());
         }
-        SslMode::Prefer => {
-            let ssl = build_mysql_ssl_opts(profile);
-            let opts_tls = opts.clone().ssl_opts(ssl);
-            match Conn::new(opts_tls) {
-                Ok(c) => Ok(c),
-                Err(_) => Conn::new(opts).map_err(|e| format!("MySQL connection error: {}", e)),
+        if let Some(ka) = profile
+            .auth
+            .driver_properties
+            .get("tcp_keepalive_time_ms")
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            opts = opts.tcp_keepalive_time_ms(Some(ka));
+        }
+
+        let res = match effective_ssl {
+            SslMode::Disable => {
+                Conn::new(opts).map_err(|e| format!("MySQL connection error: {}", e))
             }
-        }
-        SslMode::Require | SslMode::VerifyCa => {
-            let ssl = build_mysql_ssl_opts(profile);
-            Conn::new(opts.ssl_opts(ssl)).map_err(|e| format!("MySQL TLS connection error: {}", e))
+            SslMode::Prefer => {
+                let ssl = build_mysql_ssl_opts(profile);
+                match Conn::new(opts.clone().ssl_opts(ssl)) {
+                    Ok(c) => Ok(c),
+                    Err(tls_err) => {
+                        let emsg = tls_err.to_string().to_lowercase();
+                        // Do not mask real authentication failures by retrying plain TCP
+                        if emsg.contains("access denied") || emsg.contains("1045") {
+                            Err(format!("MySQL authentication error: {}", tls_err))
+                        } else {
+                            Conn::new(opts).map_err(|e| {
+                                format!("MySQL connection error (TLS failed: {}): {}", tls_err, e)
+                            })
+                        }
+                    }
+                }
+            }
+            SslMode::Require | SslMode::VerifyCa => {
+                let ssl = build_mysql_ssl_opts(profile);
+                Conn::new(opts.ssl_opts(ssl))
+                    .map_err(|e| format!("MySQL TLS connection error: {}", e))
+            }
+        };
+
+        match res {
+            Ok(conn) => return Ok(conn),
+            Err(e) => last_err = e,
         }
     }
+
+    Err(last_err)
 }
 
 pub fn introspect_mysql(conn: &mut Conn, db_name: &str) -> Result<SchemaGraph, String> {

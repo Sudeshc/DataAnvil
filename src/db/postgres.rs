@@ -126,7 +126,7 @@ pub async fn connect_postgres(
     host_override: Option<&str>,
     port_override: Option<u16>,
 ) -> Result<Client, String> {
-    let target_host = host_override.unwrap_or(&profile.host);
+    let target_host = host_override.unwrap_or(&profile.host).trim();
     let target_port = port_override.unwrap_or(profile.port);
 
     let effective_password: Option<String> = match profile.auth.mode {
@@ -153,23 +153,66 @@ pub async fn connect_postgres(
         _ => (!profile.password.is_empty()).then(|| profile.password.clone()),
     };
 
-    let mut cfg = Config::new();
-    cfg.host(target_host);
-    cfg.port(target_port);
-    if !profile.username.is_empty() {
-        cfg.user(&profile.username);
+    // Build candidate host list (supports Aurora/Patroni/CockroachDB/YugabyteDB multi-host failover)
+    let mut endpoints: Vec<(String, u16)> = Vec::new();
+    for part in target_host.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((h, port_s)) = p.rsplit_once(':') {
+            let pr = port_s.trim().parse::<u16>().unwrap_or(target_port);
+            endpoints.push((h.trim().to_string(), pr));
+        } else {
+            endpoints.push((p.to_string(), target_port));
+        }
     }
-    if let Some(pwd) = &effective_password {
-        cfg.password(pwd);
+    if host_override.is_none() && !profile.auth.multi_hosts.trim().is_empty() {
+        for part in profile.auth.multi_hosts.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((h, port_s)) = p.rsplit_once(':') {
+                let pr = port_s.trim().parse::<u16>().unwrap_or(target_port);
+                endpoints.push((h.trim().to_string(), pr));
+            } else {
+                endpoints.push((p.to_string(), target_port));
+            }
+        }
     }
+    if endpoints.is_empty() {
+        endpoints.push((target_host.to_string(), target_port));
+    }
+
+    // Engine-appropriate default maintenance DB when left blank (avoids failing on CockroachDB/Redshift/QuestDB/Yugabyte)
+    let mut candidate_dbs: Vec<String> = Vec::new();
     if !profile.database.trim().is_empty() {
-        cfg.dbname(profile.database.trim());
+        candidate_dbs.push(profile.database.trim().to_string());
     } else {
-        // Connect to standard maintenance DB when no specific database is chosen,
-        // so we can discover and browse ALL databases & schemas on the server.
-        cfg.dbname("postgres");
+        let primary_def = match profile.engine {
+            crate::models::EngineKind::CockroachDb => "defaultdb",
+            crate::models::EngineKind::YugabyteDb => "yugabyte",
+            crate::models::EngineKind::QuestDb => "qdb",
+            crate::models::EngineKind::Redshift => "dev",
+            _ => "postgres",
+        };
+        candidate_dbs.push(primary_def.to_string());
+        if !profile.username.trim().is_empty()
+            && !profile.username.trim().eq_ignore_ascii_case(primary_def)
+        {
+            candidate_dbs.push(profile.username.trim().to_string());
+        }
+        if primary_def != "postgres" {
+            candidate_dbs.push("postgres".to_string());
+        }
     }
-    cfg.connect_timeout(std::time::Duration::from_secs(10));
+
+    let app_name = if profile.auth.application_name.trim().is_empty() {
+        "DataAnvil"
+    } else {
+        profile.auth.application_name.trim()
+    };
 
     let force_tls = matches!(
         profile.auth.mode,
@@ -183,42 +226,95 @@ pub async fn connect_postgres(
         profile.ssl_mode
     };
 
-    match effective_ssl {
-        SslMode::Disable => {
-            let (client, connection) = cfg
-                .connect(NoTls)
-                .await
-                .map_err(|e| format!("PostgreSQL connection error: {}", e))?;
-            tokio::spawn(async move {
-                let _ = connection.await;
-            });
-            Ok(client)
-        }
-        SslMode::Prefer | SslMode::Require | SslMode::VerifyCa => {
-            let connector = build_tls_connector(profile)?;
-            let tls = MakeTlsConnector::new(connector);
+    let mut last_err = String::new();
+    for (ep_host, ep_port) in &endpoints {
+        for db_cand in &candidate_dbs {
+            let mut cfg = Config::new();
+            cfg.host(ep_host);
+            cfg.port(*ep_port);
+            if !profile.username.is_empty() {
+                cfg.user(&profile.username);
+            }
+            if let Some(pwd) = &effective_password {
+                cfg.password(pwd);
+            }
+            cfg.dbname(db_cand);
+            cfg.application_name(app_name);
+            cfg.connect_timeout(std::time::Duration::from_secs(
+                profile.query_timeout_secs.clamp(8, 30),
+            ));
+            if let Some(opts) = profile.auth.driver_properties.get("options") {
+                if !opts.trim().is_empty() {
+                    cfg.options(opts.trim());
+                }
+            }
 
-            match cfg.connect(tls).await {
-                Ok((client, connection)) => {
-                    tokio::spawn(async move {
-                        let _ = connection.await;
-                    });
-                    Ok(client)
+            let attempt = match effective_ssl {
+                SslMode::Disable => cfg
+                    .connect(NoTls)
+                    .await
+                    .map(|(client, connection)| {
+                        tokio::spawn(async move {
+                            let _ = connection.await;
+                        });
+                        client
+                    })
+                    .map_err(|e| format!("PostgreSQL connection error: {}", e)),
+                SslMode::Prefer | SslMode::Require | SslMode::VerifyCa => {
+                    let connector = build_tls_connector(profile)?;
+                    let tls = MakeTlsConnector::new(connector);
+                    match cfg.connect(tls).await {
+                        Ok((client, connection)) => {
+                            tokio::spawn(async move {
+                                let _ = connection.await;
+                            });
+                            Ok(client)
+                        }
+                        Err(tls_err) if effective_ssl == SslMode::Prefer => {
+                            let msg = tls_err.to_string();
+                            let looks_auth = msg.to_lowercase().contains("password")
+                                || msg.to_lowercase().contains("authentication")
+                                || msg.to_lowercase().contains("does not exist");
+                            if looks_auth {
+                                Err(format!("PostgreSQL connection error: {}", msg))
+                            } else {
+                                cfg.connect(NoTls)
+                                    .await
+                                    .map(|(client, connection)| {
+                                        tokio::spawn(async move {
+                                            let _ = connection.await;
+                                        });
+                                        client
+                                    })
+                                    .map_err(|e| {
+                                        format!(
+                                            "PostgreSQL connection error (TLS failed: {}): {}",
+                                            tls_err, e
+                                        )
+                                    })
+                            }
+                        }
+                        Err(e) => Err(format!("PostgreSQL TLS connection error: {}", e)),
+                    }
                 }
-                Err(tls_err) if effective_ssl == SslMode::Prefer => {
-                    let (client, connection) = cfg
-                        .connect(NoTls)
-                        .await
-                        .map_err(|e| format!("PostgreSQL connection error (TLS failed: {}): {}", tls_err, e))?;
-                    tokio::spawn(async move {
-                        let _ = connection.await;
-                    });
-                    Ok(client)
+            };
+
+            match attempt {
+                Ok(client) => return Ok(client),
+                Err(e) => {
+                    let db_missing = e.to_lowercase().contains("database")
+                        && e.to_lowercase().contains("does not exist");
+                    last_err = e;
+                    // Only try fallback maintenance DBs if this DB genuinely does not exist
+                    if !db_missing {
+                        break;
+                    }
                 }
-                Err(e) => Err(format!("PostgreSQL TLS connection error: {}", e)),
             }
         }
     }
+
+    Err(last_err)
 }
 
 pub async fn introspect_postgres(client: &Client, db_name: &str) -> Result<SchemaGraph, String> {

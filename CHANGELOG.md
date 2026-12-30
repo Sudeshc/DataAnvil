@@ -2,6 +2,29 @@
 
 All notable changes to **DataAnvil** are documented in this file.
 
+## [1.3.0] - 2026-12-30
+
+### Added
+- **Native Pure-Rust Oracle 11g–23ai Driver (`src/db/oracle.rs`)**:
+  - Replaced the port 1521 TCP stub with **`oracle-thin` 0.1.1** (pure Rust, zero Instant Client / OCI / C SDK needed) supporting **Oracle 11g (11.2), 12c, 18c, 19c, 21c, and 23c/23ai** over TCP/TCPS.
+  - Supports **Service Name**, **SID**, **TNS Descriptor (`(DESCRIPTION=...)`)**, **`tnsnames.ora` Alias** (with one-click `Pick alias...` dropdown), **Oracle Cloud `Wallet_*.zip` auto-extraction** (`ewallet.pem` + `tnsnames.ora`), administrative privileges (`SYSDBA`, `SYSOPER`, `SYSBACKUP`, `SYSDG`, `SYSKM`, `SYSASM`, `SYSRAC`), proxy users (`proxy[target]`), DRCP (`SERVER=POOLED`), multi-host failover, and JDBC-style lazy metadata (`ALL_USERS` → `ALL_TABLES`/`ALL_VIEWS` → `ALL_TAB_COLUMNS`).
+  - Proper PL/SQL semicolon handling (`is_plsql_block`) so `BEGIN ... END;`, `DECLARE ...`, and `CREATE OR REPLACE PROCEDURE/FUNCTION/TRIGGER/PACKAGE` keep their required trailing `;`.
+- **Universal External JDBC Driver Bridge & One-Click Driver Manager (`src/db/jdbc.rs`)**:
+  - Added `DriverMode::Jdbc` (`DataAnvilJdbcBridge.java` over stdin/stdout JSON-lines with recursive JSON parsing, CLOB/BLOB extraction, `setQueryTimeout`, and `setAutoCommit(true)`).
+  - Supports **one-click official JDBC driver downloads** from Maven Central (`ojdbc11`, `postgresql`, `mysql-connector-j`, `mariadb-java-client`, `mssql-jdbc`, `trino-jdbc`, `snowflake-jdbc`, `clickhouse-jdbc`, `duckdb_jdbc`, `sqlite-jdbc`) with ZIP magic-byte verification into `%APPDATA%\DataAnvil\jdbc\drivers\`.
+- **InfluxDB 2.x Flux API (`/api/v2/query`)**:
+  - Added native Flux query routing, `/api/v2/buckets` discovery, and an annotated CSV parser alongside InfluxDB 1.x InfluxQL.
+- **New `Driver & Advanced` Connection Wizard Tab & Upgraded URI/JDBC Parser**:
+  - Added a 5th tab (`Driver & Advanced`) with Driver Mode, Oracle Wallet/Proxy/DRCP, SQL Server Named Instance, Cloud Warehouse/Role/Schema/Location, HTTP Path Prefix, Failover Hosts, Replica Set, JDBC Driver Manager, DuckDB CLI path override, `verify-full` hostname toggle, and a DBeaver-style **Custom Driver Properties** key/value editor.
+  - Parses `jdbc:oracle:thin:...`, `jdbc:sqlserver://host\INST;...`, raw `(DESCRIPTION=...)`, multi-host `mongodb://`/`postgres://`/`mysql://`/`mariadb://`, `oracle+tcps://`, `http(s)://.../ords/...`, and unknown `jdbc:...` URLs.
+
+### Fixed
+- **SQL Server**: Honored custom `ca_cert_path` (`trust_cert_ca`), added **Named Instance (`host\INSTANCE`)** UDP 1434 Browser resolution, and added graceful legacy TLS 1.0/1.1 fallback under `SslMode::Prefer`.
+- **PostgreSQL & MySQL/MariaDB**: Smart engine-appropriate default maintenance DB fallback (`defaultdb`, `yugabyte`, `qdb`, `dev`, `postgres`, username), multi-host failover, `application_name`, `verify_hostname` separation, and stopped masking auth errors during TLS `Prefer` fallback.
+- **MongoDB / DocumentDB, Redis & Cassandra**: Multi-host replica/contact-point failover, Redis auto-TLS on port `6380`, and Cassandra CQL v4 → v3 fallback for older clusters.
+- **Cloud & REST Engines**: Respects `query_timeout_secs` for HTTP read timeouts, supports `url_path_prefix` behind reverse proxies, fixes Oracle ORDS `/_/sql` path & `ALL_USERS` discovery, adds Snowflake/Databricks/BigQuery async polling + warehouse/role/schema/location fields, ClickHouse Basic auth header, and Neo4j 3.x fallback + Aura Bearer tokens.
+- **Security & Explorer**: Strips sensitive keys from `driver_properties` on connection export, percent-decodes `sqlite:///`/`duckdb:///` file paths, raises cold JVM/Oracle connect timeouts, and wires lazy schema expansion for Oracle & JDBC schemas in Explorer.
+
 ## [1.2.1] - 2026-12-09
 
 ### Added

@@ -166,6 +166,29 @@ impl ExtraEngineClient {
         Ok(())
     }
 
+    fn base_prefixed_path(&self, path: &str) -> String {
+        let pfx = self.profile.auth.url_path_prefix.trim().trim_end_matches('/');
+        if pfx.is_empty() {
+            path.to_string()
+        } else {
+            let norm_pfx = if pfx.starts_with('/') {
+                pfx.to_string()
+            } else {
+                format!("/{}", pfx)
+            };
+            let norm_path = if path.starts_with('/') {
+                path.to_string()
+            } else {
+                format!("/{}", path)
+            };
+            if norm_path.starts_with(&norm_pfx) {
+                norm_path
+            } else {
+                format!("{}{}", norm_pfx, norm_path)
+            }
+        }
+    }
+
     fn http_raw(
         &self,
         method: &str,
@@ -173,6 +196,7 @@ impl ExtraEngineClient {
         extra_headers: &[(&str, String)],
         body: Option<&str>,
     ) -> Result<(u16, String), String> {
+        let path = &self.base_prefixed_path(path);
         let addr = format!("{}:{}", self.host, self.port);
         let sock = addr
             .to_socket_addrs()
@@ -181,7 +205,12 @@ impl ExtraEngineClient {
             .ok_or_else(|| format!("Could not resolve {}", addr))?;
         let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
             .map_err(|e| format!("{} connect failed ({}): {}", self.engine.label(), addr, e))?;
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let read_secs = if self.profile.query_timeout_secs == 0 {
+            300
+        } else {
+            self.profile.query_timeout_secs.clamp(15, 300)
+        };
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(read_secs)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let body_s = body.unwrap_or("");
@@ -252,6 +281,7 @@ impl ExtraEngineClient {
         extra_headers: &[(&str, String)],
         body: Option<&str>,
     ) -> Result<Value, String> {
+        let path = &self.base_prefixed_path(path);
         let addr = format!("{}:{}", self.host, self.port);
         let sock = addr
             .to_socket_addrs()
@@ -260,7 +290,12 @@ impl ExtraEngineClient {
             .ok_or_else(|| format!("Could not resolve {}", addr))?;
         let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
             .map_err(|e| format!("{} connect failed ({}): {}", self.engine.label(), addr, e))?;
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let read_secs = if self.profile.query_timeout_secs == 0 {
+            300
+        } else {
+            self.profile.query_timeout_secs.clamp(15, 300)
+        };
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(read_secs)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
         let body_s = body.unwrap_or("");
@@ -326,14 +361,22 @@ impl ExtraEngineClient {
         } else {
             self.file_path.as_str()
         };
-        let mut cmd = Command::new("duckdb");
+        let bin = if !self.profile.auth.cli_binary_path.trim().is_empty() {
+            self.profile.auth.cli_binary_path.trim()
+        } else {
+            "duckdb"
+        };
+        let mut cmd = Command::new(bin);
         cmd.args([target, "-json", "-c", sql]);
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let out = cmd.output().map_err(|_| {
-            "DuckDB CLI (`duckdb`) was not found in PATH. Install via `winget install DuckDB.cli` to query local `.duckdb` files directly in DataAnvil.".to_string()
+            format!(
+                "DuckDB CLI (`{}`) was not found. Install via `winget install DuckDB.cli` or set its path in Driver & Advanced tab.",
+                bin
+            )
         })?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         if !out.status.success() {
@@ -428,6 +471,11 @@ impl ExtraEngineClient {
     // ==================== 2. TRINO / PRESTO HTTP REST SQL (JDBC-STYLE LAZY METADATA) ====================
 
     fn trino_headers(&self) -> Vec<(&'static str, String)> {
+        let source_name = if self.profile.auth.application_name.trim().is_empty() {
+            "DataAnvil".to_string()
+        } else {
+            self.profile.auth.application_name.trim().to_string()
+        };
         let mut headers = vec![
             (
                 "X-Trino-User",
@@ -437,7 +485,7 @@ impl ExtraEngineClient {
                     self.username.clone()
                 },
             ),
-            ("X-Trino-Source", "DataAnvil".into()),
+            ("X-Trino-Source", source_name),
             ("Content-Type", "text/plain".into()),
         ];
         if let Some((cat, sch)) = self
@@ -961,7 +1009,11 @@ impl ExtraEngineClient {
         };
         let path = format!("/db/{}/tx/commit", db);
         let mut headers = vec![("Content-Type", "application/json".into())];
-        if let Some(auth) = self.basic_auth_header() {
+        if matches!(self.profile.auth.mode, AuthMode::BearerToken | AuthMode::ApiKey)
+            && !self.password.is_empty()
+        {
+            headers.push(("Authorization", format!("Bearer {}", self.password)));
+        } else if let Some(auth) = self.basic_auth_header() {
             headers.push(auth);
         }
         let body = serde_json::json!({
@@ -969,7 +1021,14 @@ impl ExtraEngineClient {
         })
         .to_string();
 
-        let reply = self.http_json("POST", &path, &headers, Some(&body))?;
+        // Try Neo4j 4.x/5.x endpoint first; fallback to Neo4j 3.x `/db/data/transaction/commit`
+        let reply = match self.http_json("POST", &path, &headers, Some(&body)) {
+            Ok(v) => v,
+            Err(e) if e.contains("HTTP 404") => {
+                self.http_json("POST", "/db/data/transaction/commit", &headers, Some(&body))?
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(errs) = reply.get("errors").and_then(|v| v.as_array()) {
             if let Some(first) = errs.first() {
                 let msg = first
@@ -1062,22 +1121,82 @@ impl ExtraEngineClient {
         })
     }
 
-    // ==================== 4. INFLUXDB (HTTP INFLUXQL / FLUX) ====================
+    // ==================== 4. INFLUXDB 1.x (InfluxQL) & 2.x (Flux) ====================
+
+    fn influx_auth_headers(&self) -> Vec<(&'static str, String)> {
+        if self.profile.auth.mode == AuthMode::BearerToken && !self.password.is_empty() {
+            vec![("Authorization", format!("Bearer {}", self.password))]
+        } else if !self.password.is_empty()
+            && (self.username.is_empty() || self.profile.auth.mode == AuthMode::ApiKey)
+        {
+            vec![("Authorization", format!("Token {}", self.password))]
+        } else if let Some(auth) = self.basic_auth_header() {
+            vec![auth]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn run_influxdb_flux_query(&self, flux: &str) -> Result<QueryResult, String> {
+        let started = Instant::now();
+        let org = if !self.profile.auth.cloud_schema.trim().is_empty() {
+            self.profile.auth.cloud_schema.trim()
+        } else if !self.username.trim().is_empty() {
+            self.username.trim()
+        } else {
+            self.database.trim()
+        };
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        if !org.is_empty() {
+            ser.append_pair("org", org);
+        }
+        let qs = ser.finish();
+        let path = if qs.is_empty() {
+            "/api/v2/query".to_string()
+        } else {
+            format!("/api/v2/query?{}", qs)
+        };
+        let mut headers = self.influx_auth_headers();
+        headers.push(("Content-Type", "application/json".into()));
+        headers.push(("Accept", "application/csv".into()));
+        let body = serde_json::json!({
+            "query": flux.trim(),
+            "type": "flux",
+            "dialect": {
+                "annotations": ["datatype", "group", "default"],
+                "header": true,
+                "delimiter": ","
+            }
+        })
+        .to_string();
+        let (_status, csv_text) = self.http_raw("POST", &path, &headers, Some(&body))?;
+        let (columns, rows) = parse_influx_flux_csv(&csv_text);
+        let message = format!("{} point(s) returned · Flux", rows.len());
+        Ok(QueryResult {
+            columns,
+            rows,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message,
+            sql: flux.to_string(),
+            source_schema: (!org.is_empty()).then(|| org.to_string()),
+            source_table: None,
+        })
+    }
 
     fn run_influxdb_query_on_db(&self, db_override: Option<&str>, raw: &str) -> Result<QueryResult, String> {
-        let started = Instant::now();
-        let mut headers = Vec::new();
-        if self.profile.auth.mode == AuthMode::BearerToken && !self.password.is_empty() {
-            headers.push(("Authorization", format!("Bearer {}", self.password)));
-        } else if !self.password.is_empty() && (self.username.is_empty() || self.profile.auth.mode == AuthMode::ApiKey) {
-            headers.push(("Authorization", format!("Token {}", self.password)));
-        } else if let Some(auth) = self.basic_auth_header() {
-            headers.push(auth);
+        let trimmed = raw.trim().trim_end_matches(';').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        // Route native Flux scripts directly to InfluxDB 2.x `/api/v2/query`
+        if lower.starts_with("from(") || lower.starts_with("import ") {
+            return self.run_influxdb_flux_query(trimmed);
         }
+
+        let started = Instant::now();
+        let headers = self.influx_auth_headers();
 
         // Support qualified `SELECT * FROM "db"."measurement" ...` generated by Table Browser
         let mut effective_db = db_override.unwrap_or(&self.database).to_string();
-        let mut effective_sql = raw.trim().trim_end_matches(';').to_string();
+        let mut effective_sql = trimmed.to_string();
         if effective_sql.to_uppercase().starts_with("SELECT ") {
             if let Ok(sel) = parse_sql_select(&effective_sql) {
                 if let Some(sch) = sel.schema {
@@ -1134,20 +1253,42 @@ impl ExtraEngineClient {
     }
 
     fn introspect_influxdb(&self) -> Result<SchemaGraph, String> {
-        let dbs: Vec<String> = if !self.database.is_empty() {
-            vec![self.database.clone()]
-        } else {
-            self.run_influxdb_query_on_db(Some(""), "SHOW DATABASES")
-                .ok()
-                .map(|r| {
-                    r.rows
-                        .into_iter()
-                        .filter_map(|row| row.first().map(|c| c.display_text()))
-                        .filter(|d| d != "_internal")
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let mut dbs: Vec<String> = Vec::new();
+        let mut is_v2 = false;
+        let headers = self.influx_auth_headers();
+
+        // Try InfluxDB 2.x `/api/v2/buckets` first when Token/Bearer auth is configured
+        if matches!(self.profile.auth.mode, AuthMode::ApiKey | AuthMode::BearerToken) {
+            if let Ok(resp) = self.http_json("GET", "/api/v2/buckets?limit=100", &headers, None) {
+                if let Some(arr) = resp.get("buckets").and_then(|v| v.as_array()) {
+                    for b in arr {
+                        if let Some(name) = b.get("name").and_then(|v| v.as_str()) {
+                            if !name.starts_with('_') {
+                                dbs.push(name.to_string());
+                            }
+                        }
+                    }
+                    is_v2 = true;
+                }
+            }
+        }
+
+        if dbs.is_empty() {
+            dbs = if !self.database.is_empty() {
+                vec![self.database.clone()]
+            } else {
+                self.run_influxdb_query_on_db(Some(""), "SHOW DATABASES")
+                    .ok()
+                    .map(|r| {
+                        r.rows
+                            .into_iter()
+                            .filter_map(|row| row.first().map(|c| c.display_text()))
+                            .filter(|d| d != "_internal")
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+        }
 
         let mut tables = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1155,7 +1296,27 @@ impl ExtraEngineClient {
             if Instant::now() >= deadline {
                 break;
             }
-            if let Ok(r) = self.run_influxdb_query_on_db(Some(db), "SHOW MEASUREMENTS") {
+            if is_v2 {
+                let flux = format!(
+                    "import \"influxdata/influxdb/schema\"\nschema.measurements(bucket: \"{}\")",
+                    db.replace('"', "")
+                );
+                if let Ok(r) = self.run_influxdb_flux_query(&flux) {
+                    for row in r.rows {
+                        if let Some(m) = row.last() {
+                            tables.push(TableMeta {
+                                schema: db.clone(),
+                                name: m.display_text(),
+                                is_view: false,
+                                row_count_estimate: None,
+                                size_bytes: None,
+                                columns: Vec::new(),
+                                ddl: None,
+                            });
+                        }
+                    }
+                }
+            } else if let Ok(r) = self.run_influxdb_query_on_db(Some(db), "SHOW MEASUREMENTS") {
                 for row in r.rows {
                     if let Some(m) = row.first() {
                         tables.push(TableMeta {
@@ -1163,7 +1324,7 @@ impl ExtraEngineClient {
                             name: m.display_text(),
                             is_view: false,
                             row_count_estimate: None,
-                        size_bytes: None,
+                            size_bytes: None,
                             columns: Vec::new(),
                             ddl: None,
                         });
@@ -1177,7 +1338,7 @@ impl ExtraEngineClient {
             } else {
                 self.database.clone()
             },
-            server_version: "InfluxDB".into(),
+            server_version: if is_v2 { "InfluxDB 2.x (Flux)".into() } else { "InfluxDB 1.x".into() },
             schemas: dbs.clone(),
             catalog_schemas: Default::default(),
             databases: dbs,
@@ -1209,9 +1370,41 @@ impl ExtraEngineClient {
         if !self.database.is_empty() {
             body_map.insert("database".into(), Value::String(self.database.clone()));
         }
-        body_map.insert("timeout".into(), Value::Number(30.into()));
+        if !self.profile.auth.cloud_warehouse.trim().is_empty() {
+            body_map.insert(
+                "warehouse".into(),
+                Value::String(self.profile.auth.cloud_warehouse.trim().to_string()),
+            );
+        }
+        if !self.profile.auth.cloud_role.trim().is_empty() {
+            body_map.insert(
+                "role".into(),
+                Value::String(self.profile.auth.cloud_role.trim().to_string()),
+            );
+        }
+        if !self.profile.auth.cloud_schema.trim().is_empty() {
+            body_map.insert(
+                "schema".into(),
+                Value::String(self.profile.auth.cloud_schema.trim().to_string()),
+            );
+        }
+        body_map.insert("timeout".into(), Value::Number(self.profile.query_timeout_secs.clamp(15, 300).into()));
         let body = Value::Object(body_map).to_string();
-        let reply = self.http_json("POST", "/api/v2/statements", &headers, Some(&body))?;
+        let mut reply = self.http_json("POST", "/api/v2/statements", &headers, Some(&body))?;
+        // Poll async statementHandle when Snowflake returns 202 / executing status
+        let deadline = Instant::now() + Duration::from_secs(self.profile.query_timeout_secs.clamp(20, 120));
+        while reply.get("data").is_none()
+            && reply.get("code").and_then(|c| c.as_str()) == Some("333334")
+            && Instant::now() < deadline
+        {
+            if let Some(handle) = reply.get("statementHandle").and_then(|h| h.as_str()) {
+                std::thread::sleep(Duration::from_millis(250));
+                let poll_path = format!("/api/v2/statements/{}", handle);
+                reply = self.http_json("GET", &poll_path, &headers, None)?;
+            } else {
+                break;
+            }
+        }
         let columns: Vec<String> = reply
             .pointer("/resultSetMetaData/rowType")
             .and_then(|v| v.as_array())
@@ -1256,12 +1449,33 @@ impl ExtraEngineClient {
             ("Authorization", format!("Bearer {}", self.password)),
         ];
         let path = format!("/bigquery/v2/projects/{}/queries", project);
-        let body = serde_json::json!({
+        let mut body_obj = serde_json::json!({
             "query": sql,
             "useLegacySql": false
-        })
-        .to_string();
-        let reply = self.http_json("POST", &path, &headers, Some(&body))?;
+        });
+        if !self.profile.auth.cloud_location.trim().is_empty() {
+            body_obj["location"] = Value::String(self.profile.auth.cloud_location.trim().to_string());
+        }
+        let body = body_obj.to_string();
+        let mut reply = self.http_json("POST", &path, &headers, Some(&body))?;
+        // Poll long-running BigQuery jobs until `jobComplete == true`
+        let deadline = Instant::now() + Duration::from_secs(self.profile.query_timeout_secs.clamp(20, 120));
+        while reply.get("jobComplete").and_then(|b| b.as_bool()) == Some(false)
+            && Instant::now() < deadline
+        {
+            if let Some(job_id) = reply.pointer("/jobReference/jobId").and_then(|v| v.as_str()) {
+                std::thread::sleep(Duration::from_millis(250));
+                let loc_q = if !self.profile.auth.cloud_location.trim().is_empty() {
+                    format!("?location={}", self.profile.auth.cloud_location.trim())
+                } else {
+                    String::new()
+                };
+                let poll_path = format!("/bigquery/v2/projects/{}/queries/{}{}", project, job_id, loc_q);
+                reply = self.http_json("GET", &poll_path, &headers, None)?;
+            } else {
+                break;
+            }
+        }
         let columns: Vec<String> = reply
             .pointer("/schema/fields")
             .and_then(|v| v.as_array())
@@ -1353,13 +1567,38 @@ impl ExtraEngineClient {
             ("Content-Type", "application/json".into()),
             ("Authorization", format!("Bearer {}", self.password)),
         ];
-        let body = serde_json::json!({
-            "warehouse_id": self.database,
+        // Accept full Databricks HTTP path (`/sql/1.0/warehouses/<id>`) or bare warehouse ID
+        let warehouse_id = self
+            .database
+            .trim()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(self.database.trim());
+        let mut body_obj = serde_json::json!({
+            "warehouse_id": warehouse_id,
             "statement": sql.trim().trim_end_matches(';'),
             "wait_timeout": "25s"
-        })
-        .to_string();
-        let reply = self.http_json("POST", "/api/2.0/sql/statements", &headers, Some(&body))?;
+        });
+        if !self.profile.auth.cloud_schema.trim().is_empty() {
+            body_obj["schema"] = Value::String(self.profile.auth.cloud_schema.trim().to_string());
+        }
+        let body = body_obj.to_string();
+        let mut reply = self.http_json("POST", "/api/2.0/sql/statements", &headers, Some(&body))?;
+        let deadline = Instant::now() + Duration::from_secs(self.profile.query_timeout_secs.clamp(25, 180));
+        while matches!(
+            reply.pointer("/status/state").and_then(|v| v.as_str()),
+            Some("PENDING" | "RUNNING")
+        ) && Instant::now() < deadline
+        {
+            if let Some(stmt_id) = reply.get("statement_id").and_then(|v| v.as_str()) {
+                std::thread::sleep(Duration::from_millis(300));
+                let poll_path = format!("/api/2.0/sql/statements/{}", stmt_id);
+                reply = self.http_json("GET", &poll_path, &headers, None)?;
+            } else {
+                break;
+            }
+        }
         let columns: Vec<String> = reply
             .pointer("/manifest/schema/columns")
             .and_then(|v| v.as_array())
@@ -1395,14 +1634,27 @@ impl ExtraEngineClient {
 
     fn run_oracle_ords_query(&self, sql: &str) -> Result<QueryResult, String> {
         let started = Instant::now();
-        let schema = if self.username.is_empty() {
+        let schema = if !self.profile.auth.cloud_schema.trim().is_empty() {
+            self.profile.auth.cloud_schema.trim().to_lowercase()
+        } else if self.username.is_empty() {
             "hr".to_string()
         } else {
             self.username.to_lowercase()
         };
-        let path = format!("/ords/{}/_/sql", schema);
+        let pfx_lower = self.profile.auth.url_path_prefix.trim().to_ascii_lowercase();
+        let path = if pfx_lower.ends_with("/_/sql") {
+            String::new()
+        } else if pfx_lower.contains("/ords/") && pfx_lower.trim_end_matches('/') != "/ords" {
+            "/_/sql".to_string()
+        } else {
+            format!("/ords/{}/_/sql", schema)
+        };
         let mut headers = vec![("Content-Type", "application/sql".into())];
-        if let Some(auth) = self.basic_auth_header() {
+        if matches!(self.profile.auth.mode, AuthMode::BearerToken | AuthMode::ApiKey)
+            && !self.password.is_empty()
+        {
+            headers.push(("Authorization", format!("Bearer {}", self.password)));
+        } else if let Some(auth) = self.basic_auth_header() {
             headers.push(auth);
         }
         let reply = self.http_json("POST", &path, &headers, Some(sql))?;
@@ -1428,7 +1680,25 @@ impl ExtraEngineClient {
     }
 
     fn introspect_oracle_ords(&self) -> Result<SchemaGraph, String> {
-        let owner = self.username.to_uppercase();
+        let owner = if !self.profile.auth.cloud_schema.trim().is_empty() {
+            self.profile.auth.cloud_schema.trim().to_uppercase()
+        } else {
+            self.username.to_uppercase()
+        };
+        let mut schemas: Vec<String> = Vec::new();
+        if let Ok(ur) = self.run_oracle_ords_query("SELECT username FROM all_users ORDER BY username") {
+            for row in ur.rows {
+                if let Some(u) = row.first() {
+                    let uname = u.display_text();
+                    if !uname.trim().is_empty() {
+                        schemas.push(uname);
+                    }
+                }
+            }
+        }
+        if schemas.is_empty() && !owner.is_empty() {
+            schemas.push(owner.clone());
+        }
         let mut tables = Vec::new();
         let mut cols_by_tbl: std::collections::HashMap<String, Vec<ColumnMeta>> =
             std::collections::HashMap::new();
@@ -1494,7 +1764,7 @@ impl ExtraEngineClient {
         Ok(SchemaGraph {
             database_name: self.database.clone(),
             server_version: "Oracle Database (ORDS)".into(),
-            schemas: vec![owner.clone()],
+            schemas,
             catalog_schemas: Default::default(),
             databases: vec![owner],
             tables,
@@ -1568,6 +1838,94 @@ impl ExtraEngineClient {
     }
 }
 
+/// Parses an InfluxDB 2.x annotated CSV Flux response into `(columns, rows)`.
+fn parse_influx_flux_csv(csv: &str) -> (Vec<String>, Vec<Vec<CellValue>>) {
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<CellValue>> = Vec::new();
+    let mut header_seen = false;
+
+    for raw_line in csv.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            // Multiple tables separated by blank lines
+            header_seen = false;
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let fields = split_csv_line(line);
+        // Strip leading empty column + `result` + `table` Flux metadata columns
+        let start_idx = if fields.len() >= 3 && fields[0].is_empty() && fields[1] == "result" && fields[2] == "table" {
+            3
+        } else if fields.len() >= 3 && fields[0].is_empty() && !header_seen {
+            1
+        } else if fields.first().is_some_and(|s| s.is_empty()) && columns.len() + 3 == fields.len() {
+            3
+        } else if fields.first().is_some_and(|s| s.is_empty()) && columns.len() + 1 == fields.len() {
+            1
+        } else {
+            0
+        };
+        let slice = if start_idx < fields.len() { &fields[start_idx..] } else { &fields[..] };
+        if !header_seen {
+            if columns.is_empty() {
+                columns = slice.to_vec();
+            }
+            header_seen = true;
+            continue;
+        }
+        rows.push(
+            slice
+                .iter()
+                .map(|s| {
+                    if s.is_empty() {
+                        CellValue::Null
+                    } else if let Ok(n) = s.parse::<i64>() {
+                        CellValue::Int(n)
+                    } else if let Ok(f) = s.parse::<f64>() {
+                        CellValue::Float(f)
+                    } else if s == "true" {
+                        CellValue::Bool(true)
+                    } else if s == "false" {
+                        CellValue::Bool(false)
+                    } else {
+                        CellValue::Text(s.clone())
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    (columns, rows)
+}
+
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' => in_quotes = true,
+            ',' if !in_quotes => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1576,6 +1934,22 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn parses_influxdb_v2_flux_annotated_csv() {
+        let sample = "#group,false,false,true,true,false,false\r\n\
+#datatype,string,long,dateTime:RFC3339,double,string,string\r\n\
+#default,_result,,,,,\r\n\
+,result,table,_time,_value,_measurement,host\r\n\
+,,0,2026-12-01T00:00:00Z,42.5,cpu,\"web-01,east\"\r\n\
+,,0,2026-12-01T00:01:00Z,10,cpu,web-02\r\n";
+        let (cols, rows) = parse_influx_flux_csv(sample);
+        assert_eq!(cols, vec!["_time", "_value", "_measurement", "host"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][1], CellValue::Float(42.5));
+        assert_eq!(rows[0][3], CellValue::Text("web-01,east".into()));
+        assert_eq!(rows[1][1], CellValue::Int(10));
+    }
 
     #[test]
     fn trino_jdbc_lazy_metadata_10_catalogs_5000_tables() {

@@ -12,10 +12,12 @@ pub mod diff;
 pub mod dynamodb;
 pub mod elasticsearch;
 pub mod extra_engines;
+pub mod jdbc;
 pub mod mongo;
 pub mod monitor;
 pub mod mssql;
 pub mod mysql;
+pub mod oracle;
 pub mod postgres;
 pub mod redis;
 pub mod sql_to_nosql;
@@ -205,6 +207,9 @@ pub enum DbCommand {
         tab_id: Option<u64>,
         refresh_sql: Option<String>,
     },
+    DownloadJdbcDriver {
+        driver_id: String,
+    },
 }
 
 /// Events emitted from the multi-connection database worker back to the UI thread.
@@ -329,6 +334,9 @@ pub enum DbEvent {
         ok: bool,
         message: String,
     },
+    JdbcDriverDownloaded {
+        result: Result<(String, String), String>,
+    },
 }
 
 enum ActiveBackend {
@@ -343,6 +351,8 @@ enum ActiveBackend {
     CouchDb(couchdb::CouchDbClient),
     Cassandra(Box<cassandra::CassandraClient>),
     DynamoDb(dynamodb::DynamoDbClient),
+    Oracle(Box<oracle::OracleSession>),
+    Jdbc(Box<jdbc::JdbcSession>),
     Extra(extra_engines::ExtraEngineClient),
 }
 
@@ -499,8 +509,15 @@ pub fn spawn_db_worker(
                     }
 
                     // Step 3 & 4: Authentication + Server Handshake + Schema Introspection (hard timeouts)
+                    let open_timeout_secs = if profile.auth.driver_mode == crate::models::DriverMode::Jdbc {
+                        45
+                    } else if profile.engine == EngineKind::Oracle {
+                        30
+                    } else {
+                        20
+                    };
                     let auth_started = Instant::now();
-                    let open_res = open_session_with_timeout(rt.handle(), &profile, 20);
+                    let open_res = open_session_with_timeout(rt.handle(), &profile, open_timeout_secs);
                     match open_res {
                         Ok(sess) => {
                             let auth_ms = auth_started.elapsed().as_millis() as u64;
@@ -549,7 +566,14 @@ pub fn spawn_db_worker(
                     let conn_id = profile.id.clone();
                     sessions.remove(&conn_id);
                     let started = Instant::now();
-                    match open_session_with_timeout(rt.handle(), &profile, 20) {
+                    let open_timeout_secs = if profile.auth.driver_mode == crate::models::DriverMode::Jdbc {
+                        45
+                    } else if profile.engine == EngineKind::Oracle {
+                        30
+                    } else {
+                        20
+                    };
+                    match open_session_with_timeout(rt.handle(), &profile, open_timeout_secs) {
                         Ok(sess) => {
                             let latency_ms = started.elapsed().as_millis() as u64;
                             match introspect_session_with_timeout(rt.handle(), sess, 15) {
@@ -659,6 +683,16 @@ pub fn spawn_db_worker(
                                 Ok(sg) => (sg.tables, sg.indexes, None),
                                 Err(e) => (Vec::new(), Vec::new(), Some(e)),
                             },
+                            ActiveBackend::Oracle(client) => {
+                                match rt.block_on(client.list_schema_tables(&database)) {
+                                    Ok(t) => (t, Vec::new(), None),
+                                    Err(e) => (Vec::new(), Vec::new(), Some(e)),
+                                }
+                            }
+                            ActiveBackend::Jdbc(client) => match client.list_schema_tables(&database) {
+                                Ok(t) => (t, Vec::new(), None),
+                                Err(e) => (Vec::new(), Vec::new(), Some(e)),
+                            },
                             ActiveBackend::Extra(client) => match client.list_schema_tables(&database) {
                                 Ok(t) => (t, Vec::new(), None),
                                 Err(e) => (Vec::new(), Vec::new(), Some(e)),
@@ -677,9 +711,13 @@ pub fn spawn_db_worker(
                 }
 
                 DbCommand::LoadCatalogSchemas { conn_id, catalog } => {
-                    let (schemas, error) = match sessions.get(&conn_id) {
+                    let (schemas, error) = match sessions.get_mut(&conn_id) {
                         None => (Vec::new(), Some("Connection is not active.".into())),
-                        Some(sess) => match &sess.backend {
+                        Some(sess) => match &mut sess.backend {
+                            ActiveBackend::Jdbc(client) => match client.list_catalog_schemas(&catalog) {
+                                Ok(s) => (s, None),
+                                Err(e) => (Vec::new(), Some(e)),
+                            },
                             ActiveBackend::Extra(client) => match client.list_catalog_schemas(&catalog) {
                                 Ok(s) => (s, None),
                                 Err(e) => (Vec::new(), Some(e)),
@@ -701,9 +739,21 @@ pub fn spawn_db_worker(
                     schema,
                     table,
                 } => {
-                    let (columns, error) = match sessions.get(&conn_id) {
+                    let (columns, error) = match sessions.get_mut(&conn_id) {
                         None => (Vec::new(), Some("Connection is not active.".into())),
-                        Some(sess) => match &sess.backend {
+                        Some(sess) => match &mut sess.backend {
+                            ActiveBackend::Oracle(client) => {
+                                match rt.block_on(client.list_table_columns(&schema, &table)) {
+                                    Ok((cols, _idxs)) => (cols, None),
+                                    Err(e) => (Vec::new(), Some(e)),
+                                }
+                            }
+                            ActiveBackend::Jdbc(client) => {
+                                match client.list_table_columns(&schema, &table) {
+                                    Ok((cols, _idxs)) => (cols, None),
+                                    Err(e) => (Vec::new(), Some(e)),
+                                }
+                            }
                             ActiveBackend::Extra(client) => {
                                 match client.list_table_columns(&schema, &table) {
                                     Ok(cols) => (cols, None),
@@ -1293,6 +1343,20 @@ pub fn spawn_db_worker(
                         }
                     }
                     ctx.request_repaint();
+                }
+
+                DbCommand::DownloadJdbcDriver { driver_id } => {
+                    let evt_tx_c = evt_tx.clone();
+                    let ctx_c = ctx.clone();
+                    thread::spawn(move || {
+                        let res = match jdbc::KNOWN_JDBC_DRIVERS.iter().find(|d| d.id == driver_id) {
+                            Some(spec) => jdbc::download_jdbc_driver(spec)
+                                .map(|path| (path.to_string_lossy().to_string(), spec.driver_class.to_string())),
+                            None => Err(format!("Unknown JDBC driver id: {}", driver_id)),
+                        };
+                        let _ = evt_tx_c.send(DbEvent::JdbcDriverDownloaded { result: res });
+                        ctx_c.request_repaint();
+                    });
                 }
             }
         }
@@ -3202,61 +3266,87 @@ async fn open_session(profile: &ConnectionProfile) -> Result<LiveSession, String
     let host_override = tunnel.as_ref().map(|_| "127.0.0.1");
     let port_override = tunnel.as_ref().map(|t| t.local_port);
 
-    let backend = match profile.engine {
-        EngineKind::Sqlite => ActiveBackend::Sqlite(sqlite::open_sqlite(&profile.file_path)?),
-        e if e.is_postgres_wire() => ActiveBackend::Postgres(
-            postgres::connect_postgres(profile, host_override, port_override).await?,
-        ),
-        e if e.is_mysql_wire() => ActiveBackend::MySql(mysql::connect_mysql(
-            profile,
-            host_override,
-            port_override,
-        )?),
-        e if e.is_tds_wire() => ActiveBackend::MsSql(Box::new(
-            mssql::connect_mssql(profile, host_override, port_override).await?,
-        )),
-        EngineKind::ClickHouse => ActiveBackend::ClickHouse(
-            clickhouse::ClickHouseClient::connect(profile, host_override, port_override).await?,
-        ),
-        EngineKind::Redis => ActiveBackend::Redis(Box::new(redis::RedisClient::connect(
-            profile,
-            host_override,
-            port_override,
-        )?)),
-        e if e.is_mongo_wire() => ActiveBackend::Mongo(Box::new(mongo::MongoClient::connect(
-            profile,
-            host_override,
-            port_override,
-        )?)),
-        e if e.is_elastic_wire() => ActiveBackend::Elasticsearch(
-            elasticsearch::ElasticsearchClient::connect(profile, host_override, port_override)?,
-        ),
-        EngineKind::CouchDb => ActiveBackend::CouchDb(couchdb::CouchDbClient::connect(
-            profile,
-            host_override,
-            port_override,
-        )?),
-        EngineKind::Cassandra => ActiveBackend::Cassandra(Box::new(
-            cassandra::CassandraClient::connect(profile, host_override, port_override)?,
-        )),
-        EngineKind::DynamoDb => ActiveBackend::DynamoDb(dynamodb::DynamoDbClient::connect(
-            profile,
-            host_override,
-            port_override,
-        )?),
-        EngineKind::DuckDb
-        | EngineKind::Trino
-        | EngineKind::Neo4j
-        | EngineKind::InfluxDb
-        | EngineKind::Snowflake
-        | EngineKind::BigQuery
-        | EngineKind::Databricks
-        | EngineKind::Oracle => ActiveBackend::Extra(extra_engines::ExtraEngineClient::connect(
-            profile,
-            host_override,
-            port_override,
-        )?),
-        _ => unreachable!(),
+    let backend = if profile.auth.driver_mode == crate::models::DriverMode::Jdbc {
+        ActiveBackend::Jdbc(Box::new(jdbc::JdbcSession::connect(profile)?))
+    } else {
+        match profile.engine {
+            EngineKind::Sqlite => ActiveBackend::Sqlite(sqlite::open_sqlite(&profile.file_path)?),
+            e if e.is_postgres_wire() => ActiveBackend::Postgres(
+                postgres::connect_postgres(profile, host_override, port_override).await?,
+            ),
+            e if e.is_mysql_wire() => ActiveBackend::MySql(mysql::connect_mysql(
+                profile,
+                host_override,
+                port_override,
+            )?),
+            e if e.is_tds_wire() => ActiveBackend::MsSql(Box::new(
+                mssql::connect_mssql(profile, host_override, port_override).await?,
+            )),
+            EngineKind::ClickHouse => ActiveBackend::ClickHouse(
+                clickhouse::ClickHouseClient::connect(profile, host_override, port_override).await?,
+            ),
+            EngineKind::Redis => ActiveBackend::Redis(Box::new(redis::RedisClient::connect(
+                profile,
+                host_override,
+                port_override,
+            )?)),
+            e if e.is_mongo_wire() => ActiveBackend::Mongo(Box::new(mongo::MongoClient::connect(
+                profile,
+                host_override,
+                port_override,
+            )?)),
+            e if e.is_elastic_wire() => ActiveBackend::Elasticsearch(
+                elasticsearch::ElasticsearchClient::connect(profile, host_override, port_override)?,
+            ),
+            EngineKind::CouchDb => ActiveBackend::CouchDb(couchdb::CouchDbClient::connect(
+                profile,
+                host_override,
+                port_override,
+            )?),
+            EngineKind::Cassandra => ActiveBackend::Cassandra(Box::new(
+                cassandra::CassandraClient::connect(profile, host_override, port_override)?,
+            )),
+            EngineKind::DynamoDb => ActiveBackend::DynamoDb(dynamodb::DynamoDbClient::connect(
+                profile,
+                host_override,
+                port_override,
+            )?),
+            EngineKind::Oracle => {
+                let use_ords = profile.auth.driver_mode == crate::models::DriverMode::RestHttp
+                    || (profile.auth.driver_mode == crate::models::DriverMode::Auto
+                        && (!profile.auth.url_path_prefix.trim().is_empty()
+                            || matches!(profile.port, 443 | 8443 | 8080 | 8081)
+                                && profile.auth.oracle_connect_kind
+                                    == crate::models::OracleConnectKind::ServiceName
+                                && profile.auth.url_path_prefix.contains("ords")));
+                if use_ords {
+                    ActiveBackend::Extra(extra_engines::ExtraEngineClient::connect(
+                        profile,
+                        host_override,
+                        port_override,
+                    )?)
+                } else {
+                    ActiveBackend::Oracle(Box::new(
+                        oracle::OracleSession::connect(profile, host_override, port_override)
+                            .await?,
+                    ))
+                }
+            }
+            EngineKind::DuckDb
+            | EngineKind::Trino
+            | EngineKind::Neo4j
+            | EngineKind::InfluxDb
+            | EngineKind::Snowflake
+            | EngineKind::BigQuery
+            | EngineKind::Databricks => {
+                ActiveBackend::Extra(extra_engines::ExtraEngineClient::connect(
+                    profile,
+                    host_override,
+                    port_override,
+                )?)
+            }
+            _ => unreachable!(),
+        }
     };
 
     Ok(LiveSession {
@@ -3367,6 +3457,7 @@ async fn fetch_single_table_stats(
             }
             (None, None)
         }
+        ActiveBackend::Oracle(client) => client.fetch_table_stats(schema, table).await,
         _ => (None, None),
     }
 }
@@ -3390,6 +3481,8 @@ async fn introspect_session(sess: &mut LiveSession) -> Result<SchemaGraph, Strin
         ActiveBackend::CouchDb(client) => client.introspect(),
         ActiveBackend::Cassandra(client) => client.introspect(),
         ActiveBackend::DynamoDb(client) => client.introspect(),
+        ActiveBackend::Oracle(client) => client.introspect().await,
+        ActiveBackend::Jdbc(client) => client.introspect(),
         ActiveBackend::Extra(client) => client.introspect(),
     }
 }
@@ -3416,6 +3509,8 @@ async fn run_query_on_session(sess: &mut LiveSession, sql: &str) -> Result<Query
         ActiveBackend::CouchDb(client) => client.execute_query(sql),
         ActiveBackend::Cassandra(client) => client.execute_cql(sql),
         ActiveBackend::DynamoDb(client) => client.execute_query(sql),
+        ActiveBackend::Oracle(client) => client.execute_query(sql, src_schema, src_table).await,
+        ActiveBackend::Jdbc(client) => client.execute_query(sql, src_schema, src_table),
         ActiveBackend::Extra(client) => client.execute_query(sql),
     }
 }
@@ -3440,6 +3535,17 @@ async fn run_explain_on_session(sess: &mut LiveSession, sql: &str) -> Result<Que
         | ActiveBackend::DynamoDb(_) => {
             Err("EXPLAIN plan preview is available for SQL engines and MongoDB/DocumentDB.".into())
         }
+        ActiveBackend::Oracle(client) => {
+            let _ = client.execute_query(&format!("EXPLAIN PLAN FOR {}", trimmed), None, None).await;
+            client
+                .execute_query(
+                    "SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY())",
+                    None,
+                    None,
+                )
+                .await
+        }
+        ActiveBackend::Jdbc(client) => client.execute_query(&format!("EXPLAIN {}", trimmed), None, None),
         ActiveBackend::Extra(client) => match client.engine {
             EngineKind::DuckDb
             | EngineKind::Trino

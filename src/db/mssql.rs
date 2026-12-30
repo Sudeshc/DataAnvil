@@ -14,97 +14,185 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 pub type MssqlClient = Client<Compat<TcpStream>>;
 
+/// Resolves a SQL Server named instance port via the SQL Server Browser UDP 1434 protocol (`CLNT_UCAST_INST`).
+fn resolve_mssql_instance_port(host: &str, instance_name: &str) -> Option<u16> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = sock.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let mut req = Vec::with_capacity(instance_name.len() + 2);
+    req.push(0x04); // CLNT_UCAST_INST
+    req.extend_from_slice(instance_name.trim().as_bytes());
+    req.push(0x00);
+    let target = format!("{}:1434", host.trim());
+    sock.send_to(&req, &target).ok()?;
+    let mut buf = [0u8; 4096];
+    let (n, _) = sock.recv_from(&mut buf).ok()?;
+    if n <= 3 {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&buf[3..n]);
+    let parts: Vec<&str> = body.split(';').collect();
+    for pair in parts.chunks(2) {
+        if pair.len() == 2 && pair[0].eq_ignore_ascii_case("tcp") {
+            if let Ok(port) = pair[1].trim().parse::<u16>() {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
 pub async fn connect_mssql(
     profile: &ConnectionProfile,
     host_override: Option<&str>,
     port_override: Option<u16>,
 ) -> Result<MssqlClient, String> {
-    let mut config = Config::new();
-    config.host(host_override.unwrap_or(&profile.host));
-    config.port(port_override.unwrap_or(profile.port));
-    if !profile.database.is_empty() {
-        config.database(&profile.database);
-    }
-    match profile.auth.mode {
-        AuthMode::WindowsIntegrated => {
-            #[cfg(windows)]
-            {
-                if profile.username.trim().is_empty() {
-                    config.authentication(AuthMethod::Integrated);
-                } else {
-                    // Explicit Windows / AD NTLM credentials (`DOMAIN\user` or separate domain field)
-                    let full_user = if profile.username.contains('\\')
-                        || profile.auth.windows_domain.trim().is_empty()
-                    {
-                        profile.username.trim().to_string()
-                    } else {
-                        format!(
-                            "{}\\{}",
-                            profile.auth.windows_domain.trim(),
-                            profile.username.trim()
-                        )
-                    };
-                    config.authentication(AuthMethod::windows(full_user, profile.password.clone()));
+    let raw_host = host_override.unwrap_or(&profile.host).trim();
+    let (resolved_host, instance_from_host) = if let Some((h, inst)) = raw_host.split_once('\\') {
+        (h.trim().to_string(), Some(inst.trim().to_string()))
+    } else {
+        (raw_host.to_string(), None)
+    };
+    let explicit_instance = if !profile.auth.instance_name.trim().is_empty() {
+        Some(profile.auth.instance_name.trim().to_string())
+    } else {
+        instance_from_host
+    };
+    let mut resolved_port = port_override.unwrap_or(profile.port);
+    if host_override.is_none() {
+        if let Some(inst) = &explicit_instance {
+            if resolved_port == 0 || resolved_port == 1433 {
+                if let Some(p) = resolve_mssql_instance_port(&resolved_host, inst) {
+                    resolved_port = p;
                 }
             }
-            #[cfg(not(windows))]
-            {
-                return Err(
-                    "Windows Integrated SSPI/NTLM authentication is only supported on Windows. Use SQL Server Login or Microsoft Entra ID on macOS/Linux."
-                        .into(),
-                );
-            }
-        }
-        AuthMode::AzureEntraToken => {
-            let token = resolve_azure_entra_token(profile)?;
-            config.authentication(AuthMethod::aad_token(token));
-        }
-        _ => {
-            config.authentication(AuthMethod::sql_server(
-                profile.username.as_str(),
-                profile.password.as_str(),
-            ));
         }
     }
-
-    match profile.ssl_mode {
-        SslMode::Disable => {
-            config.encryption(EncryptionLevel::NotSupported);
-        }
-        SslMode::Prefer => {
-            config.encryption(EncryptionLevel::On);
-            if profile.trust_server_cert {
-                config.trust_cert();
-            }
-        }
-        SslMode::Require => {
-            config.encryption(EncryptionLevel::Required);
-            if profile.trust_server_cert {
-                config.trust_cert();
-            }
-        }
-        SslMode::VerifyCa => {
-            config.encryption(EncryptionLevel::Required);
-        }
+    if resolved_port == 0 {
+        resolved_port = 1433;
     }
 
-    let addr = config.get_addr();
-    let tcp = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        TcpStream::connect(addr),
-    )
-    .await
-    .map_err(|_| "MSSQL connection timed out after 10s".to_string())?
-    .map_err(|e| format!("MSSQL TCP connect error: {}", e))?;
-    tcp.set_nodelay(true).ok();
+    let build_config = |enc: EncryptionLevel| -> Result<Config, String> {
+        let mut config = Config::new();
+        config.host(&resolved_host);
+        config.port(resolved_port);
+        if let Some(inst) = &explicit_instance {
+            config.instance_name(inst);
+        }
+        if !profile.database.is_empty() {
+            config.database(&profile.database);
+        }
+        let app_name = if profile.auth.application_name.trim().is_empty() {
+            "DataAnvil"
+        } else {
+            profile.auth.application_name.trim()
+        };
+        config.application_name(app_name);
+        if profile
+            .auth
+            .driver_properties
+            .get("ApplicationIntent")
+            .map(|v| v.eq_ignore_ascii_case("ReadOnly"))
+            .unwrap_or(false)
+        {
+            config.readonly(true);
+        }
 
-    tokio::time::timeout(
-        std::time::Duration::from_secs(12),
-        Client::connect(config, tcp.compat_write()),
-    )
-    .await
-    .map_err(|_| "MSSQL TLS/login handshake timed out after 12s".to_string())?
-    .map_err(|e| format!("MSSQL login error: {}", e))
+        match profile.auth.mode {
+            AuthMode::WindowsIntegrated => {
+                #[cfg(windows)]
+                {
+                    if profile.username.trim().is_empty() {
+                        config.authentication(AuthMethod::Integrated);
+                    } else {
+                        let full_user = if profile.username.contains('\\')
+                            || profile.auth.windows_domain.trim().is_empty()
+                        {
+                            profile.username.trim().to_string()
+                        } else {
+                            format!(
+                                "{}\\{}",
+                                profile.auth.windows_domain.trim(),
+                                profile.username.trim()
+                            )
+                        };
+                        config.authentication(AuthMethod::windows(full_user, profile.password.clone()));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    return Err(
+                        "Windows Integrated SSPI/NTLM authentication is only supported on Windows. Use SQL Server Login or Microsoft Entra ID on macOS/Linux."
+                            .into(),
+                    );
+                }
+            }
+            AuthMode::AzureEntraToken => {
+                let token = resolve_azure_entra_token(profile)?;
+                config.authentication(AuthMethod::aad_token(token));
+            }
+            _ => {
+                config.authentication(AuthMethod::sql_server(
+                    profile.username.as_str(),
+                    profile.password.as_str(),
+                ));
+            }
+        }
+
+        config.encryption(enc);
+        let ca_path = profile.auth.ca_cert_path.trim();
+        if !ca_path.is_empty() {
+            config.trust_cert_ca(ca_path);
+        } else if enc != EncryptionLevel::NotSupported
+            && profile.trust_server_cert
+            && profile.ssl_mode != SslMode::VerifyCa
+        {
+            config.trust_cert();
+        }
+        Ok(config)
+    };
+
+    let primary_enc = match profile.ssl_mode {
+        SslMode::Disable => EncryptionLevel::NotSupported,
+        SslMode::Prefer => EncryptionLevel::On,
+        SslMode::Require | SslMode::VerifyCa => EncryptionLevel::Required,
+    };
+
+    let connect_once = |enc: EncryptionLevel| async move {
+        let config = build_config(enc)?;
+        let addr = config.get_addr();
+        let tcp = tokio::time::timeout(
+            std::time::Duration::from_secs(profile.query_timeout_secs.clamp(8, 20)),
+            TcpStream::connect(addr),
+        )
+        .await
+        .map_err(|_| "MSSQL connection timed out".to_string())?
+        .map_err(|e| format!("MSSQL TCP connect error: {}", e))?;
+        tcp.set_nodelay(true).ok();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(14),
+            Client::connect(config, tcp.compat_write()),
+        )
+        .await
+        .map_err(|_| "MSSQL TLS/login handshake timed out".to_string())?
+        .map_err(|e| format!("MSSQL login error: {}", e))
+    };
+
+    match connect_once(primary_enc).await {
+        Ok(client) => Ok(client),
+        Err(first_err)
+            if profile.ssl_mode == SslMode::Prefer
+                && profile.trust_server_cert
+                && !first_err.to_lowercase().contains("login failed") =>
+        {
+            // Legacy SQL Server 2008 R2 / 2012 / 2014 TLS 1.0/1.1 fallback when Prefer is selected
+            connect_once(EncryptionLevel::NotSupported)
+                .await
+                .map_err(|_| first_err)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn introspect_mssql(

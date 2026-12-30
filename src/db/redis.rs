@@ -74,40 +74,84 @@ impl RedisClient {
         host_override: Option<&str>,
         port_override: Option<u16>,
     ) -> Result<Self, String> {
-        let host = host_override.unwrap_or(&profile.host).trim();
-        let port = port_override.unwrap_or(profile.port);
-        let addr = format!("{}:{}", host, port);
+        let raw_host = host_override.unwrap_or(&profile.host).trim();
+        let default_port = port_override.unwrap_or(profile.port).max(1);
+        let mut endpoints: Vec<(String, u16)> = Vec::new();
+        for part in raw_host.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((h, ps)) = p.rsplit_once(':') {
+                endpoints.push((h.trim().to_string(), ps.trim().parse().unwrap_or(default_port)));
+            } else {
+                endpoints.push((p.to_string(), default_port));
+            }
+        }
+        if host_override.is_none() && !profile.auth.multi_hosts.trim().is_empty() {
+            for part in profile.auth.multi_hosts.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if let Some((h, ps)) = p.rsplit_once(':') {
+                    endpoints.push((h.trim().to_string(), ps.trim().parse().unwrap_or(default_port)));
+                } else {
+                    endpoints.push((p.to_string(), default_port));
+                }
+            }
+        }
+        if endpoints.is_empty() {
+            endpoints.push((raw_host.to_string(), default_port));
+        }
 
-        let tcp = TcpStream::connect_timeout(
-            &addr
-                .parse()
-                .or_else(|_| {
-                    use std::net::ToSocketAddrs;
-                    addr.to_socket_addrs()
-                        .map_err(|e| format!("DNS error for {}: {}", addr, e))?
-                        .next()
-                        .ok_or_else(|| format!("Could not resolve {}", addr))
-                })?,
-            Duration::from_secs(8),
-        )
-        .map_err(|e| format!("Redis connect failed ({}): {}", addr, e))?;
+        let mut connected_stream: Option<RedisStream> = None;
+        let mut last_err = String::new();
+        for (ep_host, ep_port) in &endpoints {
+            let addr = format!("{}:{}", ep_host, ep_port);
+            let sock = match addr.parse::<std::net::SocketAddr>().or_else(|_| {
+                use std::net::ToSocketAddrs;
+                addr.to_socket_addrs()
+                    .map_err(|e| format!("DNS error for {}: {}", addr, e))?
+                    .next()
+                    .ok_or_else(|| format!("Could not resolve {}", addr))
+            }) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+            let tcp = match TcpStream::connect_timeout(&sock, Duration::from_secs(8)) {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = format!("Redis connect failed ({}): {}", addr, e);
+                    continue;
+                }
+            };
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(12)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
 
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(12)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
-
-        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
-            || !profile.auth.ca_cert_path.trim().is_empty()
-            || !profile.auth.client_cert_path.trim().is_empty();
-        let stream = if use_tls {
-            let connector = crate::db::auth::build_tls_connector(profile)?;
-            let tls_domain = profile.host.trim();
-            let tls = connector
-                .connect(tls_domain, tcp)
-                .map_err(|e| format!("Redis TLS handshake failed ({}): {}", tls_domain, e))?;
-            RedisStream::Tls(Box::new(BufReader::new(tls)))
-        } else {
-            RedisStream::Plain(BufReader::new(tcp))
-        };
+            let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
+                || (*ep_port == 6380 && profile.ssl_mode != SslMode::Disable)
+                || !profile.auth.ca_cert_path.trim().is_empty()
+                || !profile.auth.client_cert_path.trim().is_empty();
+            let stream = if use_tls {
+                let connector = crate::db::auth::build_tls_connector(profile)?;
+                match connector.connect(ep_host.as_str(), tcp) {
+                    Ok(tls) => RedisStream::Tls(Box::new(BufReader::new(tls))),
+                    Err(e) => {
+                        last_err = format!("Redis TLS handshake failed ({}): {}", ep_host, e);
+                        continue;
+                    }
+                }
+            } else {
+                RedisStream::Plain(BufReader::new(tcp))
+            };
+            connected_stream = Some(stream);
+            break;
+        }
+        let stream = connected_stream.ok_or(last_err)?;
 
         let db_index: u32 = profile.database.trim().parse().unwrap_or(0);
         let mut client = Self { stream, db_index };

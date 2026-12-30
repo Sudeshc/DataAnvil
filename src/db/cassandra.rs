@@ -36,6 +36,7 @@ pub struct CassandraClient {
     stream: CqlStream,
     keyspace: String,
     stream_id: i16,
+    protocol_version: u8,
 }
 
 impl CassandraClient {
@@ -44,81 +45,136 @@ impl CassandraClient {
         host_override: Option<&str>,
         port_override: Option<u16>,
     ) -> Result<Self, String> {
-        let host = host_override.unwrap_or(&profile.host).trim();
-        let port = port_override.unwrap_or(profile.port);
-        let addr = format!("{}:{}", host, port);
-
-        let sock = addr
-            .to_socket_addrs()
-            .map_err(|e| format!("DNS error ({}): {}", addr, e))?
-            .next()
-            .ok_or_else(|| format!("Could not resolve {}", addr))?;
-
-        let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(8))
-            .map_err(|e| format!("Cassandra/ScyllaDB connect failed ({}): {}", addr, e))?;
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
-
-        let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
-            || !profile.auth.ca_cert_path.trim().is_empty()
-            || !profile.auth.client_cert_path.trim().is_empty();
-        let stream = if use_tls {
-            let connector = crate::db::auth::build_tls_connector(profile)?;
-            let tls_domain = profile.host.trim();
-            let tls = connector
-                .connect(tls_domain, tcp)
-                .map_err(|e| format!("CQL TLS handshake failed ({}): {}", tls_domain, e))?;
-            CqlStream::Tls(Box::new(tls))
-        } else {
-            CqlStream::Plain(tcp)
-        };
-
-        let mut client = Self {
-            stream,
-            keyspace: profile.database.trim().to_string(),
-            stream_id: 1,
-        };
-
-        // STARTUP (opcode 0x01) with CQL_VERSION = 3.0.0
-        let mut body = Vec::new();
-        body.extend_from_slice(&1_u16.to_be_bytes());
-        write_cql_string(&mut body, "CQL_VERSION");
-        write_cql_string(&mut body, "3.0.0");
-
-        let (op, reply) = client.roundtrip(0x01, &body)?;
-        if op == 0x03 {
-            // AUTHENTICATE -> send AUTH_RESPONSE (0x0F) with SASL PLAIN `\0user\0pass`
-            let mut token = Vec::new();
-            token.push(0);
-            token.extend_from_slice(profile.username.as_bytes());
-            token.push(0);
-            token.extend_from_slice(profile.password.as_bytes());
-            let mut auth_body = Vec::new();
-            auth_body.extend_from_slice(&(token.len() as i32).to_be_bytes());
-            auth_body.extend_from_slice(&token);
-            let (aop, areply) = client.roundtrip(0x0F, &auth_body)?;
-            if aop == 0x00 {
-                return Err(decode_cql_error(&areply));
+        let raw_host = host_override.unwrap_or(&profile.host).trim();
+        let default_port = port_override.unwrap_or(profile.port).max(1);
+        let mut endpoints: Vec<(String, u16)> = Vec::new();
+        for part in raw_host.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
             }
-        } else if op == 0x00 {
-            return Err(decode_cql_error(&reply));
+            if let Some((h, ps)) = p.rsplit_once(':') {
+                endpoints.push((h.trim().to_string(), ps.trim().parse().unwrap_or(default_port)));
+            } else {
+                endpoints.push((p.to_string(), default_port));
+            }
+        }
+        if host_override.is_none() && !profile.auth.multi_hosts.trim().is_empty() {
+            for part in profile.auth.multi_hosts.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if let Some((h, ps)) = p.rsplit_once(':') {
+                    endpoints.push((h.trim().to_string(), ps.trim().parse().unwrap_or(default_port)));
+                } else {
+                    endpoints.push((p.to_string(), default_port));
+                }
+            }
+        }
+        if endpoints.is_empty() {
+            endpoints.push((raw_host.to_string(), default_port));
         }
 
-        if !client.keyspace.is_empty() {
-            let ks = client.keyspace.clone();
-            let _ = client.execute_cql(&format!("USE \"{}\"", ks.replace('"', "\"\"")));
-        }
+        let mut last_err = String::new();
+        for (ep_host, ep_port) in endpoints {
+            // Try CQL v4 first, fallback to CQL v3 for older Cassandra 2.x clusters
+            for proto_ver in [0x04u8, 0x03u8] {
+                let addr = format!("{}:{}", ep_host, ep_port);
+                let sock = match addr.to_socket_addrs().ok().and_then(|mut it| it.next()) {
+                    Some(s) => s,
+                    None => {
+                        last_err = format!("DNS error ({})", addr);
+                        break;
+                    }
+                };
+                let tcp = match TcpStream::connect_timeout(&sock, Duration::from_secs(8)) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        last_err = format!("Cassandra/ScyllaDB connect failed ({}): {}", addr, e);
+                        break;
+                    }
+                };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
-        Ok(client)
+                let use_tls = matches!(profile.ssl_mode, SslMode::Require | SslMode::VerifyCa)
+                    || !profile.auth.ca_cert_path.trim().is_empty()
+                    || !profile.auth.client_cert_path.trim().is_empty();
+                let stream = if use_tls {
+                    let connector = crate::db::auth::build_tls_connector(profile)?;
+                    match connector.connect(ep_host.as_str(), tcp) {
+                        Ok(tls) => CqlStream::Tls(Box::new(tls)),
+                        Err(e) => {
+                            last_err = format!("CQL TLS handshake failed ({}): {}", ep_host, e);
+                            break;
+                        }
+                    }
+                } else {
+                    CqlStream::Plain(tcp)
+                };
+
+                let mut client = Self {
+                    stream,
+                    keyspace: profile.database.trim().to_string(),
+                    stream_id: 1,
+                    protocol_version: proto_ver,
+                };
+
+                // STARTUP (opcode 0x01) with CQL_VERSION = 3.0.0
+                let mut body = Vec::new();
+                body.extend_from_slice(&1_u16.to_be_bytes());
+                write_cql_string(&mut body, "CQL_VERSION");
+                write_cql_string(&mut body, "3.0.0");
+
+                let (op, reply) = match client.roundtrip(0x01, &body) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = e;
+                        continue;
+                    }
+                };
+                if op == 0x03 {
+                    // AUTHENTICATE -> send AUTH_RESPONSE (0x0F) with SASL PLAIN `\0user\0pass`
+                    let mut token = Vec::new();
+                    token.push(0);
+                    token.extend_from_slice(profile.username.as_bytes());
+                    token.push(0);
+                    token.extend_from_slice(profile.password.as_bytes());
+                    let mut auth_body = Vec::new();
+                    auth_body.extend_from_slice(&(token.len() as i32).to_be_bytes());
+                    auth_body.extend_from_slice(&token);
+                    let (aop, areply) = client.roundtrip(0x0F, &auth_body)?;
+                    if aop == 0x00 {
+                        return Err(decode_cql_error(&areply));
+                    }
+                } else if op == 0x00 {
+                    let err_msg = decode_cql_error(&reply);
+                    if proto_ver == 0x04 && err_msg.to_lowercase().contains("protocol version") {
+                        last_err = err_msg;
+                        continue;
+                    }
+                    return Err(err_msg);
+                }
+
+                if !client.keyspace.is_empty() {
+                    let ks = client.keyspace.clone();
+                    let _ = client.execute_cql(&format!("USE \"{}\"", ks.replace('"', "\"\"")));
+                }
+
+                return Ok(client);
+            }
+        }
+        Err(last_err)
     }
 
     fn roundtrip(&mut self, opcode: u8, body: &[u8]) -> Result<(u8, Vec<u8>), String> {
         let sid = self.stream_id;
         self.stream_id = self.stream_id.wrapping_add(1).max(1);
 
-        // CQL v4 9-byte header: version(1)=0x04, flags(1)=0, stream(2), opcode(1), length(4)
+        // CQL v3/v4 9-byte header: version(1), flags(1)=0, stream(2), opcode(1), length(4)
         let mut frame = Vec::with_capacity(9 + body.len());
-        frame.push(0x04);
+        frame.push(self.protocol_version);
         frame.push(0x00);
         frame.extend_from_slice(&sid.to_be_bytes());
         frame.push(opcode);

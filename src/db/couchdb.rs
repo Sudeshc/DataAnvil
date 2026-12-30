@@ -60,10 +60,18 @@ impl CouchDbClient {
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
+        let pfx = self.profile.auth.url_path_prefix.trim().trim_end_matches('/');
+        let full_path = if pfx.is_empty() {
+            path.to_string()
+        } else if pfx.starts_with('/') {
+            format!("{}{}", pfx, path)
+        } else {
+            format!("/{}{}", pfx, path)
+        };
         let body_s = body.unwrap_or("");
         let mut req = format!(
             "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nAccept: application/json\r\n",
-            method, path, self.host, self.port
+            method, full_path, self.host, self.port
         );
         match self.profile.auth.mode {
             AuthMode::None => {}

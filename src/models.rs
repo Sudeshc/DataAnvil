@@ -180,7 +180,7 @@ impl EngineKind {
             EngineKind::MariaDb => "Native Rust MariaDB driver (MySQL protocol + TLS)",
             EngineKind::MsSql => "Native Rust SQL Server TDS driver (tiberius + TLS)",
             EngineKind::AzureSql => "Native Rust Azure SQL TDS driver (TLS Required)",
-            EngineKind::Oracle => "Oracle ORDS REST SQL (HTTPS) & TNS TCP driver",
+            EngineKind::Oracle => "Native Oracle Thin TNS (11g–23ai) · ORDS REST · JDBC",
             EngineKind::Sqlite => "Bundled native SQLite engine (rusqlite)",
             EngineKind::DuckDb => "Embedded DuckDB local file driver (CLI JSON bridge)",
             EngineKind::AuroraPostgres => "Amazon Aurora PostgreSQL (PostgreSQL wire + TLS)",
@@ -511,11 +511,124 @@ impl AuthMode {
     }
 }
 
-/// Extended enterprise authentication & TLS configuration stored on every `ConnectionProfile`.
+/// Driver transport backend for connecting to a database server (DBeaver / DataGrip style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DriverMode {
+    /// Automatically picks the best native driver (e.g. Oracle Thin TNS for port 1521/2484, ORDS REST for HTTP/HTTPS).
+    #[default]
+    Auto,
+    /// Built-in pure-Rust native wire protocol driver (zero external dependencies).
+    Native,
+    /// HTTP/HTTPS REST SQL API (e.g. Oracle ORDS, Trino REST, Snowflake REST v2, Databricks SQL API).
+    RestHttp,
+    /// External JDBC Driver Bridge (`java` + user/managed `.jar` — works with any DB & legacy version).
+    Jdbc,
+}
+
+impl DriverMode {
+    pub fn all() -> [DriverMode; 4] {
+        [
+            DriverMode::Auto,
+            DriverMode::Native,
+            DriverMode::RestHttp,
+            DriverMode::Jdbc,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Recommended)",
+            Self::Native => "Native Rust Driver (Built-in)",
+            Self::RestHttp => "REST / HTTP SQL API",
+            Self::Jdbc => "External JDBC Driver (.jar)",
+        }
+    }
+}
+
+/// How an Oracle connection identifies the target database instance or service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OracleConnectKind {
+    /// Modern Oracle Service Name / PDB (e.g. `FREEPDB1`, `ORCLPDB1`, `myservice.corp`).
+    #[default]
+    ServiceName,
+    /// Legacy Oracle System Identifier (e.g. `ORCL`, `XE`, `PROD`).
+    Sid,
+    /// Full TNS Descriptor string (`(DESCRIPTION=(ADDRESS=...)(CONNECT_DATA=...))`).
+    TnsDescriptor,
+    /// Alias looked up in `tnsnames.ora` (via `TNS_ADMIN` directory or env var).
+    TnsAlias,
+}
+
+impl OracleConnectKind {
+    pub fn all() -> [OracleConnectKind; 4] {
+        [
+            OracleConnectKind::ServiceName,
+            OracleConnectKind::Sid,
+            OracleConnectKind::TnsDescriptor,
+            OracleConnectKind::TnsAlias,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ServiceName => "Service Name (PDB / 12c+)",
+            Self::Sid => "SID (Legacy / XE / 11g)",
+            Self::TnsDescriptor => "TNS Descriptor",
+            Self::TnsAlias => "tnsnames.ora Alias",
+        }
+    }
+}
+
+/// Oracle session privilege / administrative role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OraclePrivilege {
+    #[default]
+    Default,
+    SysDba,
+    SysOper,
+    SysBackup,
+    SysDg,
+    SysKm,
+    SysAsm,
+    SysRac,
+}
+
+impl OraclePrivilege {
+    pub fn all() -> [OraclePrivilege; 8] {
+        [
+            OraclePrivilege::Default,
+            OraclePrivilege::SysDba,
+            OraclePrivilege::SysOper,
+            OraclePrivilege::SysBackup,
+            OraclePrivilege::SysDg,
+            OraclePrivilege::SysKm,
+            OraclePrivilege::SysAsm,
+            OraclePrivilege::SysRac,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Normal (Default)",
+            Self::SysDba => "SYSDBA",
+            Self::SysOper => "SYSOPER",
+            Self::SysBackup => "SYSBACKUP",
+            Self::SysDg => "SYSDG",
+            Self::SysKm => "SYSKM",
+            Self::SysAsm => "SYSASM",
+            Self::SysRac => "SYSRAC",
+        }
+    }
+}
+
+/// Extended enterprise authentication, driver & TLS configuration stored on every `ConnectionProfile`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuthConfig {
     #[serde(default)]
     pub mode: AuthMode,
+    /// Selected driver transport backend (`Auto`, `Native`, `RestHttp`, `Jdbc`).
+    #[serde(default)]
+    pub driver_mode: DriverMode,
     /// Custom auth database for MongoDB/DocumentDB (e.g. `admin`, `$external`).
     #[serde(default)]
     pub auth_source: String,
@@ -555,6 +668,72 @@ pub struct AuthConfig {
     /// Optional custom Azure Entra resource URI override.
     #[serde(default)]
     pub azure_resource: String,
+    /// Oracle target identifier kind (`ServiceName`, `Sid`, `TnsDescriptor`, `TnsAlias`).
+    #[serde(default)]
+    pub oracle_connect_kind: OracleConnectKind,
+    /// Oracle session administrative privilege (`Default`, `SYSDBA`, `SYSOPER`, etc.).
+    #[serde(default)]
+    pub oracle_privilege: OraclePrivilege,
+    /// Optional `TNS_ADMIN` / Oracle Wallet directory path (for `tnsnames.ora`, `ewallet.pem`, `cwallet.sso`).
+    #[serde(default)]
+    pub tns_admin_path: String,
+    /// Optional Oracle proxy user (connect as `user[proxy_user]`).
+    #[serde(default)]
+    pub oracle_proxy_user: String,
+    /// Optional Oracle DRCP connection class (`SERVER=POOLED`).
+    #[serde(default)]
+    pub oracle_drcp_class: String,
+    /// Optional HTTP/REST base path prefix (e.g. `/ords/hr`, `/trino`, `/clickhouse`, `/es`).
+    #[serde(default)]
+    pub url_path_prefix: String,
+    /// Optional cloud warehouse name (Snowflake `warehouse`).
+    #[serde(default)]
+    pub cloud_warehouse: String,
+    /// Optional cloud role name (Snowflake `role`).
+    #[serde(default)]
+    pub cloud_role: String,
+    /// Optional default schema override (Snowflake / Databricks / Oracle).
+    #[serde(default)]
+    pub cloud_schema: String,
+    /// Optional cloud location / region (BigQuery `US`/`EU`, etc.).
+    #[serde(default)]
+    pub cloud_location: String,
+    /// Optional comma-separated additional failover / seed hosts (`host2:port2,host3:port3`).
+    #[serde(default)]
+    pub multi_hosts: String,
+    /// Optional MongoDB/DocumentDB replica set name.
+    #[serde(default)]
+    pub replica_set: String,
+    /// Optional MongoDB directConnection flag.
+    #[serde(default)]
+    pub direct_connection: bool,
+    /// Optional SQL Server named instance (e.g. `SQLEXPRESS`) resolved via UDP 1434 browser.
+    #[serde(default)]
+    pub instance_name: String,
+    /// Verify TLS certificate hostname separately from CA chain trust.
+    #[serde(default)]
+    pub verify_hostname: bool,
+    /// Optional application name sent to server (`application_name` / `X-Trino-Source` / `v$session.module`).
+    #[serde(default)]
+    pub application_name: String,
+    /// External JDBC driver `.jar` path(s) (separated by `;` on Windows or `:` on Unix) or directory.
+    #[serde(default)]
+    pub jdbc_jar_paths: String,
+    /// Optional JDBC driver class override (e.g. `oracle.jdbc.OracleDriver`, `com.ibm.db2.jcc.DB2Driver`).
+    #[serde(default)]
+    pub jdbc_driver_class: String,
+    /// Optional raw JDBC URL override (verbatim, e.g. `jdbc:oracle:thin:@...`).
+    #[serde(default)]
+    pub jdbc_url_override: String,
+    /// Optional custom `java` executable path for the JDBC Driver Bridge.
+    #[serde(default)]
+    pub java_path: String,
+    /// Optional custom CLI binary path (e.g. `duckdb` executable location).
+    #[serde(default)]
+    pub cli_binary_path: String,
+    /// Arbitrary DBeaver-style driver connection properties passed to Native or JDBC drivers.
+    #[serde(default)]
+    pub driver_properties: std::collections::BTreeMap<String, String>,
 }
 
 /// Optional SSH port-forwarding tunnel configuration (uses system OpenSSH `ssh -N -L`).

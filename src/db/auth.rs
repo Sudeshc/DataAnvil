@@ -40,6 +40,12 @@ pub fn build_tls_connector(profile: &ConnectionProfile) -> Result<native_tls::Tl
 
     if profile.trust_server_cert && profile.ssl_mode != SslMode::VerifyCa {
         builder.danger_accept_invalid_certs(true);
+        if !profile.auth.verify_hostname {
+            builder.danger_accept_invalid_hostnames(true);
+        }
+    } else if profile.ssl_mode == SslMode::VerifyCa && !profile.auth.verify_hostname {
+        // Distinguish verify-ca (chain only) vs verify-full (chain + hostname)
+        builder.danger_accept_invalid_hostnames(true);
     }
 
     // 1. Custom Root CA certificate(s) — supports multi-cert PEM bundles (e.g. AWS RDS bundle) or DER

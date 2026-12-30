@@ -171,6 +171,7 @@ enum ConnFormTab {
     Auth,
     Security,
     SshTunnel,
+    Driver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1420,7 +1421,12 @@ impl DataAnvilApp {
         });
         // JDBC-style lazy column loading: if this engine defers columns (Trino/Snowflake/Databricks),
         // fetch `SHOW COLUMNS` / `DESCRIBE` automatically when opening the table!
-        if engine.is_three_level_catalog_engine()
+        if (engine.is_three_level_catalog_engine()
+            || engine == EngineKind::Oracle
+            || self
+                .connected
+                .get(&conn_id)
+                .is_some_and(|s| s.profile.auth.driver_mode == crate::models::DriverMode::Jdbc))
             && !self
                 .loaded_table_cols
                 .contains(&(conn_id.clone(), schema.clone(), table.clone()))
@@ -1734,8 +1740,10 @@ impl DataAnvilApp {
                 if sess.profile.engine.is_mongo_wire()
                     || (sess.profile.engine.is_mysql_wire()
                         && sess.profile.database.trim().is_empty())
+                    || sess.profile.engine == EngineKind::Oracle
                     || sess.profile.engine.is_three_level_catalog_engine()
                     || sess.profile.engine == EngineKind::BigQuery
+                    || sess.profile.auth.driver_mode == crate::models::DriverMode::Jdbc
                 {
                     self.loading_dbs.insert((conn_id.clone(), schema.clone()));
                     let _ = self.cmd_tx.send(DbCommand::LoadDatabaseObjects {
@@ -2207,6 +2215,8 @@ impl DataAnvilApp {
                         .is_some_and(|s| {
                             s.profile.engine.is_three_level_catalog_engine()
                                 || s.profile.engine == EngineKind::BigQuery
+                                || s.profile.engine == EngineKind::Oracle
+                                || s.profile.auth.driver_mode == crate::models::DriverMode::Jdbc
                         });
                     if !is_lazy_only && schema.databases.len() <= 5 {
                         for d in &schema.databases {
@@ -2573,6 +2583,23 @@ impl DataAnvilApp {
                         }
                         Err(e) => {
                             self.test_result = Some((false, format!("[FAIL] Browser OAuth: {}", e)));
+                            self.status_toast = Some((e, true));
+                        }
+                    }
+                }
+                DbEvent::JdbcDriverDownloaded { result } => {
+                    match result {
+                        Ok((jar_path, driver_class)) => {
+                            self.editing_profile.auth.jdbc_jar_paths = jar_path.clone();
+                            self.editing_profile.auth.jdbc_driver_class = driver_class.clone();
+                            self.test_result = Some((
+                                true,
+                                format!("[PASS] Downloaded official JDBC driver: {} ({})", jar_path, driver_class),
+                            ));
+                            self.status_toast = Some((format!("JDBC driver ready: {}", driver_class), false));
+                        }
+                        Err(e) => {
+                            self.test_result = Some((false, format!("[FAIL] JDBC download: {}", e)));
                             self.status_toast = Some((e, true));
                         }
                     }
@@ -3361,6 +3388,7 @@ impl DataAnvilApp {
         let mut switch_db_req: Option<(String, String)> = None;
         let mut load_catalog_schemas_req: Option<(String, String)> = None;
         let mut load_table_cols_req: Option<(String, String, String)> = None;
+        let mut load_schema_objs_req: Option<(String, String)> = None;
         let mut bump_page_limit: Option<(String, usize)> = None;
         let mut clear_clipboard = false;
         let mut open_new_conn = false;
@@ -3962,7 +3990,9 @@ impl DataAnvilApp {
                                         let is_doc_store = prof.engine.is_document_store();
                                         let chosen_db = prof.database.trim();
                                         let has_chosen_db = !chosen_db.is_empty();
-                                        let supports_lazy_cols = prof.engine.is_three_level_catalog_engine();
+                                        let supports_lazy_cols = prof.engine.is_three_level_catalog_engine()
+                                            || prof.engine == EngineKind::Oracle
+                                            || prof.auth.driver_mode == crate::models::DriverMode::Jdbc;
                                         let hide_empty_indexes = prof.engine.is_three_level_catalog_engine()
                                             || matches!(
                                                 prof.engine,
@@ -4754,6 +4784,7 @@ impl DataAnvilApp {
                                              open_db_overview_req: &mut Option<(String, String)>,
                                              refresh_id: &mut Option<String>,
                                              load_table_cols_req: &mut Option<(String, String, String)>,
+                                             load_schema_objs_req: &mut Option<(String, String)>,
                                              bump_page_limit: &mut Option<(String, usize)>| {
                                                 let mut schema_names: Vec<String> = sess.schema.schemas.clone();
                                                 for t in &sess.schema.tables {
@@ -4808,6 +4839,17 @@ impl DataAnvilApp {
                                                         || sch.eq_ignore_ascii_case("public")
                                                         || sch.eq_ignore_ascii_case("dbo");
 
+                                                    let is_lazy_sch_engine = prof.engine == EngineKind::Oracle
+                                                        || prof.auth.driver_mode == crate::models::DriverMode::Jdbc;
+                                                    let is_sch_loading = self
+                                                        .loading_dbs
+                                                        .contains(&(cid.clone(), sch.clone()));
+                                                    let is_sch_loaded = !is_lazy_sch_engine
+                                                        || !sch_tables.is_empty()
+                                                        || !sch_views.is_empty()
+                                                        || self
+                                                            .loaded_dbs
+                                                            .contains(&(cid.clone(), sch.clone()));
                                                     let sch_hdr = egui::CollapsingHeader::new(
                                                         RichText::new(sch_summary)
                                                             .strong()
@@ -4825,24 +4867,40 @@ impl DataAnvilApp {
                                                     .id_salt(("dg_sch", cid, db_label, sch))
                                                     .default_open(default_open)
                                                     .show(ui, |ui| {
-                                                        let bid = format!("{}.{}", db_label, sch);
-                                                        render_schema_bucket(
-                                                            ui,
-                                                            &bid,
-                                                            &sch_tables,
-                                                            &sch_views,
-                                                            open_table,
-                                                            design_table_req,
-                                                            mock_data_req,
-                                                            copy_table_req,
-                                                            maint_req,
-                                                            open_agg_req,
-                                                            copy_objects_req,
-                                                            paste_objects_req,
-                                                            select_obj_action,
-                                                            load_table_cols_req,
-                                                            bump_page_limit,
-                                                        );
+                                                        if !is_sch_loaded {
+                                                            if !is_sch_loading {
+                                                                *load_schema_objs_req =
+                                                                    Some((cid.clone(), sch.clone()));
+                                                            }
+                                                            ui.horizontal(|ui| {
+                                                                ui.spinner();
+                                                                ui.label(
+                                                                    RichText::new("Loading tables...")
+                                                                        .italics()
+                                                                        .size(10.5)
+                                                                        .color(p.text_muted),
+                                                                );
+                                                            });
+                                                        } else {
+                                                            let bid = format!("{}.{}", db_label, sch);
+                                                            render_schema_bucket(
+                                                                ui,
+                                                                &bid,
+                                                                &sch_tables,
+                                                                &sch_views,
+                                                                open_table,
+                                                                design_table_req,
+                                                                mock_data_req,
+                                                                copy_table_req,
+                                                                maint_req,
+                                                                open_agg_req,
+                                                                copy_objects_req,
+                                                                paste_objects_req,
+                                                                select_obj_action,
+                                                                load_table_cols_req,
+                                                                bump_page_limit,
+                                                            );
+                                                        }
                                                     });
 
                                                     if sch_hdr.header_response.double_clicked() {
@@ -5397,6 +5455,7 @@ impl DataAnvilApp {
                                                                     &mut open_db_overview_req,
                                                                     &mut refresh_id,
                                                                     &mut load_table_cols_req,
+                                                                    &mut load_schema_objs_req,
                                                                     &mut bump_page_limit,
                                                                 );
                                                             });
@@ -5518,6 +5577,7 @@ impl DataAnvilApp {
                                                         &mut open_db_overview_req,
                                                         &mut refresh_id,
                                                         &mut load_table_cols_req,
+                                                        &mut load_schema_objs_req,
                                                         &mut bump_page_limit,
                                                     );
                                                 });
@@ -5951,6 +6011,13 @@ impl DataAnvilApp {
             let _ = self.cmd_tx.send(DbCommand::LoadCatalogSchemas {
                 conn_id: cid,
                 catalog,
+            });
+        }
+        if let Some((cid, schema)) = load_schema_objs_req {
+            self.loading_dbs.insert((cid.clone(), schema.clone()));
+            let _ = self.cmd_tx.send(DbCommand::LoadDatabaseObjects {
+                conn_id: cid,
+                database: schema,
             });
         }
         if let Some((cid, schema, table)) = load_table_cols_req {
@@ -11184,6 +11251,7 @@ impl DataAnvilApp {
                                 (ConnFormTab::Auth, "Authentication"),
                                 (ConnFormTab::Security, "SSL & Safety"),
                                 (ConnFormTab::SshTunnel, "SSH Tunnel"),
+                                (ConnFormTab::Driver, "Driver & Advanced"),
                             ] {
                                 if underline_tab(ui, p, lbl, self.conn_form_tab == ft).clicked() {
                                     self.conn_form_tab = ft;
@@ -11225,7 +11293,7 @@ impl DataAnvilApp {
                                     if self.connect_by_mode == ConnectByMode::Url {
                                         ui.label(
                                             RichText::new(
-                                                "Paste a connection URL (postgres://, mysql://, mssql://, sqlite:///):",
+                                                "Paste a connection URL (postgres://, mysql://, mssql://, oracle://, jdbc:..., (DESCRIPTION=...), mongodb+srv://, sqlite:///):",
                                             )
                                             .size(12.0)
                                             .color(p.text_muted),
@@ -11374,14 +11442,100 @@ impl DataAnvilApp {
                                                     EngineKind::Oracle => "Service / PDB:",
                                                     _ => "Database (optional):",
                                                 });
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.editing_profile.database,
-                                                    )
-                                                    .hint_text(db_hint)
-                                                    .desired_width(455.0),
-                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.database,
+                                                        )
+                                                        .hint_text(db_hint)
+                                                        .desired_width(
+                                                            if eng == EngineKind::Oracle
+                                                                && self.editing_profile.auth.oracle_connect_kind
+                                                                    == crate::models::OracleConnectKind::TnsAlias
+                                                            {
+                                                                330.0
+                                                            } else {
+                                                                455.0
+                                                            },
+                                                        ),
+                                                    );
+                                                    if eng == EngineKind::Oracle
+                                                        && self.editing_profile.auth.oracle_connect_kind
+                                                            == crate::models::OracleConnectKind::TnsAlias
+                                                    {
+                                                        let aliases = crate::db::oracle::list_tnsnames_aliases(Some(
+                                                            &self.editing_profile.auth.tns_admin_path,
+                                                        ));
+                                                        egui::ComboBox::from_id_salt("wiz_ora_alias_pick")
+                                                            .width(115.0)
+                                                            .selected_text(if aliases.is_empty() {
+                                                                "No aliases"
+                                                            } else {
+                                                                "Pick alias..."
+                                                            })
+                                                            .show_ui(ui, |ui| {
+                                                                for a in aliases {
+                                                                    if ui.selectable_label(
+                                                                        self.editing_profile.database.eq_ignore_ascii_case(&a),
+                                                                        &a,
+                                                                    ).clicked() {
+                                                                        self.editing_profile.database = a;
+                                                                    }
+                                                                }
+                                                            });
+                                                    }
+                                                });
                                                 ui.end_row();
+
+                                                if eng == EngineKind::Oracle {
+                                                    ui.label("Oracle Options:");
+                                                    ui.horizontal(|ui| {
+                                                        egui::ComboBox::from_id_salt("wiz_ora_kind_main")
+                                                            .width(175.0)
+                                                            .selected_text(
+                                                                self.editing_profile.auth.oracle_connect_kind.label(),
+                                                            )
+                                                            .show_ui(ui, |ui| {
+                                                                for k in crate::models::OracleConnectKind::all() {
+                                                                    ui.selectable_value(
+                                                                        &mut self.editing_profile.auth.oracle_connect_kind,
+                                                                        k,
+                                                                        k.label(),
+                                                                    );
+                                                                }
+                                                            });
+                                                        ui.label("Role:");
+                                                        egui::ComboBox::from_id_salt("wiz_ora_priv_main")
+                                                            .width(115.0)
+                                                            .selected_text(
+                                                                self.editing_profile.auth.oracle_privilege.label(),
+                                                            )
+                                                            .show_ui(ui, |ui| {
+                                                                for pr in crate::models::OraclePrivilege::all() {
+                                                                    ui.selectable_value(
+                                                                        &mut self.editing_profile.auth.oracle_privilege,
+                                                                        pr,
+                                                                        pr.label(),
+                                                                    );
+                                                                }
+                                                            });
+                                                        egui::ComboBox::from_id_salt("wiz_ora_drv_main")
+                                                            .width(130.0)
+                                                            .selected_text(
+                                                                self.editing_profile.auth.driver_mode.label(),
+                                                            )
+                                                            .show_ui(ui, |ui| {
+                                                                for dm in crate::models::DriverMode::all() {
+                                                                    ui.selectable_value(
+                                                                        &mut self.editing_profile.auth.driver_mode,
+                                                                        dm,
+                                                                        dm.label(),
+                                                                    );
+                                                                }
+                                                            });
+                                                    });
+                                                    ui.end_row();
+                                                }
 
                                                 let show_user = !matches!(
                                                     auth_mode,
@@ -11894,6 +12048,10 @@ impl DataAnvilApp {
                                             &mut self.editing_profile.trust_server_cert,
                                             "Trust self-signed server certificate",
                                         );
+                                        ui.checkbox(
+                                            &mut self.editing_profile.auth.verify_hostname,
+                                            "Verify certificate hostname (verify-full)",
+                                        );
                                         ui.add_space(8.0);
                                         egui::Grid::new("wiz_tls_certs_grid")
                                             .num_columns(2)
@@ -12069,6 +12227,513 @@ impl DataAnvilApp {
                                                     }
                                                     ui.end_row();
                                                 });
+                                        }
+                                    }
+                                }
+
+                                ConnFormTab::Driver => {
+                                    let eng = self.editing_profile.engine;
+                                    egui::Grid::new("wiz_driver_grid")
+                                        .num_columns(2)
+                                        .spacing([14.0, 8.0])
+                                        .show(ui, |ui| {
+                                            ui.label("Driver Mode:");
+                                            egui::ComboBox::from_id_salt("wiz_driver_mode")
+                                                .width(260.0)
+                                                .selected_text(
+                                                    self.editing_profile.auth.driver_mode.label(),
+                                                )
+                                                .show_ui(ui, |ui| {
+                                                    for dm in crate::models::DriverMode::all() {
+                                                        ui.selectable_value(
+                                                            &mut self.editing_profile.auth.driver_mode,
+                                                            dm,
+                                                            dm.label(),
+                                                        );
+                                                    }
+                                                });
+                                            ui.end_row();
+
+                                            ui.label("Application Name:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.editing_profile.auth.application_name,
+                                                )
+                                                .hint_text("DataAnvil")
+                                                .desired_width(260.0),
+                                            );
+                                            ui.end_row();
+
+                                            // Oracle-specific options (11g–23ai Thin TNS, Wallet, Proxy, DRCP)
+                                            if eng == EngineKind::Oracle {
+                                                ui.label("Oracle Connect As:");
+                                                egui::ComboBox::from_id_salt("wiz_ora_kind_drv")
+                                                    .width(260.0)
+                                                    .selected_text(
+                                                        self.editing_profile.auth.oracle_connect_kind.label(),
+                                                    )
+                                                    .show_ui(ui, |ui| {
+                                                        for k in crate::models::OracleConnectKind::all() {
+                                                            ui.selectable_value(
+                                                                &mut self.editing_profile.auth.oracle_connect_kind,
+                                                                k,
+                                                                k.label(),
+                                                            );
+                                                        }
+                                                    });
+                                                ui.end_row();
+
+                                                ui.label("Oracle Privilege:");
+                                                egui::ComboBox::from_id_salt("wiz_ora_priv_drv")
+                                                    .width(260.0)
+                                                    .selected_text(
+                                                        self.editing_profile.auth.oracle_privilege.label(),
+                                                    )
+                                                    .show_ui(ui, |ui| {
+                                                        for pr in crate::models::OraclePrivilege::all() {
+                                                            ui.selectable_value(
+                                                                &mut self.editing_profile.auth.oracle_privilege,
+                                                                pr,
+                                                                pr.label(),
+                                                            );
+                                                        }
+                                                    });
+                                                ui.end_row();
+
+                                                ui.label("TNS_ADMIN / Wallet:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.tns_admin_path,
+                                                        )
+                                                        .hint_text("Folder or Wallet_*.zip (ewallet.pem / tnsnames.ora)")
+                                                        .desired_width(185.0),
+                                                    );
+                                                    if ui.button("Folder...").clicked() {
+                                                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                                            self.editing_profile.auth.tns_admin_path =
+                                                                dir.to_string_lossy().to_string();
+                                                        }
+                                                    }
+                                                    if ui.button("Wallet .zip...").clicked() {
+                                                        if let Some(zip) = rfd::FileDialog::new()
+                                                            .add_filter("Oracle Wallet ZIP", &["zip"])
+                                                            .pick_file()
+                                                        {
+                                                            match crate::db::oracle::extract_oracle_wallet_zip(
+                                                                &zip.to_string_lossy(),
+                                                                &self.editing_profile.id,
+                                                            ) {
+                                                                Ok(dir) => {
+                                                                    let dir_s = dir.to_string_lossy().to_string();
+                                                                    let pem = dir.join("ewallet.pem");
+                                                                    if pem.exists() {
+                                                                        self.editing_profile.auth.ca_cert_path =
+                                                                            pem.to_string_lossy().to_string();
+                                                                        self.editing_profile.ssl_mode = SslMode::Require;
+                                                                    }
+                                                                    self.editing_profile.auth.tns_admin_path = dir_s.clone();
+                                                                    let aliases = crate::db::oracle::list_tnsnames_aliases(Some(&dir_s));
+                                                                    if let Some(first) = aliases.first() {
+                                                                        self.editing_profile.auth.oracle_connect_kind =
+                                                                            crate::models::OracleConnectKind::TnsAlias;
+                                                                        if self.editing_profile.database.trim().is_empty()
+                                                                            || self.editing_profile.database.eq_ignore_ascii_case("FREEPDB1")
+                                                                        {
+                                                                            self.editing_profile.database = first.clone();
+                                                                        }
+                                                                    }
+                                                                    self.test_result = Some((
+                                                                        true,
+                                                                        format!(
+                                                                            "[PASS] Extracted Oracle Wallet ({} alias(es) found in tnsnames.ora)",
+                                                                            aliases.len()
+                                                                        ),
+                                                                    ));
+                                                                }
+                                                                Err(e) => self.test_result = Some((false, e)),
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+
+                                                ui.label("Proxy Target User:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.oracle_proxy_user,
+                                                    )
+                                                    .hint_text("Optional (or use proxy[target] in Username)")
+                                                    .desired_width(260.0),
+                                                );
+                                                ui.end_row();
+
+                                                ui.label("DRCP Pool Class:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.oracle_drcp_class,
+                                                    )
+                                                    .hint_text("Optional SERVER=POOLED class")
+                                                    .desired_width(260.0),
+                                                );
+                                                ui.end_row();
+                                            }
+
+                                            // SQL Server Named Instance
+                                            if eng.is_tds_wire() {
+                                                ui.label("Named Instance:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.instance_name,
+                                                    )
+                                                    .hint_text("e.g. SQLEXPRESS (resolved via UDP 1434)")
+                                                    .desired_width(260.0),
+                                                );
+                                                ui.end_row();
+                                            }
+
+                                            // Cloud Warehouse / Role / Schema / Location
+                                            if matches!(
+                                                eng,
+                                                EngineKind::Snowflake
+                                                    | EngineKind::Databricks
+                                                    | EngineKind::BigQuery
+                                                    | EngineKind::Redshift
+                                                    | EngineKind::Oracle
+                                            ) {
+                                                ui.label("Default Schema:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.cloud_schema,
+                                                    )
+                                                    .hint_text("Optional default schema")
+                                                    .desired_width(260.0),
+                                                );
+                                                ui.end_row();
+                                            }
+                                            if eng == EngineKind::Snowflake {
+                                                ui.label("Warehouse / Role:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.cloud_warehouse,
+                                                        )
+                                                        .hint_text("COMPUTE_WH")
+                                                        .desired_width(140.0),
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.cloud_role,
+                                                        )
+                                                        .hint_text("ACCOUNTADMIN / role")
+                                                        .desired_width(140.0),
+                                                    );
+                                                });
+                                                ui.end_row();
+                                            }
+                                            if eng == EngineKind::BigQuery {
+                                                ui.label("Dataset Location:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.cloud_location,
+                                                    )
+                                                    .hint_text("e.g. US, EU, us-central1")
+                                                    .desired_width(180.0),
+                                                );
+                                                ui.end_row();
+                                            }
+
+                                            // HTTP Base Path Prefix (reverse proxies / Oracle ORDS / ClickHouse / Trino)
+                                            if matches!(
+                                                eng,
+                                                EngineKind::Oracle
+                                                    | EngineKind::Trino
+                                                    | EngineKind::ClickHouse
+                                                    | EngineKind::Elasticsearch
+                                                    | EngineKind::OpenSearch
+                                                    | EngineKind::CouchDb
+                                                    | EngineKind::Neo4j
+                                                    | EngineKind::InfluxDb
+                                            ) {
+                                                ui.label("HTTP Path Prefix:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.url_path_prefix,
+                                                    )
+                                                    .hint_text("e.g. /ords/hr, /trino, /clickhouse")
+                                                    .desired_width(260.0),
+                                                );
+                                                ui.end_row();
+                                            }
+
+                                            // Multi-Host Failover / Replica Seed List
+                                            if !eng.is_file_based() {
+                                                ui.label("Failover / Seed Hosts:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.multi_hosts,
+                                                    )
+                                                    .hint_text("host2:port,host3:port")
+                                                    .desired_width(260.0),
+                                                );
+                                                ui.end_row();
+                                            }
+
+                                            if eng.is_mongo_wire() {
+                                                ui.label("Replica Set:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.replica_set,
+                                                        )
+                                                        .hint_text("rs0")
+                                                        .desired_width(140.0),
+                                                    );
+                                                    ui.checkbox(
+                                                        &mut self.editing_profile.auth.direct_connection,
+                                                        "Direct connection",
+                                                    );
+                                                });
+                                                ui.end_row();
+                                            }
+
+                                            // DuckDB CLI binary override
+                                            if eng == EngineKind::DuckDb {
+                                                ui.label("DuckDB CLI Path:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.cli_binary_path,
+                                                        )
+                                                        .hint_text("Default: duckdb in PATH")
+                                                        .desired_width(240.0),
+                                                    );
+                                                    if ui.button("Browse...").clicked() {
+                                                        if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                                            self.editing_profile.auth.cli_binary_path =
+                                                                f.to_string_lossy().to_string();
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            }
+                                        });
+
+                                    // Universal External JDBC Driver Bridge section
+                                    if self.editing_profile.auth.driver_mode
+                                        == crate::models::DriverMode::Jdbc
+                                    {
+                                        ui.add_space(10.0);
+                                        ui.separator();
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("External JDBC Driver (.jar) Configuration")
+                                                .strong()
+                                                .size(12.0)
+                                                .color(p.accent),
+                                        );
+                                        ui.add_space(4.0);
+                                        let preview_url = crate::db::jdbc::build_default_jdbc_url(
+                                            &self.editing_profile,
+                                        );
+                                        egui::Grid::new("wiz_jdbc_grid")
+                                            .num_columns(2)
+                                            .spacing([14.0, 6.0])
+                                            .show(ui, |ui| {
+                                                ui.label("Driver JAR(s) / Folder:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.jdbc_jar_paths,
+                                                        )
+                                                        .hint_text("e.g. ojdbc11.jar;orai18n.jar")
+                                                        .desired_width(230.0),
+                                                    );
+                                                    if ui.button("JAR...").clicked() {
+                                                        if let Some(f) = rfd::FileDialog::new()
+                                                            .add_filter("JDBC JAR", &["jar"])
+                                                            .pick_file()
+                                                        {
+                                                            let sep = if cfg!(windows) { ";" } else { ":" };
+                                                            if self.editing_profile.auth.jdbc_jar_paths.trim().is_empty() {
+                                                                self.editing_profile.auth.jdbc_jar_paths =
+                                                                    f.to_string_lossy().to_string();
+                                                            } else {
+                                                                self.editing_profile.auth.jdbc_jar_paths.push_str(sep);
+                                                                self.editing_profile.auth.jdbc_jar_paths.push_str(&f.to_string_lossy());
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Some(spec) = crate::db::jdbc::find_driver_for_engine(
+                                                        self.editing_profile.engine,
+                                                    ) {
+                                                        if ui
+                                                            .button("Download Driver")
+                                                            .on_hover_text(format!(
+                                                                "Download official {} from Maven Central",
+                                                                spec.label
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            self.test_result = Some((
+                                                                true,
+                                                                format!("Downloading {} from Maven Central...", spec.jar_filename),
+                                                            ));
+                                                            let _ = self.cmd_tx.send(DbCommand::DownloadJdbcDriver {
+                                                                driver_id: spec.id.to_string(),
+                                                            });
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+                                                let installed_jars = crate::db::jdbc::list_installed_jdbc_jars();
+                                                if !installed_jars.is_empty() {
+                                                    ui.label("Installed Drivers:");
+                                                    egui::ComboBox::from_id_salt("wiz_jdbc_installed")
+                                                        .width(290.0)
+                                                        .selected_text("Use downloaded driver...")
+                                                        .show_ui(ui, |ui| {
+                                                            for jp in installed_jars {
+                                                                let fname = jp
+                                                                    .file_name()
+                                                                    .and_then(|n| n.to_str())
+                                                                    .unwrap_or("driver.jar")
+                                                                    .to_string();
+                                                                if ui.selectable_label(false, fname).clicked() {
+                                                                    self.editing_profile.auth.jdbc_jar_paths =
+                                                                        jp.to_string_lossy().to_string();
+                                                                }
+                                                            }
+                                                        });
+                                                    ui.end_row();
+                                                }
+
+                                                ui.label("Driver Class:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.jdbc_driver_class,
+                                                    )
+                                                    .hint_text("Optional (e.g. oracle.jdbc.OracleDriver)")
+                                                    .desired_width(290.0),
+                                                );
+                                                ui.end_row();
+
+                                                ui.label("JDBC URL Override:");
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editing_profile.auth.jdbc_url_override,
+                                                    )
+                                                    .hint_text(preview_url)
+                                                    .desired_width(290.0),
+                                                );
+                                                ui.end_row();
+
+                                                ui.label("Java Executable:");
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.editing_profile.auth.java_path,
+                                                        )
+                                                        .hint_text("Auto-detect from JAVA_HOME / PATH")
+                                                        .desired_width(210.0),
+                                                    );
+                                                    if ui.button("Check Java").clicked() {
+                                                        match crate::db::jdbc::probe_java_version(
+                                                            &self.editing_profile.auth.java_path,
+                                                        ) {
+                                                            Ok(msg) => self.test_result = Some((true, msg)),
+                                                            Err(e) => self.test_result = Some((false, e)),
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            });
+                                    }
+
+                                    // DBeaver-style Custom Driver Properties key/value map
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Custom Driver Properties")
+                                                .strong()
+                                                .size(11.5)
+                                                .color(p.text_secondary),
+                                        );
+                                        if ui.small_button("+ Add Property").clicked() {
+                                            let key = format!(
+                                                "prop_{}",
+                                                self.editing_profile.auth.driver_properties.len() + 1
+                                            );
+                                            self.editing_profile
+                                                .auth
+                                                .driver_properties
+                                                .insert(key, String::new());
+                                        }
+                                    });
+                                    let keys_snap: Vec<String> = self
+                                        .editing_profile
+                                        .auth
+                                        .driver_properties
+                                        .keys()
+                                        .cloned()
+                                        .collect();
+                                    let mut rename_req: Option<(String, String)> = None;
+                                    let mut remove_req: Option<String> = None;
+                                    for k in keys_snap {
+                                        let mut new_k = k.clone();
+                                        let mut val = self
+                                            .editing_profile
+                                            .auth
+                                            .driver_properties
+                                            .get(&k)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut new_k)
+                                                        .hint_text("key (e.g. options)")
+                                                        .desired_width(150.0),
+                                                )
+                                                .lost_focus()
+                                                && new_k != k
+                                                && !new_k.trim().is_empty()
+                                            {
+                                                rename_req = Some((k.clone(), new_k.trim().to_string()));
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut val)
+                                                        .hint_text("value")
+                                                        .desired_width(210.0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.editing_profile
+                                                    .auth
+                                                    .driver_properties
+                                                    .insert(k.clone(), val);
+                                            }
+                                            if ui.small_button("×").clicked() {
+                                                remove_req = Some(k.clone());
+                                            }
+                                        });
+                                    }
+                                    if let Some(rm) = remove_req {
+                                        self.editing_profile.auth.driver_properties.remove(&rm);
+                                    } else if let Some((old_k, new_k)) = rename_req {
+                                        if let Some(v) = self
+                                            .editing_profile
+                                            .auth
+                                            .driver_properties
+                                            .remove(&old_k)
+                                        {
+                                            self.editing_profile
+                                                .auth
+                                                .driver_properties
+                                                .insert(new_k, v);
                                         }
                                     }
                                 }
@@ -17804,6 +18469,7 @@ mod ui_screen_tests {
         app.wizard_step = WizardStep::ConfigureConnection;
         for eng in [
             EngineKind::Postgres,
+            EngineKind::Oracle,
             EngineKind::DocumentDb,
             EngineKind::MsSql,
             EngineKind::Sqlite,
@@ -17816,6 +18482,7 @@ mod ui_screen_tests {
                 ConnFormTab::Auth,
                 ConnFormTab::Security,
                 ConnFormTab::SshTunnel,
+                ConnFormTab::Driver,
             ] {
                 app.conn_form_tab = ft;
                 run_two_frames_and_verify_meshes(

@@ -238,6 +238,16 @@ pub fn export_connections_to(path: &Path, profiles: &[ConnectionProfile]) -> Res
             c.password.clear();
             c.auth.api_key_or_token.clear();
             c.auth.aws_session_token.clear();
+            c.auth.driver_properties.retain(|k, _| {
+                let kl = k.to_ascii_lowercase();
+                !(kl.contains("password")
+                    || kl.contains("passwd")
+                    || kl == "pwd"
+                    || kl.contains("secret")
+                    || kl.contains("token")
+                    || kl.contains("apikey")
+                    || kl.contains("api_key"))
+            });
             c
         })
         .collect();
@@ -274,14 +284,187 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         return Err("Connection URI is empty.".into());
     }
 
+    // 0. Raw Oracle TNS Descriptor: `(DESCRIPTION=(ADDRESS=...)(CONNECT_DATA=...))`
+    if trimmed.starts_with('(') && trimmed.to_ascii_uppercase().contains("DESCRIPTION") {
+        let mut p = ConnectionProfile::new_default(EngineKind::Oracle);
+        p.auth.oracle_connect_kind = crate::models::OracleConnectKind::TnsDescriptor;
+        p.database = trimmed.to_string();
+        if let Some(ep) = crate::db::oracle::parse_tns_descriptor(trimmed) {
+            p.host = ep.host;
+            p.port = ep.port;
+            if ep.protocol_tcps {
+                p.ssl_mode = SslMode::Require;
+            }
+            p.name = format!(
+                "Oracle ({})",
+                ep.service_name.or(ep.sid).unwrap_or_else(|| p.host.clone())
+            );
+        } else {
+            p.name = "Oracle (TNS Descriptor)".into();
+        }
+        return Ok(p);
+    }
+
+    // 1. JDBC URLs (`jdbc:oracle:thin:...`, `jdbc:sqlserver:...`, `jdbc:postgresql:...`, etc.)
+    if trimmed.to_ascii_lowercase().starts_with("jdbc:") {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("jdbc:sqlserver://") {
+            let mut p = ConnectionProfile::new_default(EngineKind::MsSql);
+            p.auth.jdbc_url_override = trimmed.to_string();
+            let rest = &trimmed["jdbc:sqlserver://".len()..];
+            let mut parts = rest.split(';');
+            if let Some(host_part) = parts.next() {
+                let hp = host_part.trim();
+                if let Some((hi, port_s)) = hp.rsplit_once(':') {
+                    p.port = port_s.trim().parse().unwrap_or(1433);
+                    p.host = hi.trim().to_string();
+                } else if !hp.is_empty() {
+                    p.host = hp.to_string();
+                }
+                if let Some((h, inst)) = p.host.clone().split_once('\\') {
+                    p.host = h.trim().to_string();
+                    p.auth.instance_name = inst.trim().to_string();
+                }
+            }
+            for kv in parts {
+                if let Some((k, v)) = kv.split_once('=') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    let val = v.trim();
+                    match kl.as_str() {
+                        "databasename" | "database" => p.database = val.to_string(),
+                        "user" | "username" => p.username = val.to_string(),
+                        "password" => p.password = val.to_string(),
+                        "instancename" => p.auth.instance_name = val.to_string(),
+                        "encrypt" => {
+                            p.ssl_mode = if val.eq_ignore_ascii_case("true") {
+                                SslMode::Require
+                            } else {
+                                SslMode::Disable
+                            };
+                        }
+                        "trustservercertificate" => {
+                            p.trust_server_cert = val.eq_ignore_ascii_case("true");
+                        }
+                        "integratedsecurity" if val.eq_ignore_ascii_case("true") => {
+                            p.auth.mode = AuthMode::WindowsIntegrated;
+                        }
+                        "applicationintent" => {
+                            p.auth
+                                .driver_properties
+                                .insert("ApplicationIntent".into(), val.to_string());
+                        }
+                        _ if !kl.is_empty() => {
+                            p.auth.driver_properties.insert(k.trim().to_string(), val.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            p.name = format!("SQL Server ({})", if p.database.is_empty() { &p.host } else { &p.database });
+            return Ok(p);
+        } else if lower.starts_with("jdbc:oracle:") {
+            let mut p = ConnectionProfile::new_default(EngineKind::Oracle);
+            p.auth.jdbc_url_override = trimmed.to_string();
+            if let Some(after_at) = trimmed.split_once('@').map(|(_, r)| r) {
+                if let Some(creds) = trimmed.split_once(':').and_then(|(_, r)| {
+                    // Check `jdbc:oracle:thin:user/pass@...`
+                    let body = r.split_once('@')?.0;
+                    let after_thin = body.rsplit_once(':')?.1;
+                    after_thin.contains('/').then_some(after_thin)
+                }) {
+                    if let Some((u, pw)) = creds.split_once('/') {
+                        p.username = u.trim().to_string();
+                        p.password = pw.to_string();
+                    }
+                }
+                if after_at.trim().starts_with('(') {
+                    p.auth.oracle_connect_kind = crate::models::OracleConnectKind::TnsDescriptor;
+                    p.database = after_at.trim().to_string();
+                    if let Some(ep) = crate::db::oracle::parse_tns_descriptor(after_at) {
+                        p.host = ep.host;
+                        p.port = ep.port;
+                        if ep.protocol_tcps {
+                            p.ssl_mode = SslMode::Require;
+                        }
+                    }
+                } else if let Some(ez) = after_at.strip_prefix("//") {
+                    p.auth.oracle_connect_kind = crate::models::OracleConnectKind::ServiceName;
+                    let (hp, svc) = ez.split_once('/').unwrap_or((ez, ""));
+                    if let Some((h, ps)) = hp.rsplit_once(':') {
+                        p.host = h.trim().to_string();
+                        p.port = ps.trim().parse().unwrap_or(1521);
+                    } else {
+                        p.host = hp.trim().to_string();
+                    }
+                    p.database = svc.split('?').next().unwrap_or("").trim().to_string();
+                } else if after_at.matches(':').count() == 2 {
+                    let mut segs = after_at.splitn(3, ':');
+                    p.host = segs.next().unwrap_or("").trim().to_string();
+                    p.port = segs.next().unwrap_or("1521").trim().parse().unwrap_or(1521);
+                    p.database = segs.next().unwrap_or("").trim().to_string();
+                    p.auth.oracle_connect_kind = crate::models::OracleConnectKind::Sid;
+                } else {
+                    p.auth.oracle_connect_kind = crate::models::OracleConnectKind::TnsAlias;
+                    p.database = after_at.split('?').next().unwrap_or("").trim().to_string();
+                }
+            }
+            p.name = format!("Oracle ({})", if p.database.is_empty() { &p.host } else { &p.database });
+            return Ok(p);
+        } else {
+            // Strip `jdbc:` prefix and parse standard URL; unknown schemes switch to JDBC Bridge automatically!
+            let inner = &trimmed[5..];
+            if let Ok(mut p) = parse_connection_uri(inner) {
+                p.auth.jdbc_url_override = trimmed.to_string();
+                return Ok(p);
+            }
+            let mut p = ConnectionProfile::new_default(EngineKind::Postgres);
+            p.auth.driver_mode = crate::models::DriverMode::Jdbc;
+            p.auth.jdbc_url_override = trimmed.to_string();
+            p.name = "Custom JDBC Connection".into();
+            return Ok(p);
+        }
+    }
+
+    // 2. Multi-host URI preprocessing (`mongodb://`, `postgres://`, `postgresql://`, `mysql://`, `mariadb://`)
+    let mut extra_multi_hosts = String::new();
+    let parse_target = if (trimmed.starts_with("mongodb://")
+        || trimmed.starts_with("postgres://")
+        || trimmed.starts_with("postgresql://")
+        || trimmed.starts_with("mysql://")
+        || trimmed.starts_with("mariadb://"))
+        && trimmed.contains(',')
+    {
+        if let Some((scheme_part, rest)) = trimmed.split_once("://") {
+            let (authority, tail) = match rest.find(['/', '?']) {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            let (creds, hosts_str) = match authority.rsplit_once('@') {
+                Some((c, h)) => (format!("{}@", c), h),
+                None => (String::new(), authority),
+            };
+            if let Some((first_host, others)) = hosts_str.split_once(',') {
+                extra_multi_hosts = others.trim().to_string();
+                format!("{}://{}{}{}", scheme_part, creds, first_host.trim(), tail)
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+
     // Handle direct SQLite / DuckDB file URIs
     if let Some(rest) = trimmed
         .strip_prefix("sqlite:///")
         .or_else(|| trimmed.strip_prefix("sqlite://"))
     {
+        let decoded = percent_decode_uri_component(rest);
         let mut p = ConnectionProfile::new_default(EngineKind::Sqlite);
-        p.file_path = rest.to_string();
-        p.name = Path::new(rest)
+        p.file_path = decoded.clone();
+        p.name = Path::new(&decoded)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("SQLite DB")
@@ -293,9 +476,10 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         .strip_prefix("duckdb:///")
         .or_else(|| trimmed.strip_prefix("duckdb://"))
     {
+        let decoded = percent_decode_uri_component(rest);
         let mut p = ConnectionProfile::new_default(EngineKind::DuckDb);
-        p.file_path = rest.to_string();
-        p.name = Path::new(rest)
+        p.file_path = decoded.clone();
+        p.name = Path::new(&decoded)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("DuckDB")
@@ -304,7 +488,7 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         return Ok(p);
     }
 
-    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid connection URI: {}", e))?;
+    let parsed = Url::parse(&parse_target).map_err(|e| format!("Invalid connection URI: {}", e))?;
     let scheme = parsed.scheme().to_lowercase();
     let engine = match scheme.as_str() {
         "postgres" | "postgresql" => EngineKind::Postgres,
@@ -325,7 +509,7 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         "singlestore" | "memsql" => EngineKind::SingleStore,
         "mssql" | "sqlserver" => EngineKind::MsSql,
         "azuresql" => EngineKind::AzureSql,
-        "oracle" | "oraclesql" => EngineKind::Oracle,
+        "oracle" | "oraclesql" | "oracle+tcps" | "tcps" => EngineKind::Oracle,
         "clickhouse" | "clickhouses" => EngineKind::ClickHouse,
         "snowflake" => EngineKind::Snowflake,
         "bigquery" | "bq" => EngineKind::BigQuery,
@@ -343,9 +527,12 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
         "dynamodb" => EngineKind::DynamoDb,
         "sqlite" => EngineKind::Sqlite,
         "duckdb" => EngineKind::DuckDb,
+        "http" | "https" if parsed.path().to_ascii_lowercase().contains("/ords") => {
+            EngineKind::Oracle
+        }
         other => {
             return Err(format!(
-                "Unsupported URI scheme '{}'. Try postgres://, mysql://, mssql://, oracle://, mongodb://, snowflake://, trino://, neo4j://, redis://, duckdb://, or sqlite://",
+                "Unsupported URI scheme '{}'. Try postgres://, mysql://, mssql://, oracle://, jdbc:..., (DESCRIPTION=...), mongodb+srv://, snowflake://, trino://, neo4j://, redis://, duckdb://, or sqlite://",
                 other
             ));
         }
@@ -362,6 +549,9 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
     };
 
     let mut profile = ConnectionProfile::new_default(engine);
+    if !extra_multi_hosts.is_empty() {
+        profile.auth.multi_hosts = extra_multi_hosts;
+    }
     if matches!(
         scheme.as_str(),
         "rediss"
@@ -373,8 +563,15 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
             | "snowflake"
             | "bigquery"
             | "databricks"
+            | "oracle+tcps"
+            | "tcps"
+            | "https"
     ) {
         profile.ssl_mode = SslMode::Require;
+    }
+    if matches!(scheme.as_str(), "http" | "https") && parsed.path().to_ascii_lowercase().contains("/ords") {
+        profile.auth.driver_mode = crate::models::DriverMode::RestHttp;
+        profile.auth.url_path_prefix = parsed.path().trim_end_matches('/').to_string();
     }
     if let Some(host) = parsed.host_str() {
         profile.host = host.to_string();
@@ -446,6 +643,47 @@ pub fn parse_connection_uri(uri: &str) -> Result<ConnectionProfile, String> {
             profile.auth.mode = AuthMode::AwsIam;
         } else if k.eq_ignore_ascii_case("awsregion") {
             profile.auth.aws_region = v.to_string();
+        } else if k.eq_ignore_ascii_case("sid") && engine == EngineKind::Oracle {
+            profile.auth.oracle_connect_kind = crate::models::OracleConnectKind::Sid;
+            if !v.is_empty() {
+                profile.database = v.to_string();
+            }
+        } else if k.eq_ignore_ascii_case("privilege") && engine == EngineKind::Oracle {
+            profile.auth.oracle_privilege = match v.to_ascii_lowercase().as_str() {
+                "sysdba" => crate::models::OraclePrivilege::SysDba,
+                "sysoper" => crate::models::OraclePrivilege::SysOper,
+                "sysbackup" => crate::models::OraclePrivilege::SysBackup,
+                "sysdg" => crate::models::OraclePrivilege::SysDg,
+                "syskm" => crate::models::OraclePrivilege::SysKm,
+                "sysasm" => crate::models::OraclePrivilege::SysAsm,
+                "sysrac" => crate::models::OraclePrivilege::SysRac,
+                _ => crate::models::OraclePrivilege::Default,
+            };
+        } else if k.eq_ignore_ascii_case("tns_admin") {
+            profile.auth.tns_admin_path = v.to_string();
+        } else if k.eq_ignore_ascii_case("warehouse") {
+            profile.auth.cloud_warehouse = v.to_string();
+        } else if k.eq_ignore_ascii_case("role") {
+            profile.auth.cloud_role = v.to_string();
+        } else if k.eq_ignore_ascii_case("schema") {
+            profile.auth.cloud_schema = v.to_string();
+        } else if k.eq_ignore_ascii_case("location") {
+            profile.auth.cloud_location = v.to_string();
+        } else if k.eq_ignore_ascii_case("replicaset") {
+            profile.auth.replica_set = v.to_string();
+        } else if k.eq_ignore_ascii_case("directconnection") {
+            profile.auth.direct_connection = v.eq_ignore_ascii_case("true") || v == "1";
+        } else if k.eq_ignore_ascii_case("instancename") {
+            profile.auth.instance_name = v.to_string();
+        } else if k.eq_ignore_ascii_case("application_name") || k.eq_ignore_ascii_case("appname") {
+            profile.auth.application_name = v.to_string();
+        } else if k.eq_ignore_ascii_case("options") {
+            profile
+                .auth
+                .driver_properties
+                .insert("options".into(), v.to_string());
+        } else if k.eq_ignore_ascii_case("verify_hostname") {
+            profile.auth.verify_hostname = v.eq_ignore_ascii_case("true") || v == "1";
         }
     }
 
@@ -641,5 +879,56 @@ mod tests {
 
         let md = parse_connection_uri("mariadb://root:pw@127.0.0.1:3306/app").expect("mariadb uri");
         assert_eq!(md.engine, EngineKind::MariaDb);
+
+        // JDBC Oracle Service Name & SID & TNS Descriptor
+        let j_ora = parse_connection_uri("jdbc:oracle:thin:hr/secret@//ora.corp:1521/ORCLPDB1")
+            .expect("jdbc oracle ezconnect");
+        assert_eq!(j_ora.engine, EngineKind::Oracle);
+        assert_eq!(j_ora.host, "ora.corp");
+        assert_eq!(j_ora.port, 1521);
+        assert_eq!(j_ora.database, "ORCLPDB1");
+        assert_eq!(j_ora.username, "hr");
+        assert_eq!(j_ora.password, "secret");
+        assert_eq!(j_ora.auth.oracle_connect_kind, crate::models::OracleConnectKind::ServiceName);
+
+        let j_sid = parse_connection_uri("jdbc:oracle:thin:@legacy.corp:1521:XE")
+            .expect("jdbc oracle sid");
+        assert_eq!(j_sid.auth.oracle_connect_kind, crate::models::OracleConnectKind::Sid);
+        assert_eq!(j_sid.database, "XE");
+
+        let tns = parse_connection_uri(
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=adb.cloud)(PORT=2484))(CONNECT_DATA=(SERVICE_NAME=mydb_high)))",
+        )
+        .expect("tns desc");
+        assert_eq!(tns.engine, EngineKind::Oracle);
+        assert_eq!(tns.host, "adb.cloud");
+        assert_eq!(tns.port, 2484);
+        assert_eq!(tns.ssl_mode, SslMode::Require);
+
+        // JDBC SQL Server semicolon syntax
+        let j_ms = parse_connection_uri(
+            "jdbc:sqlserver://sql.corp\\SQLEXPRESS:1433;databaseName=Finance;encrypt=true;trustServerCertificate=true",
+        )
+        .expect("jdbc mssql");
+        assert_eq!(j_ms.engine, EngineKind::MsSql);
+        assert_eq!(j_ms.host, "sql.corp");
+        assert_eq!(j_ms.auth.instance_name, "SQLEXPRESS");
+        assert_eq!(j_ms.database, "Finance");
+        assert_eq!(j_ms.ssl_mode, SslMode::Require);
+
+        // Multi-host MongoDB replica set URI
+        let mg_multi = parse_connection_uri(
+            "mongodb://app:pw@m1.corp:27017,m2.corp:27017,m3.corp:27017/orders?replicaSet=rs0&authSource=admin",
+        )
+        .expect("mongo multi-host");
+        assert_eq!(mg_multi.engine, EngineKind::MongoDb);
+        assert_eq!(mg_multi.host, "m1.corp");
+        assert_eq!(mg_multi.auth.multi_hosts, "m2.corp:27017,m3.corp:27017");
+        assert_eq!(mg_multi.auth.replica_set, "rs0");
+
+        // Unknown JDBC driver auto-switches to JDBC bridge
+        let j_db2 = parse_connection_uri("jdbc:db2://mainframe:50000/PRODDB").expect("jdbc db2");
+        assert_eq!(j_db2.auth.driver_mode, crate::models::DriverMode::Jdbc);
+        assert_eq!(j_db2.auth.jdbc_url_override, "jdbc:db2://mainframe:50000/PRODDB");
     }
 }

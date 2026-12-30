@@ -79,8 +79,17 @@ impl ClickHouseClient {
             .map_err(|_| format!("ClickHouse connection timed out ({})", addr))?
             .map_err(|e| format!("ClickHouse TCP connect failed ({}): {}", addr, e))?;
 
+        let prefix = self.profile.auth.url_path_prefix.trim().trim_end_matches('/');
+        let path_prefix = if prefix.is_empty() {
+            String::new()
+        } else if prefix.starts_with('/') {
+            prefix.to_string()
+        } else {
+            format!("/{}", prefix)
+        };
         let mut req = format!(
-            "POST /?database={} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n",
+            "POST {}/?database={} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n",
+            path_prefix,
             url_encode_component(&self.database),
             self.host,
             self.port,
@@ -91,6 +100,12 @@ impl ClickHouseClient {
         }
         if !self.password.is_empty() {
             req.push_str(&format!("X-ClickHouse-Key: {}\r\n", self.password));
+        }
+        if !self.username.is_empty() || !self.password.is_empty() {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", self.username, self.password).as_bytes());
+            req.push_str(&format!("Authorization: Basic {}\r\n", b64));
         }
         req.push_str("\r\n");
         req.push_str(query);
